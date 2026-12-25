@@ -1,10 +1,10 @@
 <div align="center">
 
-# ⚓ AnchorIP Studio — 固定住宅 IP 防关联防封号工作台
+# ⚓ AnchorIP Studio — 固定IP 分流与静态住宅IP 防关联工作台
 
-**与 Clash Verge Rev / Mihomo / v2rayN 零冲突共存，给 Claude / ChatGPT / TikTok / Amazon / AdsPower 分配一把锁死的纯净静态住宅 IP。**
+**与 Clash Verge Rev / Mihomo / v2rayN 零冲突共存，给 Claude / ChatGPT / TikTok / 跨境电商 Amazon / AdsPower 锁死一把纯净静态住宅IP。**
 
-100% 净室 Rust 自研 · 零加密隧道内核 · 仅 **~4 MiB** · 静态住宅 IP 双源验货 · IP 漂移毫秒级物理断网 · 独立隔离浏览器与端口池
+100% 净室 Rust 自研 · 零加密隧道内核 · 仅 **~4 MiB** · 静态住宅IP 双源验货 · 固定IP 漂移毫秒级物理断网 · 独立隔离浏览器与端口池
 
 [![Release](https://img.shields.io/github/v/release/caseyjie-create/anchorip-studio?label=Download&color=2563eb)](https://github.com/caseyjie-create/anchorip-studio/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS-0f172a)](#快速上手60-秒跑通第一条固定住宅-ip)
@@ -28,13 +28,13 @@
 
 ## 🎯 一句话定位：它解决什么问题？
 
-很多人已经在电脑上装了 **Clash Verge Rev / Clash Meta (Mihomo) / v2rayN / FlClash / Surge** 处理日常网络，但只要用 **Claude / Claude Code / ChatGPT / Cursor、Amazon 卖家、TikTok Shop、Stripe / PayPal 或 AdsPower 多账号矩阵**，就会遇到三个致命痛点：
+很多人已经在电脑上装了 **Clash Verge Rev / Clash Meta (Mihomo) / v2rayN / FlClash / Surge** 处理日常网络，但只要做 **Claude / Claude Code / ChatGPT / Cursor 固定IP 防封、跨境电商（Amazon / Shopify / Etsy）、TikTok Shop、Stripe / PayPal 或 AdsPower 多账号防关联矩阵**，就会遇到三个致命痛点：
 
-1. **普通节点 IP 脏且天天变** → 登录 Claude / ChatGPT / 跨境店铺反复弹验证甚至封号；
-2. **在 Clash 里手写链式代理、多端口与规则极其麻烦** → 稍微配错就漏流、且商家悄悄换 IP 时根本不会自动断网；
+1. **普通节点 IP 脏且天天变** → 登录 Claude / ChatGPT / 跨境电商店铺反复弹验证甚至封号；
+2. **在 Clash 里手写链式代理、固定IP 分流与多端口规则极其麻烦** → 稍微配错就漏流、且商家悄悄换 IP 时根本不会自动断网；
 3. **重装或切换客户端容易抢占系统代理 / TUN 驱动** → 搞崩你原本正常的网络环境。
 
-**AnchorIP Studio** 采用 **100% 净室 Rust + Tauri 2 架构**（安装包仅 **~3.5 MiB**，零加密隧道内核、零虚拟网卡、绝不修改系统代理与 DNS），直接**只读自动识别你现有的本地代理软件端口**，把静态住宅 IP 变成「可验货、可锁死、漂移瞬间物理断网、一账号一隔离环境」的专业固定 IP 工作台。
+**AnchorIP Studio** 采用 **100% 净室 Rust + Tauri 2 架构**（安装包仅 **~3.5 MiB**，零加密隧道内核、零虚拟网卡、绝不修改系统代理与 DNS），直接**只读自动识别你现有的 Clash / Mihomo / v2rayN 本地代理端口**，把静态住宅IP 变成「可验货、可锁死、漂移瞬间物理断网、一账号一隔离环境」的专业固定IP 分流工作台。
 
 ---
 
@@ -156,16 +156,16 @@ AnchorIP Studio 免费开源、不绑定任何服务商，你已有任意 HTTP /
 </details>
 
 <details>
-<summary><strong>2. 用 Claude / Claude Code / ChatGPT / Cursor 怎么搭配固定静态住宅 IP 防封号？</strong></summary>
+<summary><strong>2. 用 Claude / Claude Code / ChatGPT / Cursor 怎么搭配静态住宅IP 与固定IP 分流防封号？</strong></summary>
 
-在软件中粘贴任意支持账号密码的 SOCKS5 / HTTP 静态住宅代理，选择「**常规两跳（免买跳板 VPS）**」即可一键验货并开启精确 IP 锁；接着在「分流与场景」勾选 **Claude / Anthropic**（已内置 `claude.ai`、`claude.com`、`anthropic.com`、`claudeusercontent.com` 及官方入站 IPv4 网段）并配对 Chrome 扩展，或在终端项目目录使用 `anchor run -- claude` 自动做防漂移预检。
+在软件中粘贴任意支持账号密码的 SOCKS5 / HTTP 静态住宅IP 代理，选择「**常规两跳（免买跳板 VPS）**」即可一键验货并开启精确固定IP 锁；接着在「分流与场景」勾选 **Claude / Anthropic**（已内置 `claude.ai`、`claude.com`、`anthropic.com`、`claudeusercontent.com` 及官方入站 IPv4 网段）与 **ChatGPT / OpenAI** 并配对 Chrome 扩展，或在终端项目目录使用 `anchor run -- claude` 自动做防漂移预检。
 
 </details>
 
 <details>
-<summary><strong>3. 怎么验证刚买的静态住宅 IP 是不是真「双 ISP 原生住宅」，翻车了怎么找商家换？</strong></summary>
+<summary><strong>3. 怎么验证刚买的静态住宅IP 是不是真「双 ISP 原生住宅」，翻车了怎么找商家换？</strong></summary>
 
-在「固定 IP 池 → 新购 IP 验货」里免入库即可一键跑**双源出口交叉比对 + 五项纯净度评分（双 ISP / 机房 / Proxy / VPN / 黑名单）+ 核心 6 站直通实测**，并支持一键生成带时间戳与 7×24 断连记录的**脱敏售后举证图（PNG）**直接发给商家换 IP 或退款。
+在「固定IP 池 → 新购 IP 验货」里免入库即可一键跑**双源出口交叉比对 + 五项纯净度评分（双 ISP / 机房 / Proxy / VPN / 黑名单）+ 核心 6 站直通实测**，并支持一键生成带时间戳与 7×24 断连记录的**脱敏售后举证图（PNG）**直接发给商家换 IP 或退款。
 
 </details>
 
@@ -177,14 +177,14 @@ AnchorIP Studio 免费开源、不绑定任何服务商，你已有任意 HTTP /
 </details>
 
 <details>
-<summary><strong>5. 做 Amazon / TikTok 多店铺或 AdsPower / 比特浏览器矩阵怎么防止串号？</strong></summary>
+<summary><strong>5. 做跨境电商 Amazon / TikTok 多店铺或 AdsPower / 比特浏览器矩阵怎么防止串号？</strong></summary>
 
-批量粘贴整批静态住宅代理自动生成 `:18101 ~ :18150` 连续本地端口池，软件会自动**标红重复出口、标黄同 `/24` C 段碰撞**，并支持一键推送到 **AdsPower (`:50325`) / 比特浏览器 (`:54345`)**；单机轻度多号也可直接用内置独立隔离浏览器（Chrome / Camoufox）+ **24 小时同 IP / 同 `/24` 防串号冷却锁**。
+批量粘贴整批静态住宅IP 代理自动生成 `:18101 ~ :18150` 连续本地固定IP 端口池，软件会自动**标红重复出口、标黄同 `/24` C 段碰撞**，并支持一键推送到 **AdsPower (`:50325`) / 比特浏览器 (`:54345`)**；单机轻度多号也可直接用内置独立隔离浏览器（Chrome / Camoufox）+ **24 小时同 IP / 同 `/24` 防串号冷却锁**。
 
 </details>
 
 <details>
-<summary><strong>6. 按量计费的静态住宅 IP 流量很贵，怎么防止系统或浏览器后台更新偷跑流量？</strong></summary>
+<summary><strong>6. 按量计费的静态住宅IP 流量很贵，怎么防止系统或浏览器后台更新偷跑流量？</strong></summary>
 
 AnchorIP Studio 内置三道省流护栏：① 默认开启**大文件省流排除**（自动将 Windows / Chrome / Steam 等静默更新域直连不走住宅 IP）；② 监控页提供**耗流元凶 Top 5 揪出器**一键排除；③ 单条专线支持设置**每日流量上限（80% 预警、100% 自动暂停熔断）**。
 

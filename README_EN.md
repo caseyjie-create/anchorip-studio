@@ -1,8 +1,8 @@
 <div align="center">
 
-# ⚓ AnchorIP Studio
+# ⚓ AnchorIP Studio — Static Residential Proxy & Fixed IP Manager
 
-**One Machine. Locked Fixed Residential IPs for Every High-Value Account.**
+**One Machine. Locked Fixed Residential IPs for Claude, ChatGPT, TikTok, Amazon & AdsPower.**
 
 100% Clean-Room Rust · Zero VPN Core · **~3.5 MiB** Installer · Read-Only Coexistence with **Clash Verge Rev / Mihomo / v2rayN / Surge**
 
