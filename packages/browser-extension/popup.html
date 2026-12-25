@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>AnchorIP Studio 浏览器助手</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="hdr">
+      <div class="brand">
+        <span class="dot">AI</span>
+        <div>
+          <strong>AnchorIP Studio</strong>
+          <small id="status-sub">正在连接本地网关…</small>
+        </div>
+      </div>
+      <span id="pac-badge" class="badge">PAC 未启用</span>
+    </header>
+
+    <section id="pair-box" class="card hidden">
+      <label for="pair-input">粘贴 AnchorIP Studio 扩展配对码（端口:令牌）</label>
+      <div class="row">
+        <input id="pair-input" type="text" placeholder="18199:ast_..." />
+        <button id="pair-save" class="primary">配对</button>
+      </div>
+    </section>
+
+    <section id="main-box" class="stack hidden">
+      <div id="lock-alert" class="alert hidden"></div>
+
+      <div id="verdict-card" class="card verdict-neutral">
+        <div class="muted">当前标签页走流核验</div>
+        <div id="cur-domain" class="domain">—</div>
+        <div id="cur-match" class="match">未绑定固定专线（沿用默认网络）</div>
+        <div id="cur-observe" class="muted small"></div>
+      </div>
+
+      <div class="card">
+        <label for="line-select">一键把当前网页加入固定住宅 IP</label>
+        <select id="line-select"></select>
+        <div class="row" style="margin-top:8px">
+          <button id="bind-root-btn" class="primary" style="flex:1">整站走此固定 IP</button>
+          <button id="bind-btn" title="仅绑定当前精确子域名">仅当前子域</button>
+          <button id="unbind-btn">解绑</button>
+        </div>
+        <button id="bundle-btn" class="bundle-btn hidden" style="margin-top:6px;width:100%"></button>
+      </div>
+
+      <div class="card row between">
+        <button id="pac-toggle">同步并启用 PAC 分流</button>
+        <button id="check-btn">浏览器真走流自检 ↗</button>
+      </div>
+    </section>
+
+    <div id="msg" class="msg hidden"></div>
+    <footer class="foot">
+      <span>后台自动同步 PAC · 零系统代理劫持</span>
+      <button id="reset-pair" class="link">重新配对</button>
+    </footer>
+    <script src="popup.js"></script>
+  </body>
+</html>

@@ -1,0 +1,3811 @@
+mod alerts;
+mod antidetect;
+mod app_router;
+mod autostart;
+mod backup;
+mod health;
+mod launcher;
+mod local_api;
+mod model;
+mod probe;
+mod project;
+mod providers;
+mod secrets;
+mod site_probe;
+mod storage;
+mod telemetry;
+mod upstream;
+
+use anchor_gateway::{
+    ChainMode, ConnectionRecord, GatewayManager, LineGateState, LineRuntimeSnapshot, LineSpec,
+    ProxyEndpoint,
+};
+use app_router::AppRouterStatus;
+use chrono::{DateTime, NaiveDate, Utc};
+use health::{HealthSample, HealthStore, LineHealthSummary};
+use model::{
+    AlertSettings, AppRouteBinding, FixedLineConfig, GuardEvent, InstalledBrowser, PacRule,
+    ProbeReport, ProtectionMode, RuntimePaths, SiteCheckResult, StudioConfig, UpstreamHealth,
+    UpstreamSettings, WorkspaceConfig, WorkspaceRuntimeInfo,
+};
+use parking_lot::RwLock;
+use providers::ProviderCatalog;
+use serde::Serialize;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, Manager, State, WindowEvent};
+use uuid::Uuid;
+
+const GUARD_TICK_SECS: u64 = 5;
+const WAKE_JUMP_THRESHOLD_SECS: i64 = 25;
+const UPSTREAM_ALERT_COOLDOWN_SECS: i64 = 1800;
+const BROWSER_CACHE_TTL: Duration = Duration::from_secs(60);
+const LAN_IP_CACHE_TTL: Duration = Duration::from_secs(30);
+const PROFILE_SIZE_CACHE_TTL: Duration = Duration::from_secs(60);
+const ACTIVE_USAGE_FLUSH_SECS: u64 = 60;
+const TELEMETRY_RETRY_BACKOFF: Duration = Duration::from_secs(1800);
+
+type ProfileFootprintEntry = (Instant, bool, u64, Option<String>);
+
+pub(crate) struct AppState {
+    pub(crate) app_handle: RwLock<Option<tauri::AppHandle>>,
+    pub(crate) config: RwLock<StudioConfig>,
+    pub(crate) gateway: Arc<GatewayManager>,
+    pub(crate) upstream_health: RwLock<Option<UpstreamHealth>>,
+    pub(crate) probes: RwLock<HashMap<String, ProbeReport>>,
+    pub(crate) site_probes: RwLock<HashMap<String, Vec<SiteCheckResult>>>,
+    pub(crate) health: RwLock<HealthStore>,
+    pub(crate) events: RwLock<Vec<GuardEvent>>,
+    pub(crate) quitting: AtomicBool,
+    pub(crate) last_upstream_down_alert: RwLock<Option<DateTime<Utc>>>,
+    pub(crate) expiry_alerts_sent: RwLock<HashMap<String, String>>,
+    pub(crate) cached_runtime_paths: RuntimePaths,
+    pub(crate) cached_app_router: RwLock<Option<AppRouterStatus>>,
+    pub(crate) cached_browsers: RwLock<Option<(Instant, Vec<InstalledBrowser>)>>,
+    pub(crate) cached_lan_ip: RwLock<Option<(Instant, Option<String>)>>,
+    pub(crate) cached_profile_footprints: RwLock<HashMap<String, ProfileFootprintEntry>>,
+    pub(crate) catalog: RwLock<providers::CatalogRuntimeState>,
+    pub(crate) catalog_refresh_lock: tokio::sync::Mutex<()>,
+    pub(crate) telemetry: RwLock<telemetry::TelemetryStore>,
+    pub(crate) telemetry_flushing: AtomicBool,
+    pub(crate) last_telemetry_attempt: RwLock<Option<Instant>>,
+}
+
+pub(crate) fn has_unconfirmed_drift_lock(
+    line: &FixedLineConfig,
+    last_probe: Option<&ProbeReport>,
+) -> Option<String> {
+    let probe = last_probe?;
+    match line.protection_mode {
+        ProtectionMode::ExactIpLock => {
+            let drifted = probe.lock_triggered
+                || match (
+                    line.locked_ip.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                    probe.exit_ip.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                ) {
+                    (Some(locked), Some(actual)) => !locked.eq_ignore_ascii_case(actual),
+                    _ => false,
+                };
+            drifted.then(|| {
+                probe.lock_message.clone().unwrap_or_else(|| {
+                    "上次运行已触发精确 IP 防漂移断网保护，请复测确认后恢复".to_owned()
+                })
+            })
+        }
+        ProtectionMode::RegionLock => {
+            let drifted = probe.lock_triggered
+                || match (
+                    line.locked_country_code
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                    probe
+                        .country_code
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                ) {
+                    (Some(locked), Some(actual)) => !locked.eq_ignore_ascii_case(actual),
+                    _ => false,
+                };
+            drifted.then(|| {
+                probe.lock_message.clone().unwrap_or_else(|| {
+                    "上次运行已触发地区锁定断网保护，请复测确认后恢复".to_owned()
+                })
+            })
+        }
+        ProtectionMode::AlertOnly => None,
+    }
+}
+
+pub(crate) fn should_restore_lock_pause(
+    line: &FixedLineConfig,
+    last_probe: Option<&ProbeReport>,
+) -> Option<(LineGateState, String)> {
+    // Drift-lock Kill-Switch strictly outranks manual pause so resuming manual pause can never bypass drift protection.
+    if let Some(reason) = has_unconfirmed_drift_lock(line, last_probe) {
+        return Some((LineGateState::PausedByLock, reason));
+    }
+    if line.manual_paused {
+        return Some((
+            LineGateState::PausedManual,
+            "已手动暂停该专线转发".to_owned(),
+        ));
+    }
+    None
+}
+
+impl AppState {
+    fn new() -> Self {
+        let config = storage::load_config();
+        let probes = storage::load_probes();
+        let health = health::load_health_store();
+        let events = storage::load_events();
+        let gateway = Arc::new(GatewayManager::new());
+        let (_, effective_up) = upstream::resolve_effective_upstream(&config.upstream);
+        gateway.set_upstream(effective_up);
+
+        // Pre-seed persisted pause states BEFORE any TCP listener binds so drifted/paused lines
+        // stay Fail-Closed from microsecond zero across app restarts and OS reboots.
+        for line in &config.lines {
+            if let Some((gate_state, reason)) =
+                should_restore_lock_pause(line, probes.get(&line.id))
+            {
+                gateway.pause_line(&line.id, gate_state, reason);
+            }
+        }
+
+        let initial_app_router =
+            app_router::sync_app_router_config(&config.app_routes, &config.lines).ok();
+
+        let mut initial_telemetry = telemetry::load_telemetry_store();
+        // Reset in-process gateway byte cursors to 0 on fresh process boot while keeping
+        // today's accumulated daily bytes intact, so early bursts after restart are never undercounted.
+        let mut reset_dirty = false;
+        for entry in initial_telemetry.daily_traffic_by_line.values_mut() {
+            if entry.last_gateway_bytes != 0 {
+                entry.last_gateway_bytes = 0;
+                reset_dirty = true;
+            }
+        }
+        if reset_dirty {
+            telemetry::save_telemetry_store(&initial_telemetry);
+        }
+
+        Self {
+            app_handle: RwLock::new(None),
+            config: RwLock::new(config),
+            gateway,
+            upstream_health: RwLock::new(None),
+            probes: RwLock::new(probes),
+            site_probes: RwLock::new(HashMap::new()),
+            health: RwLock::new(health),
+            events: RwLock::new(events),
+            quitting: AtomicBool::new(false),
+            last_upstream_down_alert: RwLock::new(None),
+            expiry_alerts_sent: RwLock::new(HashMap::new()),
+            cached_runtime_paths: resolve_runtime_paths(),
+            cached_app_router: RwLock::new(initial_app_router),
+            cached_browsers: RwLock::new(None),
+            cached_lan_ip: RwLock::new(None),
+            cached_profile_footprints: RwLock::new(HashMap::new()),
+            catalog: RwLock::new(providers::load_initial_state()),
+            catalog_refresh_lock: tokio::sync::Mutex::new(()),
+            telemetry: RwLock::new(initial_telemetry),
+            telemetry_flushing: AtomicBool::new(false),
+            last_telemetry_attempt: RwLock::new(None),
+        }
+    }
+
+    pub(crate) fn focus_main_window(&self) {
+        if let Some(app) = self.app_handle.read().as_ref()
+            && let Some(w) = app.get_webview_window("main")
+        {
+            let _ = w.unminimize();
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+    }
+
+    fn refresh_app_router_cache(&self, cfg: &StudioConfig) -> Option<AppRouterStatus> {
+        let status = app_router::sync_app_router_config(&cfg.app_routes, &cfg.lines).ok();
+        *self.cached_app_router.write() = status.clone();
+        status
+    }
+
+    fn record_probe_health(&self, report: &ProbeReport) {
+        let mut guard = self.health.write();
+        health::record_sample(
+            &mut guard,
+            &report.line_id,
+            HealthSample {
+                ts: report.probed_at,
+                ok: report.ok,
+                latency_ms: report.latency_ms,
+                exit_ip: report.exit_ip.clone(),
+                drifted: report.lock_triggered || report.lock_message.is_some(),
+            },
+        );
+        let _ = health::save_health_store(&guard);
+    }
+
+    fn maybe_dispatch_alert(&self, ev: &GuardEvent) {
+        let alerts_cfg = self.config.read().alerts.clone();
+        if !alerts_cfg.enabled {
+            return;
+        }
+        let should_send = match ev.kind.as_str() {
+            "lock_paused" => alerts_cfg.on_lock_pause,
+            "traffic_budget_exceeded" | "traffic_budget_warn" => true,
+            "upstream_down" => alerts_cfg.on_upstream_down,
+            "upstream_drift" => alerts_cfg.on_upstream_drift,
+            "line_expiry" => alerts_cfg.on_expiry_soon,
+            _ => false,
+        };
+        if !should_send {
+            return;
+        }
+        let title = format!("{} ({})", ev.line_name, ev.kind);
+        let msg = ev.message.clone();
+        let sev = ev.severity.clone();
+        tokio::spawn(async move {
+            let _ = alerts::send_alert(&alerts_cfg, &title, &msg, &sev, false).await;
+        });
+    }
+
+    fn line_specs(&self) -> Vec<LineSpec> {
+        self.config
+            .read()
+            .lines
+            .iter()
+            .map(|l| LineSpec {
+                id: l.id.clone(),
+                name: l.name.clone(),
+                local_port: l.local_port,
+                enabled: l.enabled,
+                chain_mode: l.chain_mode,
+                jump: l.jump.clone(),
+                exit: l.exit.clone(),
+                lan_share: l.lan_share,
+                lan_username: l.lan_username.clone(),
+                lan_password: l.lan_password.clone(),
+            })
+            .collect()
+    }
+
+    fn push_event(&self, ev: GuardEvent) {
+        if ev.kind == "lock_paused" {
+            let mut tele = self.telemetry.write();
+            tele.total_drift_blocks = tele.total_drift_blocks.saturating_add(1);
+            telemetry::save_telemetry_store(&tele);
+        }
+        let mut guard = self.events.write();
+        guard.insert(0, ev);
+        guard.truncate(300);
+        let _ = storage::save_events(&guard);
+    }
+
+    async fn enrich_probe_report(&self, report: &mut ProbeReport) {
+        if !report.ok {
+            return;
+        }
+        let (pc_key, iq_key) = {
+            let cfg = self.config.read();
+            (cfg.proxycheck_api_key.clone(), cfg.ipqs_api_key.clone())
+        };
+        probe::enrich_report_with_secondary_intel(report, pc_key.as_deref(), iq_key.as_deref())
+            .await;
+    }
+
+    /// Auto-locks verified exit IP / country on the very first successful probe whenever the user
+    /// enabled Exact IP Lock or Region Lock without an initial baseline yet.
+    fn maybe_auto_lock_baseline(&self, line_id: &str, report: &ProbeReport) {
+        if !report.ok || report.exit_ip.is_none() {
+            return;
+        }
+        let locked_msg = {
+            let mut guard = self.config.write();
+            let result = if let Some(line) = guard.lines.iter_mut().find(|l| l.id == line_id) {
+                apply_auto_lock_baseline(line, report).map(|m| (line.name.clone(), m))
+            } else {
+                None
+            };
+            if result.is_some() {
+                let _ = storage::save_config(&guard);
+            }
+            result
+        };
+        if let Some((line_name, message)) = locked_msg {
+            self.push_event(GuardEvent {
+                id: Uuid::new_v4().to_string(),
+                ts: Utc::now(),
+                line_id: Some(line_id.to_owned()),
+                line_name,
+                kind: "baseline_locked".to_owned(),
+                severity: "ok".to_owned(),
+                message,
+                detail: report.exit_ip.clone(),
+            });
+        }
+    }
+}
+
+pub(crate) fn apply_auto_lock_baseline(
+    line: &mut FixedLineConfig,
+    report: &ProbeReport,
+) -> Option<String> {
+    if !report.ok {
+        return None;
+    }
+    match line.protection_mode {
+        ProtectionMode::ExactIpLock => {
+            if line.locked_ip.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none()
+                && let Some(ip) = report.exit_ip.as_deref().filter(|s| !s.is_empty())
+            {
+                line.locked_ip = Some(ip.to_owned());
+                if line.locked_country_code.is_none() && report.country_code.is_some() {
+                    line.locked_country_code = report.country_code.clone();
+                }
+                return Some(format!(
+                    "首次体检通过，已自动锁定当前固定出口 {}（后续若发生 IP 变动将自动断网保护）",
+                    ip
+                ));
+            }
+            None
+        }
+        ProtectionMode::RegionLock => {
+            if line
+                .locked_country_code
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+                && let Some(cc) = report.country_code.as_deref().filter(|s| !s.is_empty())
+            {
+                line.locked_country_code = Some(cc.to_owned());
+                if line.locked_ip.is_none() && report.exit_ip.is_some() {
+                    line.locked_ip = report.exit_ip.clone();
+                }
+                return Some(format!(
+                    "首次体检通过，已自动锁定归属地区 {}（后续若跨区跳变将自动断网保护）",
+                    cc
+                ));
+            }
+            None
+        }
+        ProtectionMode::AlertOnly => None,
+    }
+}
+
+/// Detects OS sleep/hibernate wake-up by checking whether wall-clock time jumped significantly
+/// ahead of either the expected short tick duration or the monotonic clock elapsed time.
+pub(crate) fn detect_wake_jump(
+    wall_elapsed_secs: i64,
+    mono_elapsed_secs: u64,
+    expected_tick_secs: i64,
+    threshold_secs: i64,
+) -> bool {
+    let vs_tick = wall_elapsed_secs - expected_tick_secs;
+    let vs_mono = wall_elapsed_secs - (mono_elapsed_secs as i64);
+    vs_tick >= threshold_secs || vs_mono >= threshold_secs
+}
+
+/// Evaluates whether an enabled fixed line is expired or within 7 days of expiry.
+pub(crate) fn evaluate_expiry_alert(
+    line: &FixedLineConfig,
+    now: DateTime<Utc>,
+) -> Option<(i64, &'static str, String)> {
+    let raw = line.expires_at.as_deref()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let exp_date = NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok()?;
+    let days_left = (exp_date - now.date_naive()).num_days();
+    if days_left > 7 {
+        return None;
+    }
+    let (severity, msg) = if days_left < 0 {
+        (
+            "error",
+            format!(
+                "固定专线「{}」(:{}) 已于 {} 过期（超期 {} 天），请续费或使用「保端口换 IP」平滑替换",
+                line.name,
+                line.local_port,
+                raw,
+                -days_left
+            ),
+        )
+    } else if days_left == 0 {
+        (
+            "error",
+            format!(
+                "固定专线「{}」(:{}) 将于今日 ({}) 到期，请及时续费或准备新住宅 IP",
+                line.name, line.local_port, raw
+            ),
+        )
+    } else if days_left <= 3 {
+        (
+            "error",
+            format!(
+                "固定专线「{}」(:{}) 仅剩 {} 天到期（{}），请尽快续费以防业务中断",
+                line.name, line.local_port, days_left, raw
+            ),
+        )
+    } else {
+        (
+            "warn",
+            format!(
+                "固定专线「{}」(:{}) 将在 {} 天后到期（{}），建议提前核对续费计划",
+                line.name, line.local_port, days_left, raw
+            ),
+        )
+    };
+    Some((days_left, severity, msg))
+}
+
+async fn run_upstream_check(state: &Arc<AppState>, force_event: bool) -> UpstreamHealth {
+    let settings = state.config.read().upstream.clone();
+    let (prev_reachable, prev_cc) = {
+        let prev = state.upstream_health.read();
+        (
+            prev.as_ref().map(|h| h.reachable),
+            prev.as_ref().and_then(|h| h.country_code.clone()),
+        )
+    };
+    let (_, effective) = upstream::resolve_effective_upstream(&settings);
+    state.gateway.set_upstream(effective);
+
+    let health = upstream::probe_upstream(&settings, prev_cc).await;
+    let has_chained = state
+        .config
+        .read()
+        .lines
+        .iter()
+        .any(|l| l.enabled && l.chain_mode != ChainMode::Direct);
+
+    if !health.reachable && has_chained {
+        let now = Utc::now();
+        let transitioned_down = prev_reachable != Some(false);
+        let cooldown_expired = state
+            .last_upstream_down_alert
+            .read()
+            .is_none_or(|ts| (now - ts).num_seconds() >= UPSTREAM_ALERT_COOLDOWN_SECS);
+        if force_event || transitioned_down || cooldown_expired {
+            let ev = GuardEvent {
+                id: Uuid::new_v4().to_string(),
+                ts: now,
+                line_id: None,
+                line_name: "本地上游代理".to_owned(),
+                kind: "upstream_down".to_owned(),
+                severity: "error".to_owned(),
+                message: health
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "上游本地代理不可达".to_owned()),
+                detail: None,
+            };
+            if transitioned_down || cooldown_expired {
+                *state.last_upstream_down_alert.write() = Some(now);
+                state.maybe_dispatch_alert(&ev);
+            }
+            state.push_event(ev);
+        }
+    } else if health.reachable {
+        *state.last_upstream_down_alert.write() = None;
+        if health.region_drifted && settings.alert_on_region_change {
+            let ev = GuardEvent {
+                id: Uuid::new_v4().to_string(),
+                ts: Utc::now(),
+                line_id: None,
+                line_name: "本地上游代理".to_owned(),
+                kind: "upstream_drift".to_owned(),
+                severity: "warn".to_owned(),
+                message: format!(
+                    "上游出口地区已切换为 {}（{}ms），你的固定住宅 IP 出口保持锁定不变",
+                    health.country.as_deref().unwrap_or("未知"),
+                    health.latency_ms.unwrap_or(0)
+                ),
+                detail: health.exit_ip.clone(),
+            };
+            state.maybe_dispatch_alert(&ev);
+            state.push_event(ev);
+        }
+    }
+
+    *state.upstream_health.write() = Some(health.clone());
+    health
+}
+
+fn check_expiring_lines(state: &Arc<AppState>) {
+    let now = Utc::now();
+    let today_key = now.format("%Y-%m-%d").to_string();
+    let lines: Vec<FixedLineConfig> = state
+        .config
+        .read()
+        .lines
+        .iter()
+        .filter(|l| l.enabled)
+        .cloned()
+        .collect();
+
+    for line in lines {
+        let Some((_days, severity, message)) = evaluate_expiry_alert(&line, now) else {
+            continue;
+        };
+        let already_sent = state
+            .expiry_alerts_sent
+            .read()
+            .get(&line.id)
+            .is_some_and(|d| d == &today_key);
+        if already_sent {
+            continue;
+        }
+        state
+            .expiry_alerts_sent
+            .write()
+            .insert(line.id.clone(), today_key.clone());
+        let ev = GuardEvent {
+            id: Uuid::new_v4().to_string(),
+            ts: now,
+            line_id: Some(line.id.clone()),
+            line_name: line.name.clone(),
+            kind: "line_expiry".to_owned(),
+            severity: severity.to_owned(),
+            message,
+            detail: line.expires_at.clone(),
+        };
+        state.maybe_dispatch_alert(&ev);
+        state.push_event(ev);
+    }
+}
+
+async fn probe_all_enabled_lines(state: &Arc<AppState>) -> HashMap<String, ProbeReport> {
+    let lines: Vec<FixedLineConfig> = state
+        .config
+        .read()
+        .lines
+        .iter()
+        .filter(|l| l.enabled)
+        .cloned()
+        .collect();
+
+    let mut handles = Vec::new();
+    for line in lines {
+        let gw = Arc::clone(&state.gateway);
+        handles.push(tokio::spawn(async move {
+            let id = line.id.clone();
+            let res = probe::probe_line_and_enforce(&line, &gw, false).await;
+            (id, res)
+        }));
+    }
+
+    for h in handles {
+        if let Ok((id, (mut report, ev))) = h.await {
+            state.enrich_probe_report(&mut report).await;
+            state.maybe_auto_lock_baseline(&id, &report);
+            state.record_probe_health(&report);
+            state.probes.write().insert(id, report);
+            if let Some(e) = ev {
+                state.maybe_dispatch_alert(&e);
+                state.push_event(e);
+            }
+        }
+    }
+
+    let snapshot = state.probes.read().clone();
+    let _ = storage::save_probes(&snapshot);
+    snapshot
+}
+
+/// Shared Fail-Closed workspace launcher used by both the desktop UI and the authenticated
+/// local API (`/api/v1/workspaces/launch`) invoked by Desktop Shortcuts.
+pub(crate) async fn launch_workspace_internal(
+    state: &Arc<AppState>,
+    workspace_id: &str,
+) -> Result<String, String> {
+    let (ws, line) = {
+        let guard = state.config.read();
+        let ws = guard
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id)
+            .cloned()
+            .ok_or_else(|| "未找到该工作空间".to_owned())?;
+        let line = guard
+            .lines
+            .iter()
+            .find(|l| l.id == ws.line_id)
+            .cloned()
+            .ok_or_else(|| "该工作空间绑定的固定专线不存在".to_owned())?;
+        (ws, line)
+    };
+
+    if !line.enabled {
+        return Err("绑定的固定专线未启用，请先启用".to_owned());
+    }
+
+    if let Some(snap) = state
+        .gateway
+        .snapshots()
+        .into_iter()
+        .find(|s| s.line_id == line.id)
+        && snap.gate_state != LineGateState::Active
+    {
+        return Err(format!(
+            "专线「{}」当前处于熔断/暂停状态（{}），已阻止启动以防暴露真实 IP",
+            line.name,
+            snap.pause_reason
+                .unwrap_or_else(|| "请先核验并恢复".to_owned())
+        ));
+    }
+
+    if ws.preflight_check {
+        let fresh = state
+            .probes
+            .read()
+            .get(&line.id)
+            .is_some_and(|p| p.ok && (Utc::now() - p.probed_at).num_seconds() < 120);
+        if !fresh {
+            let (mut report, ev) =
+                probe::probe_line_and_enforce(&line, &state.gateway, false).await;
+            state.enrich_probe_report(&mut report).await;
+            state.maybe_auto_lock_baseline(&line.id, &report);
+            state.record_probe_health(&report);
+            state.probes.write().insert(line.id.clone(), report.clone());
+            let _ = storage::save_probes(&state.probes.read());
+            if let Some(e) = ev {
+                state.maybe_dispatch_alert(&e);
+                state.push_event(e);
+            }
+            if !report.ok {
+                return Err(format!(
+                    "启动前出口核验失败，已取消启动：{}",
+                    report.error.unwrap_or_else(|| "出口不可达".to_owned())
+                ));
+            }
+            if report.lock_triggered {
+                return Err(report
+                    .lock_message
+                    .unwrap_or_else(|| "出口 IP 漂移，已触发熔断并阻止启动".to_owned()));
+            }
+        }
+    }
+
+    let latest_probe = state.probes.read().get(&line.id).cloned();
+    state.cached_profile_footprints.write().remove(&ws.id);
+    let msg = launcher::launch_workspace(&ws, &line, latest_probe.as_ref())
+        .map_err(|e| e.to_string())?;
+    if ws.kind == model::WorkspaceKind::Browser {
+        let exit_ip = latest_probe
+            .as_ref()
+            .and_then(|p| p.exit_ip.as_deref())
+            .or(line.locked_ip.as_deref())
+            .or_else(|| {
+                line.exit
+                    .host
+                    .trim()
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+                    .map(|_| line.exit.host.trim())
+            })
+            .unwrap_or("");
+        let mut tele = state.telemetry.write();
+        telemetry::record_workspace_launch_footprint(
+            &mut tele,
+            &ws.id,
+            &ws.name,
+            &line.id,
+            exit_ip,
+            Utc::now(),
+        );
+        telemetry::save_telemetry_store(&tele);
+    }
+    Ok(msg)
+}
+
+fn resolve_runtime_paths() -> RuntimePaths {
+    let mut search_roots = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        search_roots.push(cwd.clone());
+        if let Some(p) = cwd.parent() {
+            search_roots.push(p.to_path_buf());
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..4 {
+            if let Some(dir) = cur {
+                search_roots.push(dir.to_path_buf());
+                cur = dir.parent();
+            } else {
+                break;
+            }
+        }
+    }
+
+    let find_rel = |rel: &str| -> Option<String> {
+        for root in &search_roots {
+            let candidate = root.join(rel);
+            if candidate.is_file() {
+                return Some(candidate.display().to_string().replace('\\', "/"));
+            }
+        }
+        None
+    };
+
+    let mcp_server_path = find_rel("packages/anchorip-studio-mcp/bin/mcp-server.mjs")
+        .or_else(|| find_rel("resources/mcp/bin/mcp-server.mjs"));
+    let cli_bin_path = find_rel("packages/anchorip-cli/bin/anchor.mjs")
+        .or_else(|| find_rel("resources/cli/bin/anchor.mjs"));
+
+    RuntimePaths {
+        mcp_server_path,
+        cli_bin_path,
+        secret_storage_mode: secrets::secret_storage_mode().to_owned(),
+    }
+}
+
+fn generate_lan_password() -> String {
+    use rand::Rng;
+    const CHARSET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+    let mut rng = rand::thread_rng();
+    (0..12)
+        .map(|_| {
+            let idx = rng.gen_range(0..CHARSET.len());
+            CHARSET[idx] as char
+        })
+        .collect()
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DashboardState {
+    config: StudioConfig,
+    snapshots: Vec<LineRuntimeSnapshot>,
+    upstream_health: Option<UpstreamHealth>,
+    probes: HashMap<String, ProbeReport>,
+    site_probes: HashMap<String, Vec<SiteCheckResult>>,
+    health_summaries: HashMap<String, LineHealthSummary>,
+    workspace_runtime: HashMap<String, WorkspaceRuntimeInfo>,
+    app_router_status: Option<AppRouterStatus>,
+    lan_ip: Option<String>,
+    runtime_paths: RuntimePaths,
+    events: Vec<GuardEvent>,
+    connections: Vec<ConnectionRecord>,
+    browsers: Vec<InstalledBrowser>,
+    star_prompt: telemetry::StarPromptStatus,
+    daily_traffic_bytes: HashMap<String, u64>,
+}
+
+#[tauri::command]
+async fn get_dashboard_state(state: State<'_, Arc<AppState>>) -> Result<DashboardState, String> {
+    let cfg = state.config.read().clone();
+    let probes = state.probes.read().clone();
+
+    // Refresh browser discovery cache at most once per 60s off the UI thread
+    let browsers = {
+        let cached = state
+            .cached_browsers
+            .read()
+            .as_ref()
+            .filter(|(ts, _)| ts.elapsed() < BROWSER_CACHE_TTL)
+            .map(|(_, list)| list.clone());
+        match cached {
+            Some(list) => list,
+            None => {
+                let discovered = tokio::task::spawn_blocking(launcher::discover_browsers)
+                    .await
+                    .unwrap_or_default();
+                *state.cached_browsers.write() = Some((Instant::now(), discovered.clone()));
+                discovered
+            }
+        }
+    };
+
+    // Refresh LAN IPv4 cache at most once per 30s off the UI thread
+    let lan_ip = {
+        let cached = state
+            .cached_lan_ip
+            .read()
+            .as_ref()
+            .filter(|(ts, _)| ts.elapsed() < LAN_IP_CACHE_TTL)
+            .map(|(_, ip)| ip.clone());
+        match cached {
+            Some(ip) => ip,
+            None => {
+                let detected = tokio::task::spawn_blocking(anchor_gateway::detect_lan_ipv4)
+                    .await
+                    .unwrap_or(None);
+                *state.cached_lan_ip.write() = Some((Instant::now(), detected.clone()));
+                detected
+            }
+        }
+    };
+
+    // Compute uncached browser profile sizes in a single background blocking batch (60s TTL)
+    let stale_ws_ids: Vec<String> = {
+        let cache = state.cached_profile_footprints.read();
+        cfg.workspaces
+            .iter()
+            .filter(|w| w.kind == model::WorkspaceKind::Browser)
+            .filter(|w| {
+                cache
+                    .get(&w.id)
+                    .is_none_or(|(ts, _, _, _)| ts.elapsed() >= PROFILE_SIZE_CACHE_TTL)
+            })
+            .map(|w| w.id.clone())
+            .collect()
+    };
+    if !stale_ws_ids.is_empty()
+        && let Ok(fresh) = tokio::task::spawn_blocking(move || {
+            stale_ws_ids
+                .into_iter()
+                .map(|id| {
+                    let (exists, size, dir) = launcher::compute_profile_footprint(&id);
+                    (id, exists, size, dir)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+    {
+        let now = Instant::now();
+        let mut cache = state.cached_profile_footprints.write();
+        for (id, exists, size, dir) in fresh {
+            cache.insert(id, (now, exists, size, dir));
+        }
+    }
+
+    let mut workspace_runtime = HashMap::new();
+    {
+        let cache = state.cached_profile_footprints.read();
+        for ws in &cfg.workspaces {
+            let line = cfg.lines.iter().find(|l| l.id == ws.line_id);
+            let probe = line.and_then(|l| probes.get(&l.id));
+            let footprint = cache
+                .get(&ws.id)
+                .map(|(_, exists, size, dir)| (*exists, *size, dir.clone()));
+            let info = launcher::build_workspace_runtime_info(ws, line, probe, footprint);
+            workspace_runtime.insert(ws.id.clone(), info);
+        }
+    }
+
+    let app_router_status = state.cached_app_router.read().clone();
+    let star_cfg = state.catalog.read().catalog.star_prompt.clone();
+    let today_utc = Utc::now().format("%Y-%m-%d").to_string();
+    let (star_prompt, daily_traffic_bytes) = {
+        let tele = state.telemetry.read();
+        let sp = telemetry::evaluate_star_prompt(&tele, &star_cfg, Utc::now());
+        let map: HashMap<String, u64> = tele
+            .daily_traffic_by_line
+            .iter()
+            .filter(|(_, d)| d.day == today_utc)
+            .map(|(k, d)| (k.clone(), d.accumulated_bytes))
+            .collect();
+        (sp, map)
+    };
+
+    Ok(DashboardState {
+        config: cfg,
+        snapshots: state.gateway.snapshots(),
+        upstream_health: state.upstream_health.read().clone(),
+        probes,
+        site_probes: state.site_probes.read().clone(),
+        health_summaries: health::summarize_all(&state.health.read(), Utc::now()),
+        workspace_runtime,
+        app_router_status,
+        lan_ip,
+        runtime_paths: state.cached_runtime_paths.clone(),
+        events: state.events.read().iter().take(80).cloned().collect(),
+        connections: state.gateway.recent_connections(120),
+        browsers,
+        star_prompt,
+        daily_traffic_bytes,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn save_studio_settings(
+    state: State<'_, Arc<AppState>>,
+    language: Option<String>,
+    theme: Option<String>,
+    guard_enabled: Option<bool>,
+    guard_interval_secs: Option<u64>,
+    minimize_to_tray: Option<bool>,
+    launch_at_login: Option<bool>,
+    start_minimized: Option<bool>,
+    reprobe_on_wake: Option<bool>,
+    telemetry_enabled: Option<bool>,
+    bypass_heavy_domains: Option<bool>,
+    bypass_domains: Option<Vec<String>>,
+    proxycheck_api_key: Option<String>,
+    ipqs_api_key: Option<String>,
+    upstream: Option<UpstreamSettings>,
+    alerts: Option<AlertSettings>,
+) -> Result<StudioConfig, String> {
+    let (cfg, autostart_sync) = {
+        let mut guard = state.config.write();
+        let prev_login = guard.launch_at_login;
+        let prev_min = guard.start_minimized;
+
+        if let Some(l) = language {
+            guard.language = l;
+        }
+        if let Some(t) = theme {
+            guard.theme = t;
+        }
+        if let Some(g) = guard_enabled {
+            guard.guard_enabled = g;
+        }
+        if let Some(i) = guard_interval_secs {
+            guard.guard_interval_secs = i.clamp(30, 3600);
+        }
+        if let Some(m) = minimize_to_tray {
+            guard.minimize_to_tray = m;
+        }
+        if let Some(l) = launch_at_login {
+            guard.launch_at_login = l;
+        }
+        if let Some(sm) = start_minimized {
+            guard.start_minimized = sm;
+        }
+        if let Some(rw) = reprobe_on_wake {
+            guard.reprobe_on_wake = rw;
+        }
+        if let Some(te) = telemetry_enabled {
+            guard.telemetry_enabled = te;
+        }
+        if let Some(bh) = bypass_heavy_domains {
+            guard.bypass_heavy_domains = bh;
+        }
+        if let Some(bd) = bypass_domains {
+            guard.bypass_domains = bd
+                .into_iter()
+                .map(|d| local_api::normalize_domain(&d))
+                .filter(|d| !d.is_empty())
+                .collect();
+        }
+        if let Some(pc) = proxycheck_api_key {
+            let clean = pc.trim().to_owned();
+            guard.proxycheck_api_key = (!clean.is_empty()).then_some(clean);
+        }
+        if let Some(iq) = ipqs_api_key {
+            let clean = iq.trim().to_owned();
+            guard.ipqs_api_key = (!clean.is_empty()).then_some(clean);
+        }
+        if let Some(u) = upstream {
+            guard.upstream = u;
+            let (_, effective) = upstream::resolve_effective_upstream(&guard.upstream);
+            state.gateway.set_upstream(effective);
+        }
+        if let Some(a) = alerts {
+            guard.alerts = a;
+        }
+
+        let need_autostart_sync =
+            guard.launch_at_login != prev_login || (guard.launch_at_login && guard.start_minimized != prev_min);
+        let sync_tuple = if need_autostart_sync {
+            Some((guard.launch_at_login, guard.start_minimized))
+        } else {
+            None
+        };
+
+        storage::save_config(&guard).map_err(|e| e.to_string())?;
+        (guard.clone(), sync_tuple)
+    };
+
+    if let Some((enabled, minimized)) = autostart_sync {
+        autostart::apply_launch_at_login(enabled, minimized).map_err(|e| e.to_string())?;
+    }
+
+    Ok(cfg)
+}
+
+#[tauri::command]
+async fn check_upstream_health(state: State<'_, Arc<AppState>>) -> Result<UpstreamHealth, String> {
+    Ok(run_upstream_check(&state, true).await)
+}
+
+#[tauri::command]
+async fn upsert_line(
+    state: State<'_, Arc<AppState>>,
+    mut line: FixedLineConfig,
+) -> Result<StudioConfig, String> {
+    let (cfg, saved_id, saved_manual_paused, saved_limit_mb) = {
+        let mut guard = state.config.write();
+        if line.id.trim().is_empty() {
+            line.id = format!("line_{}", &Uuid::new_v4().simple().to_string()[..10]);
+        }
+        if line.local_port == 0 {
+            line.local_port = storage::next_free_port(&guard.lines);
+        }
+        if guard
+            .lines
+            .iter()
+            .any(|existing| existing.id != line.id && existing.local_port == line.local_port)
+        {
+            return Err(format!("本地端口 :{} 已被其他专线占用", line.local_port));
+        }
+        if line.chain_mode == ChainMode::JumpChain && line.jump.is_none() {
+            return Err("三跳白名单模式必须填写跳板代理（Jump VPS）地址与端口".to_owned());
+        }
+        let saved_id = line.id.clone();
+        let saved_manual_paused = line.manual_paused;
+        let saved_limit_mb = line.daily_traffic_limit_mb;
+        if let Some(slot) = guard.lines.iter_mut().find(|l| l.id == line.id) {
+            *slot = line;
+        } else {
+            guard.lines.push(line);
+        }
+        storage::save_config(&guard).map_err(|e| e.to_string())?;
+        (guard.clone(), saved_id, saved_manual_paused, saved_limit_mb)
+    };
+
+    // Re-arm daily traffic budget flags if the user raised or cleared the daily MB limit
+    {
+        let mut tele = state.telemetry.write();
+        if let Some(entry) = tele.daily_traffic_by_line.get_mut(&saved_id) {
+            match saved_limit_mb.filter(|&m| m > 0) {
+                Some(limit_mb) => {
+                    let limit_bytes = limit_mb.saturating_mul(1024 * 1024);
+                    let warn_bytes = limit_bytes.saturating_mul(80) / 100;
+                    let mut changed = false;
+                    if entry.accumulated_bytes < limit_bytes && entry.paused_100 {
+                        entry.paused_100 = false;
+                        changed = true;
+                    }
+                    if entry.accumulated_bytes < warn_bytes && entry.warned_80 {
+                        entry.warned_80 = false;
+                        changed = true;
+                    }
+                    if changed {
+                        telemetry::save_telemetry_store(&tele);
+                    }
+                }
+                None if entry.paused_100 || entry.warned_80 => {
+                    entry.paused_100 = false;
+                    entry.warned_80 = false;
+                    telemetry::save_telemetry_store(&tele);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    state.refresh_app_router_cache(&cfg);
+    state
+        .gateway
+        .sync_lines(state.line_specs())
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if state.gateway.gate_state_of(&saved_id) != Some(LineGateState::PausedByLock) {
+        if saved_manual_paused {
+            state.gateway.pause_line(
+                &saved_id,
+                LineGateState::PausedManual,
+                "已手动暂停该专线转发".to_owned(),
+            );
+        } else if state.gateway.gate_state_of(&saved_id) == Some(LineGateState::PausedManual) {
+            state.gateway.resume_line(&saved_id);
+        }
+    }
+    Ok(cfg)
+}
+
+/// Atomic Zero-Disruption Smooth IP Swap (Keep Local Port & All Bindings):
+/// Pre-verifies the new residential proxy on an ephemeral loopback port FIRST; only after
+/// verification passes does it atomically swap `line.exit`, refresh locked baseline, and
+/// restart that single line on the EXACT SAME `local_port`.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn replace_line_exit(
+    state: State<'_, Arc<AppState>>,
+    line_id: String,
+    raw_proxy: Option<String>,
+    exit: Option<ProxyEndpoint>,
+    chain_mode: Option<ChainMode>,
+    jump: Option<ProxyEndpoint>,
+    provider_name: Option<String>,
+    expires_at: Option<String>,
+    monthly_cost_usd: Option<f64>,
+) -> Result<(StudioConfig, ProbeReport), String> {
+    let existing = state
+        .config
+        .read()
+        .lines
+        .iter()
+        .find(|l| l.id == line_id)
+        .cloned()
+        .ok_or_else(|| "未找到指定固定专线".to_owned())?;
+
+    let new_exit = if let Some(ep) = exit {
+        ep
+    } else if let Some(raw) = raw_proxy.as_deref().filter(|s| !s.trim().is_empty()) {
+        storage::parse_single_proxy(raw)
+            .map(|(ep, _)| ep)
+            .ok_or_else(|| {
+                "无法解析新代理地址，支持 socks5://user:pass@ip:port 或 ip:port:user:pass".to_owned()
+            })?
+    } else {
+        return Err("请填写或粘贴新的住宅代理地址".to_owned());
+    };
+
+    let target_chain = chain_mode.unwrap_or(existing.chain_mode);
+    let target_jump = jump.or_else(|| existing.jump.clone());
+    if target_chain == ChainMode::JumpChain && target_jump.is_none() {
+        return Err("三跳白名单模式缺少跳板代理配置".to_owned());
+    }
+
+    // Step 1: Isolate-probe the candidate exit on an ephemeral port before touching live line
+    let temp_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|e| e.to_string())?;
+    let temp_port = temp_listener.local_addr().map_err(|e| e.to_string())?.port();
+    drop(temp_listener);
+
+    let temp_gw = GatewayManager::new();
+    let up_settings = state.config.read().upstream.clone();
+    let (_, effective_up) = upstream::resolve_effective_upstream(&up_settings);
+    temp_gw.set_upstream(effective_up);
+
+    let mut temp_line = existing.clone();
+    temp_line.local_port = temp_port;
+    temp_line.chain_mode = target_chain;
+    temp_line.jump = target_jump.clone();
+    temp_line.exit = new_exit.clone();
+
+    temp_gw
+        .sync_lines(vec![LineSpec {
+            id: temp_line.id.clone(),
+            name: temp_line.name.clone(),
+            local_port: temp_port,
+            enabled: true,
+            chain_mode: target_chain,
+            jump: target_jump.clone(),
+            exit: new_exit.clone(),
+            lan_share: false,
+            lan_username: None,
+            lan_password: None,
+        }])
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let (mut report, _) = probe::probe_line_and_enforce(&temp_line, &temp_gw, true).await;
+    temp_gw.shutdown_all();
+    state.enrich_probe_report(&mut report).await;
+
+    if !report.ok || report.exit_ip.is_none() {
+        return Err(format!(
+            "新住宅代理预检失败，已保持原专线（:{}）不受影响：{}",
+            existing.local_port,
+            report.error.unwrap_or_else(|| "出口不可达".to_owned())
+        ));
+    }
+    if existing.protection_mode == ProtectionMode::ExactIpLock && !report.dual_source_match {
+        return Err(
+            "新住宅代理双源出口 IP 不一致（未通过严格锁定核验），已放弃替换并保持原专线不变"
+                .to_owned(),
+        );
+    }
+
+    let new_ip = report.exit_ip.clone().unwrap();
+    let old_ip = existing.locked_ip.clone();
+    report.line_id = line_id.clone();
+
+    // Step 2: Atomically commit new exit on the exact same line_id & local_port
+    let cfg = {
+        let mut guard = state.config.write();
+        let target = guard
+            .lines
+            .iter_mut()
+            .find(|l| l.id == line_id)
+            .ok_or_else(|| "专线已被移除".to_owned())?;
+        target.exit = new_exit;
+        target.chain_mode = target_chain;
+        target.jump = target_jump;
+        target.manual_paused = false;
+        if target.protection_mode != ProtectionMode::AlertOnly || target.locked_ip.is_some() {
+            target.locked_ip = Some(new_ip.clone());
+        }
+        if report.country_code.is_some() {
+            target.locked_country_code = report.country_code.clone();
+        }
+        if let Some(p) = provider_name.filter(|s| !s.trim().is_empty()) {
+            target.provider_name = Some(p);
+        }
+        if let Some(exp) = expires_at.filter(|s| !s.trim().is_empty()) {
+            target.expires_at = Some(exp);
+        }
+        if let Some(cost) = monthly_cost_usd {
+            target.monthly_cost_usd = Some(cost);
+        }
+        storage::save_config(&guard).map_err(|e| e.to_string())?;
+        guard.clone()
+    };
+
+    state
+        .gateway
+        .sync_lines(state.line_specs())
+        .await
+        .map_err(|e| e.to_string())?;
+    state.gateway.resume_line(&line_id);
+    state.record_probe_health(&report);
+    {
+        let mut probes = state.probes.write();
+        probes.insert(line_id.clone(), report.clone());
+        let _ = storage::save_probes(&probes);
+    }
+
+    state.push_event(GuardEvent {
+        id: Uuid::new_v4().to_string(),
+        ts: Utc::now(),
+        line_id: Some(line_id),
+        line_name: existing.name,
+        kind: "exit_replaced".to_owned(),
+        severity: "ok".to_owned(),
+        message: format!(
+            "已保端口 (:{} ) 平滑更换固定出口至 {} ({} · {}分)，绑定的工作空间与 PAC 规则无需修改",
+            existing.local_port, new_ip, report.grade, report.score
+        ),
+        detail: old_ip.map(|o| format!("{o} -> {new_ip}")),
+    });
+
+    Ok((cfg, report))
+}
+
+#[tauri::command]
+async fn batch_import_lines(
+    state: State<'_, Arc<AppState>>,
+    raw_text: String,
+    chain_mode: ChainMode,
+) -> Result<(usize, StudioConfig), String> {
+    let (added, cfg) = {
+        let mut guard = state.config.write();
+        let parsed = storage::parse_batch_proxy_lines(&raw_text, &guard.lines, chain_mode);
+        let count = parsed.len();
+        guard.lines.extend(parsed);
+        storage::save_config(&guard).map_err(|e| e.to_string())?;
+        (count, guard.clone())
+    };
+    state
+        .gateway
+        .sync_lines(state.line_specs())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok((added, cfg))
+}
+
+#[tauri::command]
+async fn delete_line(
+    state: State<'_, Arc<AppState>>,
+    line_id: String,
+) -> Result<StudioConfig, String> {
+    let cfg = {
+        let mut guard = state.config.write();
+        guard.lines.retain(|l| l.id != line_id);
+        guard.pac_rules.retain(|r| r.line_id != line_id);
+        guard.app_routes.retain(|r| r.line_id != line_id);
+        storage::save_config(&guard).map_err(|e| e.to_string())?;
+        guard.clone()
+    };
+    state.gateway.resume_line(&line_id);
+    state.probes.write().remove(&line_id);
+    let _ = storage::save_probes(&state.probes.read());
+    state.site_probes.write().remove(&line_id);
+    {
+        let mut health_guard = state.health.write();
+        if health_guard.remove(&line_id).is_some() {
+            let _ = health::save_health_store(&health_guard);
+        }
+    }
+    state.refresh_app_router_cache(&cfg);
+    state
+        .gateway
+        .sync_lines(state.line_specs())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(cfg)
+}
+
+#[tauri::command]
+async fn probe_line(
+    state: State<'_, Arc<AppState>>,
+    line_id: String,
+) -> Result<ProbeReport, String> {
+    let line = state
+        .config
+        .read()
+        .lines
+        .iter()
+        .find(|l| l.id == line_id)
+        .cloned()
+        .ok_or_else(|| "未找到指定专线".to_owned())?;
+
+    let (mut report, ev) = probe::probe_line_and_enforce(&line, &state.gateway, false).await;
+    state.enrich_probe_report(&mut report).await;
+    state.maybe_auto_lock_baseline(&line_id, &report);
+    state.record_probe_health(&report);
+    {
+        let mut probes = state.probes.write();
+        probes.insert(line_id, report.clone());
+        let _ = storage::save_probes(&probes);
+    }
+    if let Some(e) = ev {
+        state.maybe_dispatch_alert(&e);
+        state.push_event(e);
+    }
+    Ok(report)
+}
+
+#[tauri::command]
+async fn probe_all_lines(
+    state: State<'_, Arc<AppState>>,
+) -> Result<HashMap<String, ProbeReport>, String> {
+    Ok(probe_all_enabled_lines(&state).await)
+}
+
+#[tauri::command]
+async fn toggle_line_lan_share(
+    state: State<'_, Arc<AppState>>,
+    line_id: String,
+    enabled: bool,
+    regenerate_password: Option<bool>,
+) -> Result<StudioConfig, String> {
+    let cfg = {
+        let mut guard = state.config.write();
+        let line = guard
+            .lines
+            .iter_mut()
+            .find(|l| l.id == line_id)
+            .ok_or_else(|| "未找到指定固定专线".to_owned())?;
+        line.lan_share = enabled;
+        if enabled {
+            if line
+                .lan_username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                line.lan_username = Some("anchor".to_owned());
+            }
+            if regenerate_password == Some(true)
+                || line
+                    .lan_password
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+            {
+                line.lan_password = Some(generate_lan_password());
+            }
+        }
+        storage::save_config(&guard).map_err(|e| e.to_string())?;
+        guard.clone()
+    };
+    state
+        .gateway
+        .sync_lines(state.line_specs())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(cfg)
+}
+
+#[tauri::command]
+fn batch_set_lines_lock(
+    state: State<'_, Arc<AppState>>,
+    protection_mode: ProtectionMode,
+) -> Result<(usize, StudioConfig), String> {
+    let probes = state.probes.read().clone();
+    let mut to_resume = Vec::new();
+    let mut guard = state.config.write();
+    let mut updated = 0usize;
+    for line in guard.lines.iter_mut().filter(|l| l.enabled) {
+        line.protection_mode = protection_mode;
+        if let Some(p) = probes.get(&line.id)
+            && p.ok
+        {
+            if line.locked_ip.is_none() && p.exit_ip.is_some() {
+                line.locked_ip = p.exit_ip.clone();
+            }
+            if line.locked_country_code.is_none() && p.country_code.is_some() {
+                line.locked_country_code = p.country_code.clone();
+            }
+        }
+        if protection_mode == ProtectionMode::AlertOnly && !line.manual_paused {
+            to_resume.push(line.id.clone());
+        }
+        updated += 1;
+    }
+    storage::save_config(&guard).map_err(|e| e.to_string())?;
+    let cfg = guard.clone();
+    drop(guard);
+    for id in to_resume {
+        state.gateway.resume_line(&id);
+    }
+    Ok((updated, cfg))
+}
+
+#[tauri::command]
+async fn probe_line_sites(
+    state: State<'_, Arc<AppState>>,
+    line_id: String,
+    suite: String,
+    custom_urls: Option<Vec<String>>,
+) -> Result<Vec<SiteCheckResult>, String> {
+    let line = state
+        .config
+        .read()
+        .lines
+        .iter()
+        .find(|l| l.id == line_id)
+        .cloned()
+        .ok_or_else(|| "未找到指定固定专线".to_owned())?;
+    if !line.enabled {
+        return Err("该专线当前未启用，请先启用".to_owned());
+    }
+    if let Some(snap) = state
+        .gateway
+        .snapshots()
+        .into_iter()
+        .find(|s| s.line_id == line.id)
+        && snap.gate_state != LineGateState::Active
+    {
+        return Err(format!(
+            "专线「{}」处于熔断/暂停状态，无法发起目标站直通拨测",
+            line.name
+        ));
+    }
+    let extra = custom_urls.unwrap_or_default();
+    let results = site_probe::probe_targets_via_local_port(line.local_port, &suite, &extra).await;
+    state
+        .site_probes
+        .write()
+        .insert(line_id, results.clone());
+    Ok(results)
+}
+
+#[tauri::command]
+async fn probe_adhoc_sites(
+    state: State<'_, Arc<AppState>>,
+    raw_proxy: String,
+    chain_mode: ChainMode,
+    suite: String,
+    custom_urls: Option<Vec<String>>,
+) -> Result<Vec<SiteCheckResult>, String> {
+    let (endpoint, label) = storage::parse_single_proxy(&raw_proxy).ok_or_else(|| {
+        "无法解析代理地址，支持 socks5://user:pass@ip:port 或 ip:port:user:pass".to_owned()
+    })?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|e| e.to_string())?;
+    let temp_port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    drop(listener);
+
+    let temp_gw = GatewayManager::new();
+    let up_settings = state.config.read().upstream.clone();
+    let (_, effective_up) = upstream::resolve_effective_upstream(&up_settings);
+    temp_gw.set_upstream(effective_up);
+
+    temp_gw
+        .sync_lines(vec![LineSpec {
+            id: "adhoc_sites".to_owned(),
+            name: label.unwrap_or_else(|| format!("{}:{}", endpoint.host, endpoint.port)),
+            local_port: temp_port,
+            enabled: true,
+            chain_mode,
+            jump: None,
+            exit: endpoint,
+            lan_share: false,
+            lan_username: None,
+            lan_password: None,
+        }])
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let extra = custom_urls.unwrap_or_default();
+    let results = site_probe::probe_targets_via_local_port(temp_port, &suite, &extra).await;
+    temp_gw.shutdown_all();
+    Ok(results)
+}
+
+#[tauri::command]
+fn batch_upsert_pac_rules(
+    state: State<'_, Arc<AppState>>,
+    domains: Vec<String>,
+    line_id: String,
+    note: Option<String>,
+) -> Result<(usize, StudioConfig), String> {
+    let cleaned: Vec<String> = domains
+        .into_iter()
+        .map(|d| local_api::normalize_domain(&d))
+        .filter(|d| !d.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return Err("请至少提供一个有效域名".to_owned());
+    }
+    let mut guard = state.config.write();
+    let mut count = 0usize;
+    let note_str = note.unwrap_or_default();
+    for domain in cleaned {
+        count += 1;
+        if let Some(existing) = guard
+            .pac_rules
+            .iter_mut()
+            .find(|r| r.domain.eq_ignore_ascii_case(&domain))
+        {
+            existing.line_id = line_id.clone();
+            existing.enabled = true;
+            if !note_str.is_empty() {
+                existing.note = note_str.clone();
+            }
+        } else {
+            guard.pac_rules.push(PacRule {
+                id: format!("pac_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                domain,
+                line_id: line_id.clone(),
+                enabled: true,
+                note: note_str.clone(),
+            });
+        }
+    }
+    storage::save_config(&guard).map_err(|e| e.to_string())?;
+    Ok((count, guard.clone()))
+}
+
+#[tauri::command]
+fn set_line_lock_baseline(
+    state: State<'_, Arc<AppState>>,
+    line_id: String,
+    protection_mode: ProtectionMode,
+    locked_ip: Option<String>,
+    locked_country_code: Option<String>,
+) -> Result<StudioConfig, String> {
+    let (cfg, should_resume) = {
+        let mut guard = state.config.write();
+        let line = guard
+            .lines
+            .iter_mut()
+            .find(|l| l.id == line_id)
+            .ok_or_else(|| "未找到指定专线".to_owned())?;
+        line.protection_mode = protection_mode;
+        line.locked_ip = locked_ip;
+        line.locked_country_code = locked_country_code;
+        let resume = protection_mode == ProtectionMode::AlertOnly && !line.manual_paused;
+        storage::save_config(&guard).map_err(|e| e.to_string())?;
+        (guard.clone(), resume)
+    };
+    if should_resume {
+        state.gateway.resume_line(&line_id);
+    }
+    Ok(cfg)
+}
+
+/// Atomic Exit-Swap & Resume (Strict Zero-Leak Verification):
+/// Keeps the live fixed port Fail-Closed (`PausedByLock`) throughout verification by probing on an
+/// isolated ephemeral loopback port FIRST; lifts the live Kill-Switch ONLY after dual-source exit
+/// verification succeeds and the new baseline is persisted to disk.
+#[tauri::command]
+async fn confirm_exit_swap_and_resume(
+    state: State<'_, Arc<AppState>>,
+    line_id: String,
+) -> Result<ProbeReport, String> {
+    let line = state
+        .config
+        .read()
+        .lines
+        .iter()
+        .find(|l| l.id == line_id)
+        .cloned()
+        .ok_or_else(|| "未找到指定专线".to_owned())?;
+
+    let temp_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|e| e.to_string())?;
+    let temp_port = temp_listener.local_addr().map_err(|e| e.to_string())?.port();
+    drop(temp_listener);
+
+    let temp_gw = GatewayManager::new();
+    let up_settings = state.config.read().upstream.clone();
+    let (_, effective_up) = upstream::resolve_effective_upstream(&up_settings);
+    temp_gw.set_upstream(effective_up);
+
+    let mut temp_line = line.clone();
+    temp_line.local_port = temp_port;
+
+    temp_gw
+        .sync_lines(vec![LineSpec {
+            id: temp_line.id.clone(),
+            name: temp_line.name.clone(),
+            local_port: temp_port,
+            enabled: true,
+            chain_mode: temp_line.chain_mode,
+            jump: temp_line.jump.clone(),
+            exit: temp_line.exit.clone(),
+            lan_share: false,
+            lan_username: None,
+            lan_password: None,
+        }])
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let (mut report, _) = probe::probe_line_and_enforce(&temp_line, &temp_gw, true).await;
+    temp_gw.shutdown_all();
+    state.enrich_probe_report(&mut report).await;
+    report.line_id = line_id.clone();
+
+    if !report.ok || report.exit_ip.is_none() || !report.dual_source_match {
+        state.gateway.pause_line(
+            &line_id,
+            LineGateState::PausedByLock,
+            "复测双源不一致或探测失败，保持熔断保护".to_owned(),
+        );
+        return Err("重新实测未通过双源一致核验，已保持熔断保护（正式端口未放行任何流量）".to_owned());
+    }
+
+    let new_ip = report.exit_ip.clone().unwrap();
+    {
+        let mut guard = state.config.write();
+        if let Some(target) = guard.lines.iter_mut().find(|l| l.id == line_id) {
+            target.locked_ip = Some(new_ip.clone());
+            target.manual_paused = false;
+            if report.country_code.is_some() {
+                target.locked_country_code = report.country_code.clone();
+            }
+        }
+        if let Err(err) = storage::save_config(&guard) {
+            state.gateway.pause_line(
+                &line_id,
+                LineGateState::PausedByLock,
+                format!("保存新基准失败，保持熔断: {err}"),
+            );
+            return Err(format!("保存新基准失败: {err}"));
+        }
+    }
+
+    // Lift live Kill-Switch ONLY after isolated dual-source verification and disk commit succeeded
+    state.gateway.resume_line(&line_id);
+    state.record_probe_health(&report);
+    state.probes.write().insert(line_id.clone(), report.clone());
+    let _ = storage::save_probes(&state.probes.read());
+    state.push_event(GuardEvent {
+        id: Uuid::new_v4().to_string(),
+        ts: Utc::now(),
+        line_id: Some(line_id),
+        line_name: line.name,
+        kind: "resumed".to_owned(),
+        severity: "ok".to_owned(),
+        message: format!("已在隔离端口核验通过新固定出口 {} 并恢复正式通道放行", new_ip),
+        detail: None,
+    });
+    Ok(report)
+}
+
+#[tauri::command]
+fn toggle_line_pause(
+    state: State<'_, Arc<AppState>>,
+    line_id: String,
+    paused: bool,
+) -> Result<Vec<LineRuntimeSnapshot>, String> {
+    if state.gateway.gate_state_of(&line_id) == Some(LineGateState::PausedByLock) {
+        return Err(
+            "该专线已触发防漂移熔断保护，请先点击「复测并确认更换出口」解除锁定，不可直接手动切换"
+                .to_owned(),
+        );
+    }
+    let last_probe = state.probes.read().get(&line_id).cloned();
+    {
+        let mut guard = state.config.write();
+        let line = guard
+            .lines
+            .iter_mut()
+            .find(|l| l.id == line_id)
+            .ok_or_else(|| "未找到指定专线".to_owned())?;
+        if let Some(reason) = has_unconfirmed_drift_lock(line, last_probe.as_ref()) {
+            state
+                .gateway
+                .pause_line(&line_id, LineGateState::PausedByLock, reason);
+            return Err(
+                "该专线处于未解除的防漂移锁定状态，请先点击「复测并确认更换出口」后再恢复"
+                    .to_owned(),
+            );
+        }
+        line.manual_paused = paused;
+        storage::save_config(&guard).map_err(|e| e.to_string())?;
+    }
+    if paused {
+        state.gateway.pause_line(
+            &line_id,
+            LineGateState::PausedManual,
+            "已手动暂停该专线转发".to_owned(),
+        );
+    } else {
+        state.gateway.resume_line(&line_id);
+    }
+    Ok(state.gateway.snapshots())
+}
+
+#[tauri::command]
+fn upsert_workspace(
+    state: State<'_, Arc<AppState>>,
+    mut ws: WorkspaceConfig,
+) -> Result<StudioConfig, String> {
+    let mut guard = state.config.write();
+    if ws.id.trim().is_empty() {
+        ws.id = format!("ws_{}", &Uuid::new_v4().simple().to_string()[..10]);
+        ws.created_at = Utc::now();
+    }
+    if let Some(slot) = guard.workspaces.iter_mut().find(|w| w.id == ws.id) {
+        *slot = ws;
+    } else {
+        guard.workspaces.push(ws);
+    }
+    storage::save_config(&guard).map_err(|e| e.to_string())?;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+fn delete_workspace(
+    state: State<'_, Arc<AppState>>,
+    workspace_id: String,
+) -> Result<StudioConfig, String> {
+    let mut guard = state.config.write();
+    guard.workspaces.retain(|w| w.id != workspace_id);
+    storage::save_config(&guard).map_err(|e| e.to_string())?;
+    state.cached_profile_footprints.write().remove(&workspace_id);
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+async fn launch_workspace(
+    state: State<'_, Arc<AppState>>,
+    workspace_id: String,
+) -> Result<String, String> {
+    launch_workspace_internal(&state, &workspace_id).await
+}
+
+#[tauri::command]
+fn create_workspace_shortcut(
+    state: State<'_, Arc<AppState>>,
+    workspace_id: String,
+) -> Result<String, String> {
+    let guard = state.config.read();
+    let ws = guard
+        .workspaces
+        .iter()
+        .find(|w| w.id == workspace_id)
+        .ok_or_else(|| "未找到该工作空间".to_owned())?;
+    let line = guard
+        .lines
+        .iter()
+        .find(|l| l.id == ws.line_id)
+        .ok_or_else(|| "该工作空间绑定的固定专线不存在".to_owned())?;
+    let probe = state.probes.read().get(&line.id).cloned();
+    launcher::create_desktop_shortcut(ws, line, probe.as_ref()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn clear_workspace_cache(
+    state: State<'_, Arc<AppState>>,
+    workspace_id: String,
+) -> Result<u64, String> {
+    let freed = launcher::clear_workspace_cache(&workspace_id).map_err(|e| e.to_string())?;
+    state.cached_profile_footprints.write().remove(&workspace_id);
+    Ok(freed)
+}
+
+#[tauri::command]
+fn open_workspace_profile_dir(workspace_id: String) -> Result<String, String> {
+    launcher::open_workspace_profile_dir(&workspace_id).map_err(|e| e.to_string())
+}
+
+async fn refresh_provider_catalog_inner(
+    state: &Arc<AppState>,
+    force: bool,
+) -> ProviderCatalog {
+    let _refresh_guard = if force {
+        state.catalog_refresh_lock.lock().await
+    } else {
+        if !state.catalog.read().is_stale() {
+            return state.catalog.read().catalog.clone();
+        }
+        match state.catalog_refresh_lock.try_lock() {
+            Ok(g) => g,
+            Err(_) => return state.catalog.read().catalog.clone(),
+        }
+    };
+
+    let (etag, last_modified) = {
+        let guard = state.catalog.read();
+        (guard.etag.clone(), guard.last_modified.clone())
+    };
+
+    let outcome = providers::fetch_remote_conditional(
+        if force { None } else { etag.as_deref() },
+        if force { None } else { last_modified.as_deref() },
+    )
+    .await;
+
+    let (snapshot, changed) = {
+        let mut guard = state.catalog.write();
+        guard.last_checked = Some(Instant::now());
+        match outcome {
+            providers::FetchOutcome::Updated {
+                catalog,
+                etag: next_etag,
+                last_modified: next_lm,
+            } => {
+                let next_cat = *catalog;
+                let changed = guard.catalog != next_cat;
+                guard.catalog = next_cat;
+                guard.etag = next_etag;
+                guard.last_modified = next_lm;
+                guard.fetched_at = Some(Utc::now().to_rfc3339());
+                providers::persist_runtime_cache(&guard);
+                (guard.catalog.clone(), changed)
+            }
+            providers::FetchOutcome::NotModified | providers::FetchOutcome::Failed => {
+                (guard.catalog.clone(), false)
+            }
+        }
+    };
+
+    if changed && let Some(app) = state.app_handle.read().as_ref() {
+        let _ = app.emit("catalog-updated", &snapshot);
+    }
+
+    snapshot
+}
+
+#[tauri::command]
+async fn get_provider_catalog(
+    state: State<'_, Arc<AppState>>,
+    force: Option<bool>,
+) -> Result<ProviderCatalog, String> {
+    let st = Arc::clone(&state);
+    if force.unwrap_or(false) {
+        return Ok(refresh_provider_catalog_inner(&st, true).await);
+    }
+    // Stale-while-revalidate: return cached catalog immediately (0ms),
+    // and silently refresh in background if TTL has elapsed.
+    let current = st.catalog.read().catalog.clone();
+    if st.catalog.read().is_stale() {
+        let bg = Arc::clone(&st);
+        tauri::async_runtime::spawn(async move {
+            let _ = refresh_provider_catalog_inner(&bg, false).await;
+        });
+    }
+    Ok(current)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalRoutingPresetsResponse {
+    path: String,
+    exists: bool,
+    presets: Option<providers::RemoteRoutingPresets>,
+}
+
+fn local_routing_presets_path() -> Result<std::path::PathBuf, String> {
+    storage::data_dir()
+        .map(|d| d.join("routing_presets.local.json"))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_local_routing_presets() -> Result<LocalRoutingPresetsResponse, String> {
+    let path = local_routing_presets_path()?;
+    if !path.is_file() {
+        return Ok(LocalRoutingPresetsResponse {
+            path: path.display().to_string(),
+            exists: false,
+            presets: None,
+        });
+    }
+    let raw = std::fs::read_to_string(&path).map_err(|e| format!("读取本地规则库失败: {e}"))?;
+    let parsed: providers::RemoteRoutingPresets =
+        serde_json::from_str(&raw).map_err(|e| format!("本地规则库 JSON 格式有误: {e}"))?;
+    Ok(LocalRoutingPresetsResponse {
+        path: path.display().to_string(),
+        exists: true,
+        presets: Some(providers::sanitize_routing_presets(parsed)),
+    })
+}
+
+#[tauri::command]
+fn save_local_routing_presets(
+    state: State<'_, Arc<AppState>>,
+    presets: providers::RemoteRoutingPresets,
+) -> Result<LocalRoutingPresetsResponse, String> {
+    let path = local_routing_presets_path()?;
+    let cleaned = providers::sanitize_routing_presets(presets);
+    let body = serde_json::to_string_pretty(&cleaned).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &body).map_err(|e| e.to_string())?;
+    if path.exists() {
+        let _ = std::fs::remove_file(&path);
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+
+    let resp = LocalRoutingPresetsResponse {
+        path: path.display().to_string(),
+        exists: true,
+        presets: Some(cleaned),
+    };
+    if let Some(app) = state.app_handle.read().as_ref() {
+        let _ = app.emit("routing-presets-updated", &resp);
+    }
+    Ok(resp)
+}
+
+#[tauri::command]
+fn open_local_routing_presets_file() -> Result<String, String> {
+    let path = local_routing_presets_path()?;
+    if !path.is_file() {
+        let starter = providers::RemoteRoutingPresets {
+            version: Some(Utc::now().format("%Y-%m-%d.local").to_string()),
+            updated_at: Some(Utc::now().to_rfc3339()),
+            site_presets: vec![providers::SiteRoutingPresetPatch {
+                id: "site-claude".to_owned(),
+                category: Some("ai".to_owned()),
+                name_zh: Some("Claude / Anthropic".to_owned()),
+                name_en: Some("Claude / Anthropic".to_owned()),
+                desc_zh: Some("网页、Console、Claude Code 与官方 IP 段全覆盖".to_owned()),
+                desc_en: Some("Claude web, platform, CLI & official IPv4 CIDRs".to_owned()),
+                icon_id: Some("claude-web".to_owned()),
+                badge_bg: Some("#D97757".to_owned()),
+                badge_fg: Some("#FFFFFF".to_owned()),
+                short_code: Some("CL".to_owned()),
+                domains: vec![
+                    "claude.ai".to_owned(),
+                    "claude.com".to_owned(),
+                    "anthropic.com".to_owned(),
+                    "claudeusercontent.com".to_owned(),
+                    "160.79.104.0/23".to_owned(),
+                    "153.61.224.0/22".to_owned(),
+                ],
+                hidden: false,
+            }],
+            app_presets: vec![],
+            heavy_bypass_domains: vec![],
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&starter) {
+            let _ = std::fs::write(&path, json);
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{}", path.display()))
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg("-R").arg(&path).spawn();
+    }
+    Ok(path.display().to_string())
+}
+
+#[tauri::command]
+fn upsert_pac_rule(
+    state: State<'_, Arc<AppState>>,
+    domain: String,
+    line_id: String,
+    note: Option<String>,
+) -> Result<StudioConfig, String> {
+    let clean = local_api::normalize_domain(&domain);
+    if clean.is_empty() {
+        return Err("请输入有效域名、单个 IP 或 IPv4 网段（例如 chatgpt.com 或 203.0.113.0/24）".to_owned());
+    }
+    let mut guard = state.config.write();
+    if let Some(existing) = guard
+        .pac_rules
+        .iter_mut()
+        .find(|r| r.domain.eq_ignore_ascii_case(&clean))
+    {
+        existing.line_id = line_id;
+        existing.enabled = true;
+        if let Some(n) = note {
+            existing.note = n;
+        }
+    } else {
+        guard.pac_rules.push(PacRule {
+            id: format!("pac_{}", &Uuid::new_v4().simple().to_string()[..8]),
+            domain: clean,
+            line_id,
+            enabled: true,
+            note: note.unwrap_or_default(),
+        });
+    }
+    storage::save_config(&guard).map_err(|e| e.to_string())?;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+fn batch_delete_pac_rules(
+    state: State<'_, Arc<AppState>>,
+    domains: Vec<String>,
+) -> Result<(usize, StudioConfig), String> {
+    let targets: std::collections::HashSet<String> = domains
+        .into_iter()
+        .map(|d| local_api::normalize_domain(&d))
+        .filter(|d| !d.is_empty())
+        .collect();
+    if targets.is_empty() {
+        return Ok((0, state.config.read().clone()));
+    }
+    let mut guard = state.config.write();
+    let before = guard.pac_rules.len();
+    guard
+        .pac_rules
+        .retain(|r| !targets.contains(&local_api::normalize_domain(&r.domain)));
+    let removed = before.saturating_sub(guard.pac_rules.len());
+    storage::save_config(&guard).map_err(|e| e.to_string())?;
+    Ok((removed, guard.clone()))
+}
+
+#[tauri::command]
+fn delete_pac_rule(
+    state: State<'_, Arc<AppState>>,
+    rule_id: String,
+) -> Result<StudioConfig, String> {
+    let mut guard = state.config.write();
+    guard.pac_rules.retain(|r| r.id != rule_id);
+    storage::save_config(&guard).map_err(|e| e.to_string())?;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+fn get_pac_script(state: State<'_, Arc<AppState>>) -> String {
+    local_api::render_pac_script(&state.config.read())
+}
+
+#[tauri::command]
+fn write_project_env(
+    state: State<'_, Arc<AppState>>,
+    project_dir: String,
+    line_id: String,
+) -> Result<String, String> {
+    let guard = state.config.read();
+    let line = guard
+        .lines
+        .iter()
+        .find(|l| l.id == line_id)
+        .ok_or_else(|| "未找到指定固定专线".to_owned())?;
+    project::write_project_env_files(&project_dir, line).map_err(|e| e.to_string())
+}
+
+/// Ad-hoc Residential IP Acceptance Probe: verifies ANY pasted proxy string on a temporary
+/// loopback port without adding it to the user's saved port pool.
+#[tauri::command]
+async fn probe_adhoc_proxy(
+    state: State<'_, Arc<AppState>>,
+    raw_proxy: String,
+    chain_mode: ChainMode,
+) -> Result<ProbeReport, String> {
+    let (endpoint, label) = storage::parse_single_proxy(&raw_proxy).ok_or_else(|| {
+        "无法解析代理地址，支持 socks5://user:pass@ip:port 或 ip:port:user:pass".to_owned()
+    })?;
+
+    let probe_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|e| e.to_string())?;
+    let temp_port = probe_listener.local_addr().map_err(|e| e.to_string())?.port();
+    drop(probe_listener);
+
+    let temp_gw = GatewayManager::new();
+    let settings = state.config.read().upstream.clone();
+    let (_, effective_up) = upstream::resolve_effective_upstream(&settings);
+    temp_gw.set_upstream(effective_up);
+
+    let temp_line = FixedLineConfig {
+        id: "adhoc_accept".to_owned(),
+        name: label.unwrap_or_else(|| format!("{}:{}", endpoint.host, endpoint.port)),
+        region_tag: String::new(),
+        local_port: temp_port,
+        enabled: true,
+        chain_mode,
+        jump: None,
+        exit: endpoint,
+        lan_share: false,
+        lan_username: None,
+        lan_password: None,
+        manual_paused: false,
+        protection_mode: ProtectionMode::AlertOnly,
+        locked_ip: None,
+        locked_country_code: None,
+        provider_name: None,
+        expires_at: None,
+        monthly_cost_usd: None,
+        daily_traffic_limit_mb: None,
+        pause_on_traffic_limit: true,
+        note: String::new(),
+    };
+
+    temp_gw
+        .sync_lines(vec![LineSpec {
+            id: temp_line.id.clone(),
+            name: temp_line.name.clone(),
+            local_port: temp_port,
+            enabled: true,
+            chain_mode,
+            jump: None,
+            exit: temp_line.exit.clone(),
+            lan_share: false,
+            lan_username: None,
+            lan_password: None,
+        }])
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let (mut report, _) = probe::probe_line_and_enforce(&temp_line, &temp_gw, true).await;
+    temp_gw.shutdown_all();
+    state.enrich_probe_report(&mut report).await;
+    Ok(report)
+}
+
+#[tauri::command]
+async fn test_alert_webhook(alerts_cfg: AlertSettings) -> Result<String, String> {
+    alerts::send_alert(
+        &alerts_cfg,
+        "远程告警测试通知",
+        "AnchorIP Studio 远程监控通道已连通（本通道仅推送状态元数据，绝不上传任何代理凭据或浏览记录）。",
+        "ok",
+        true,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok("测试告警发送成功，请查看对应群聊或接收端".to_owned())
+}
+
+#[tauri::command]
+fn export_backup_bundle(
+    state: State<'_, Arc<AppState>>,
+    passphrase: String,
+) -> Result<String, String> {
+    let cfg = state.config.read().clone();
+    backup::export_encrypted_backup(&cfg, &passphrase).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn import_backup_bundle(
+    state: State<'_, Arc<AppState>>,
+    bundle_json: String,
+    passphrase: String,
+) -> Result<StudioConfig, String> {
+    let mut restored =
+        backup::import_encrypted_backup(&bundle_json, &passphrase).map_err(|e| e.to_string())?;
+    if restored.api_token.trim().is_empty() {
+        restored.api_token = format!("ast_{}", Uuid::new_v4().simple());
+    }
+    let valid_ids: std::collections::HashSet<String> =
+        restored.lines.iter().map(|l| l.id.clone()).collect();
+    {
+        let mut probes = state.probes.write();
+        probes.retain(|id, _| valid_ids.contains(id));
+        let _ = storage::save_probes(&probes);
+    }
+    state
+        .site_probes
+        .write()
+        .retain(|id, _| valid_ids.contains(id));
+    {
+        let mut guard = state.config.write();
+        *guard = restored.clone();
+        storage::save_config(&guard).map_err(|e| e.to_string())?;
+        let (_, effective) = upstream::resolve_effective_upstream(&guard.upstream);
+        state.gateway.set_upstream(effective);
+    }
+
+    // Reset runtime pause table and pre-seed restored PausedByLock / PausedManual states
+    // BEFORE and AFTER `sync_lines` so restored paused lines never leak traffic.
+    let probes_snapshot = state.probes.read().clone();
+    state.gateway.clear_persisted_pauses();
+    for line in &restored.lines {
+        if let Some((gate_state, reason)) =
+            should_restore_lock_pause(line, probes_snapshot.get(&line.id))
+        {
+            state.gateway.pause_line(&line.id, gate_state, reason);
+        }
+    }
+
+    state.refresh_app_router_cache(&restored);
+    state
+        .gateway
+        .sync_lines(state.line_specs())
+        .await
+        .map_err(|e| e.to_string())?;
+
+    for line in &restored.lines {
+        match should_restore_lock_pause(line, probes_snapshot.get(&line.id)) {
+            Some((gate_state, reason)) => {
+                state.gateway.pause_line(&line.id, gate_state, reason);
+            }
+            None => {
+                state.gateway.resume_line(&line.id);
+            }
+        }
+    }
+    Ok(restored)
+}
+
+#[tauri::command]
+fn generate_diagnostic_report(state: State<'_, Arc<AppState>>) -> String {
+    let cfg = state.config.read().clone();
+    let up = state.upstream_health.read().clone();
+    let probes = state.probes.read().clone();
+    let events = state.events.read().clone();
+    backup::build_redacted_diagnostic_report(&cfg, up.as_ref(), &probes, &events)
+}
+
+#[tauri::command]
+fn upsert_app_route(
+    state: State<'_, Arc<AppState>>,
+    mut route: AppRouteBinding,
+) -> Result<(StudioConfig, AppRouterStatus), String> {
+    if route.executable_name.trim().is_empty() {
+        return Err("请填写应用可执行文件名（例如 Telegram.exe）".to_owned());
+    }
+    let mut guard = state.config.write();
+    if route.id.trim().is_empty() {
+        route.id = format!("app_{}", &Uuid::new_v4().simple().to_string()[..8]);
+    }
+    if let Some(slot) = guard.app_routes.iter_mut().find(|r| r.id == route.id) {
+        *slot = route;
+    } else {
+        guard.app_routes.push(route);
+    }
+    storage::save_config(&guard).map_err(|e| e.to_string())?;
+    let status = app_router::sync_app_router_config(&guard.app_routes, &guard.lines)
+        .map_err(|e| e.to_string())?;
+    *state.cached_app_router.write() = Some(status.clone());
+    Ok((guard.clone(), status))
+}
+
+#[tauri::command]
+fn delete_app_route(
+    state: State<'_, Arc<AppState>>,
+    route_id: String,
+) -> Result<(StudioConfig, AppRouterStatus), String> {
+    let mut guard = state.config.write();
+    guard.app_routes.retain(|r| r.id != route_id);
+    storage::save_config(&guard).map_err(|e| e.to_string())?;
+    let status = app_router::sync_app_router_config(&guard.app_routes, &guard.lines)
+        .map_err(|e| e.to_string())?;
+    *state.cached_app_router.write() = Some(status.clone());
+    Ok((guard.clone(), status))
+}
+
+#[tauri::command]
+fn clear_guard_events(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.events.write().clear();
+    storage::save_events(&[]).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn clear_connection_records(state: State<'_, Arc<AppState>>) {
+    state.gateway.clear_closed_connections();
+}
+
+pub(crate) fn evaluate_workspace_risk_for_state(
+    state: &Arc<AppState>,
+    workspace_id: &str,
+) -> telemetry::AssociationRiskCheck {
+    let cfg = state.config.read().clone();
+    let probes = state.probes.read().clone();
+    let unavailable: std::collections::HashSet<String> = state
+        .gateway
+        .snapshots()
+        .into_iter()
+        .filter(|s| !s.listening || s.gate_state != LineGateState::Active)
+        .map(|s| s.line_id)
+        .collect();
+    let store = state.telemetry.read();
+    telemetry::evaluate_workspace_association_risk(
+        &store,
+        &cfg,
+        &probes,
+        &unavailable,
+        workspace_id,
+        Utc::now(),
+    )
+}
+
+#[tauri::command]
+fn check_workspace_association_risk(
+    state: State<'_, Arc<AppState>>,
+    workspace_id: String,
+) -> telemetry::AssociationRiskCheck {
+    evaluate_workspace_risk_for_state(&state, &workspace_id)
+}
+
+#[tauri::command]
+fn export_workspace_bundle(
+    state: State<'_, Arc<AppState>>,
+    workspace_id: String,
+    passphrase: String,
+) -> Result<String, String> {
+    let (ws, line_name) = {
+        let cfg = state.config.read();
+        let ws = cfg
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id)
+            .cloned()
+            .ok_or_else(|| "未找到该工作空间".to_owned())?;
+        let ln = cfg
+            .lines
+            .iter()
+            .find(|l| l.id == ws.line_id)
+            .map(|l| l.name.clone());
+        (ws, ln)
+    };
+    let profile_dir = launcher::workspace_profile_dir(&ws.id).map_err(|e| e.to_string())?;
+    backup::export_encrypted_workspace_bundle(&ws, line_name, &profile_dir, &passphrase)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn import_workspace_bundle(
+    state: State<'_, Arc<AppState>>,
+    bundle_json: String,
+    passphrase: String,
+    target_line_id: Option<String>,
+) -> Result<(WorkspaceConfig, usize, StudioConfig), String> {
+    let profiles_root = storage::profiles_dir().map_err(|e| e.to_string())?;
+    let resolved_line_id = {
+        let cfg = state.config.read();
+        target_line_id
+            .filter(|id| !id.trim().is_empty() && cfg.lines.iter().any(|l| l.id == *id))
+            .or_else(|| cfg.lines.first().map(|l| l.id.clone()))
+            .ok_or_else(|| "请先在固定 IP 池添加至少一条专线，再导入隔离工作空间".to_owned())?
+    };
+
+    let (ws, file_count) = backup::import_encrypted_workspace_bundle(
+        &bundle_json,
+        &passphrase,
+        &profiles_root,
+        &resolved_line_id,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let next_cfg = {
+        let mut guard = state.config.write();
+        guard.workspaces.push(ws.clone());
+        storage::save_config(&guard).map_err(|e| e.to_string())?;
+        guard.clone()
+    };
+    Ok((ws, file_count, next_cfg))
+}
+
+#[tauri::command]
+fn export_rule_pack(
+    state: State<'_, Arc<AppState>>,
+    name: String,
+    description: String,
+) -> Result<String, String> {
+    let cfg = state.config.read().clone();
+    backup::export_shareable_rule_pack(&cfg, &name, &description).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn import_rule_pack(
+    state: State<'_, Arc<AppState>>,
+    pack_json: String,
+    target_line_id: String,
+) -> Result<(usize, usize, StudioConfig), String> {
+    let pack = backup::parse_rule_pack(&pack_json).map_err(|e| e.to_string())?;
+    let mut guard = state.config.write();
+    if !guard.lines.iter().any(|l| l.id == target_line_id) {
+        return Err("请选择要绑定规则包的目标固定专线".to_owned());
+    }
+
+    let mut dom_added = 0usize;
+    for raw_dom in pack.domains {
+        let clean = local_api::normalize_domain(&raw_dom);
+        if clean.is_empty() {
+            continue;
+        }
+        dom_added += 1;
+        if let Some(existing) = guard
+            .pac_rules
+            .iter_mut()
+            .find(|r| r.domain.eq_ignore_ascii_case(&clean))
+        {
+            existing.line_id = target_line_id.clone();
+            existing.enabled = true;
+            existing.note = pack.name.clone();
+        } else {
+            guard.pac_rules.push(PacRule {
+                id: format!("pac_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                domain: clean,
+                line_id: target_line_id.clone(),
+                enabled: true,
+                note: pack.name.clone(),
+            });
+        }
+    }
+
+    let mut app_added = 0usize;
+    for app in pack.apps {
+        let exe = app.executable_name.trim().to_owned();
+        if exe.is_empty() {
+            continue;
+        }
+        app_added += 1;
+        if let Some(existing) = guard
+            .app_routes
+            .iter_mut()
+            .find(|a| a.executable_name.eq_ignore_ascii_case(&exe))
+        {
+            existing.line_id = target_line_id.clone();
+            existing.enabled = true;
+        } else {
+            guard.app_routes.push(AppRouteBinding {
+                id: format!("app_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                app_name: app.app_name,
+                executable_name: exe,
+                line_id: target_line_id.clone(),
+                include_children: app.include_children,
+                enabled: true,
+            });
+        }
+    }
+
+    for bd in pack.bypass_domains {
+        let clean = local_api::normalize_domain(&bd);
+        if !clean.is_empty()
+            && !guard
+                .bypass_domains
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(&clean))
+        {
+            guard.bypass_domains.push(clean);
+        }
+    }
+
+    storage::save_config(&guard).map_err(|e| e.to_string())?;
+    let next_cfg = guard.clone();
+    drop(guard);
+    state.refresh_app_router_cache(&next_cfg);
+    Ok((dom_added, app_added, next_cfg))
+}
+
+#[tauri::command]
+fn add_bypass_domain(
+    state: State<'_, Arc<AppState>>,
+    domain: String,
+) -> Result<StudioConfig, String> {
+    let clean = local_api::normalize_domain(&domain);
+    if clean.is_empty() {
+        return Err("请输入有效域名".to_owned());
+    }
+    let mut guard = state.config.write();
+    if !guard
+        .bypass_domains
+        .iter()
+        .any(|d| d.eq_ignore_ascii_case(&clean))
+    {
+        guard.bypass_domains.push(clean);
+        storage::save_config(&guard).map_err(|e| e.to_string())?;
+    }
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+fn remove_bypass_domain(
+    state: State<'_, Arc<AppState>>,
+    domain: String,
+) -> Result<StudioConfig, String> {
+    let clean = local_api::normalize_domain(&domain);
+    let mut guard = state.config.write();
+    guard
+        .bypass_domains
+        .retain(|d| !d.eq_ignore_ascii_case(&clean));
+    storage::save_config(&guard).map_err(|e| e.to_string())?;
+    Ok(guard.clone())
+}
+
+fn check_daily_traffic_budgets(state: &Arc<AppState>) {
+    let today_utc = Utc::now().format("%Y-%m-%d").to_string();
+    let lines = state.config.read().lines.clone();
+    let snapshots = state.gateway.snapshots();
+    let mut events_to_fire: Vec<GuardEvent> = Vec::new();
+    let mut pause_targets: Vec<(String, String)> = Vec::new();
+    let mut dirty = false;
+
+    {
+        let mut tele = state.telemetry.write();
+        for snap in &snapshots {
+            let cur_gw_bytes = snap.bytes_up.saturating_add(snap.bytes_down);
+            let entry = tele
+                .daily_traffic_by_line
+                .entry(snap.line_id.clone())
+                .or_default();
+            if entry.day != today_utc {
+                *entry = telemetry::DailyLineTraffic {
+                    day: today_utc.clone(),
+                    last_gateway_bytes: cur_gw_bytes,
+                    accumulated_bytes: 0,
+                    warned_80: false,
+                    paused_100: false,
+                };
+                dirty = true;
+            } else {
+                let delta = if cur_gw_bytes >= entry.last_gateway_bytes {
+                    cur_gw_bytes - entry.last_gateway_bytes
+                } else {
+                    cur_gw_bytes
+                };
+                if delta > 0 {
+                    entry.accumulated_bytes = entry.accumulated_bytes.saturating_add(delta);
+                    entry.last_gateway_bytes = cur_gw_bytes;
+                    dirty = true;
+                }
+            }
+
+            if let Some(line) = lines.iter().find(|l| l.id == snap.line_id)
+                && let Some(limit_mb) = line.daily_traffic_limit_mb.filter(|&m| m > 0)
+            {
+                let limit_bytes = limit_mb.saturating_mul(1024 * 1024);
+                let warn_bytes = limit_bytes.saturating_mul(80) / 100;
+                if entry.accumulated_bytes >= limit_bytes && !entry.paused_100 {
+                    entry.paused_100 = true;
+                    entry.warned_80 = true;
+                    dirty = true;
+                    let msg = format!(
+                        "今日流量已达限额上限（{} MB），{}防止按量计费住宅 IP 超支！",
+                        limit_mb,
+                        if line.pause_on_traffic_limit {
+                            "已自动暂停转发"
+                        } else {
+                            "请及时排查耗流进程以"
+                        }
+                    );
+                    if line.pause_on_traffic_limit {
+                        pause_targets.push((line.id.clone(), msg.clone()));
+                    }
+                    events_to_fire.push(GuardEvent {
+                        id: Uuid::new_v4().to_string(),
+                        ts: Utc::now(),
+                        line_id: Some(line.id.clone()),
+                        line_name: line.name.clone(),
+                        kind: "traffic_budget_exceeded".to_owned(),
+                        severity: "error".to_owned(),
+                        message: msg,
+                        detail: None,
+                    });
+                } else if entry.accumulated_bytes >= warn_bytes && !entry.warned_80 {
+                    entry.warned_80 = true;
+                    dirty = true;
+                    events_to_fire.push(GuardEvent {
+                        id: Uuid::new_v4().to_string(),
+                        ts: Utc::now(),
+                        line_id: Some(line.id.clone()),
+                        line_name: line.name.clone(),
+                        kind: "traffic_budget_warn".to_owned(),
+                        severity: "warn".to_owned(),
+                        message: format!(
+                            "今日流量已消耗超过 80%（限额 {} MB），可在「流量与监控」查看耗流 Top 5 网站。",
+                            limit_mb
+                        ),
+                        detail: None,
+                    });
+                }
+            }
+        }
+        if dirty {
+            telemetry::save_telemetry_store(&tele);
+        }
+    }
+
+    if !pause_targets.is_empty() {
+        let mut cfg_guard = state.config.write();
+        let mut cfg_dirty = false;
+        for (line_id, _) in &pause_targets {
+            if let Some(line) = cfg_guard.lines.iter_mut().find(|l| &l.id == line_id)
+                && !line.manual_paused
+            {
+                line.manual_paused = true;
+                cfg_dirty = true;
+            }
+        }
+        if cfg_dirty {
+            let _ = storage::save_config(&cfg_guard);
+        }
+    }
+    for (line_id, reason) in pause_targets {
+        if state.gateway.gate_state_of(&line_id) != Some(LineGateState::PausedByLock) {
+            state
+                .gateway
+                .pause_line(&line_id, LineGateState::PausedManual, reason);
+        }
+    }
+    for ev in events_to_fire {
+        state.maybe_dispatch_alert(&ev);
+        state.push_event(ev);
+    }
+}
+
+#[tauri::command]
+fn preview_telemetry_payload(state: State<'_, Arc<AppState>>) -> telemetry::L2TelemetryPayload {
+    let cfg = state.config.read().clone();
+    let probes = state.probes.read().clone();
+    let store = state.telemetry.read().clone();
+    telemetry::build_l2_payload(&cfg, &probes, &store)
+}
+
+#[tauri::command]
+fn dismiss_star_prompt(
+    state: State<'_, Arc<AppState>>,
+    clicked_star: bool,
+) -> telemetry::StarPromptStatus {
+    let star_cfg = state.catalog.read().catalog.star_prompt.clone();
+    let status = {
+        let mut store = state.telemetry.write();
+        let next = telemetry::snooze_star_prompt(&mut store, &star_cfg, clicked_star, Utc::now());
+        telemetry::save_telemetry_store(&store);
+        next
+    };
+    if clicked_star {
+        *state.last_telemetry_attempt.write() = None;
+        maybe_spawn_telemetry_heartbeat(Arc::clone(&state));
+    }
+    status
+}
+
+#[tauri::command]
+fn record_partner_click(state: State<'_, Arc<AppState>>, target_id: String) {
+    let Some(clean_id) = telemetry::sanitize_partner_target_id(&target_id) else {
+        return;
+    };
+    {
+        let mut store = state.telemetry.write();
+        let entry = store.pending_partner_clicks.entry(clean_id).or_insert(0);
+        *entry = entry.saturating_add(1);
+        telemetry::save_telemetry_store(&store);
+    }
+    *state.last_telemetry_attempt.write() = None;
+    maybe_spawn_telemetry_heartbeat(Arc::clone(&state));
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RouteVerifyResult {
+    target_host: String,
+    pac_matched: bool,
+    matched_rule_domain: Option<String>,
+    bypassed: bool,
+    matched_bypass_domain: Option<String>,
+    line_id: Option<String>,
+    line_name: Option<String>,
+    local_port: Option<u16>,
+    gate_state: String,
+    expected_exit_ip: Option<String>,
+    observed_exit_ip: Option<String>,
+    matches_expected_exit: bool,
+    target_reachable: bool,
+    target_http_status: Option<u16>,
+    latency_ms: Option<u64>,
+    verdict: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LanFirewallStatus {
+    platform: String,
+    rule_detected: bool,
+    allow_command: String,
+}
+
+#[tauri::command]
+async fn detect_antidetect_browsers(
+    adspower_port: Option<u16>,
+    bitbrowser_port: Option<u16>,
+) -> antidetect::AntidetectStatus {
+    antidetect::detect_antidetect_services(adspower_port, bitbrowser_port).await
+}
+
+#[tauri::command]
+async fn push_lines_to_antidetect_browser(
+    state: State<'_, Arc<AppState>>,
+    vendor: String,
+    line_ids: Vec<String>,
+    api_port: Option<u16>,
+    api_key: Option<String>,
+) -> Result<antidetect::AntidetectPushResult, String> {
+    let (selected_lines, local_api_port) = {
+        let cfg = state.config.read();
+        let list: Vec<FixedLineConfig> = if line_ids.is_empty() {
+            cfg.lines.iter().filter(|l| l.enabled).cloned().collect()
+        } else {
+            cfg.lines
+                .iter()
+                .filter(|l| line_ids.iter().any(|id| id == &l.id))
+                .cloned()
+                .collect()
+        };
+        (list, cfg.local_api_port)
+    };
+    let probes = state.probes.read().clone();
+    antidetect::push_lines_to_antidetect(
+        &vendor,
+        api_port,
+        api_key.as_deref(),
+        &selected_lines,
+        &probes,
+        local_api_port,
+    )
+    .await
+}
+
+#[tauri::command]
+fn export_port_pool_template(
+    state: State<'_, Arc<AppState>>,
+    format: String,
+    line_ids: Option<Vec<String>>,
+) -> String {
+    let cfg = state.config.read().clone();
+    let probes = state.probes.read().clone();
+    let selected: Vec<FixedLineConfig> = match line_ids {
+        Some(ids) if !ids.is_empty() => cfg
+            .lines
+            .into_iter()
+            .filter(|l| ids.iter().any(|id| id == &l.id))
+            .collect(),
+        _ => cfg.lines,
+    };
+    antidetect::render_port_pool_template(&format, &selected, &probes, cfg.local_api_port)
+}
+
+#[tauri::command]
+async fn reassign_pool_ports(
+    state: State<'_, Arc<AppState>>,
+    start_port: u16,
+) -> Result<StudioConfig, String> {
+    if !(1024..=60000).contains(&start_port) {
+        return Err("起始端口需在 1024 ~ 60000 之间（建议 18101 或 20001）".to_owned());
+    }
+    let api_port = state.config.read().local_api_port;
+    let next_cfg = {
+        let mut guard = state.config.write();
+        let mut cur = start_port;
+        for line in &mut guard.lines {
+            if cur == api_port {
+                cur = cur.saturating_add(1);
+            }
+            line.local_port = cur;
+            cur = cur.saturating_add(1);
+        }
+        storage::save_config(&guard).map_err(|e| e.to_string())?;
+        guard.clone()
+    };
+    state.refresh_app_router_cache(&next_cfg);
+    state
+        .gateway
+        .sync_lines(state.line_specs())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(next_cfg)
+}
+
+#[tauri::command]
+async fn diagnose_line_connectivity(
+    state: State<'_, Arc<AppState>>,
+    line_id: String,
+) -> Result<probe::LineDiagnosisReport, String> {
+    let (line, upstream_cfg) = {
+        let cfg = state.config.read();
+        let line = cfg
+            .lines
+            .iter()
+            .find(|l| l.id == line_id)
+            .cloned()
+            .ok_or_else(|| "未找到该固定专线".to_owned())?;
+        (line, cfg.upstream.clone())
+    };
+    let (_, upstream_pair) = upstream::resolve_effective_upstream(&upstream_cfg);
+    let upstream_reachable = state
+        .upstream_health
+        .read()
+        .as_ref()
+        .is_some_and(|h| h.reachable);
+    Ok(probe::diagnose_line_connectivity(&line, upstream_pair, upstream_reachable).await)
+}
+
+#[tauri::command]
+async fn verify_target_route(
+    state: State<'_, Arc<AppState>>,
+    target: String,
+    line_id: Option<String>,
+) -> Result<RouteVerifyResult, String> {
+    let host = local_api::normalize_domain(&target);
+    if host.is_empty() {
+        return Err("请输入要核验的网站域名或网址（如 chatgpt.com、tiktok.com）".to_owned());
+    }
+
+    let (cfg, probes) = {
+        let c = state.config.read().clone();
+        let p = state.probes.read().clone();
+        (c, p)
+    };
+
+    let bypassed_by = local_api::find_matching_bypass_domain(&cfg, &host);
+    let underlying_pac_rule = cfg
+        .pac_rules
+        .iter()
+        .find(|r| r.enabled && local_api::domain_matches(&host, &r.domain))
+        .cloned();
+    // PAC emits bypass `DIRECT` rules ahead of proxy rules, so an active bypass overrides PAC binding.
+    let matched_rule = if bypassed_by.is_some() {
+        None
+    } else {
+        underlying_pac_rule.clone()
+    };
+
+    let chosen_line = line_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|id| cfg.lines.iter().find(|l| l.id == id))
+        .or_else(|| {
+            underlying_pac_rule
+                .as_ref()
+                .and_then(|r| cfg.lines.iter().find(|l| l.id == r.line_id))
+        })
+        .or_else(|| cfg.lines.iter().find(|l| l.enabled))
+        .cloned();
+
+    let Some(line) = chosen_line else {
+        return Ok(RouteVerifyResult {
+            target_host: host,
+            pac_matched: false,
+            matched_rule_domain: None,
+            bypassed: bypassed_by.is_some(),
+            matched_bypass_domain: bypassed_by,
+            line_id: None,
+            line_name: None,
+            local_port: None,
+            gate_state: "none".to_owned(),
+            expected_exit_ip: None,
+            observed_exit_ip: None,
+            matches_expected_exit: false,
+            target_reachable: false,
+            target_http_status: None,
+            latency_ms: None,
+            verdict: "当前尚未添加或启用任何固定住宅 IP 专线。".to_owned(),
+        });
+    };
+
+    let snap = state
+        .gateway
+        .snapshots()
+        .into_iter()
+        .find(|s| s.line_id == line.id);
+    let gate_state = snap
+        .as_ref()
+        .map(|s| match s.gate_state {
+            LineGateState::Active => "active",
+            LineGateState::PausedByLock => "pausedByLock",
+            LineGateState::PausedManual => "pausedManual",
+            LineGateState::Stopped => "stopped",
+        })
+        .unwrap_or("stopped")
+        .to_owned();
+
+    let expected_exit_ip = line
+        .locked_ip
+        .clone()
+        .or_else(|| probes.get(&line.id).and_then(|p| p.exit_ip.clone()));
+
+    if gate_state != "active" {
+        return Ok(RouteVerifyResult {
+            target_host: host,
+            pac_matched: matched_rule.is_some(),
+            matched_rule_domain: matched_rule.map(|r| r.domain),
+            bypassed: bypassed_by.is_some(),
+            matched_bypass_domain: bypassed_by,
+            line_id: Some(line.id),
+            line_name: Some(line.name.clone()),
+            local_port: Some(line.local_port),
+            gate_state,
+            expected_exit_ip,
+            observed_exit_ip: None,
+            matches_expected_exit: false,
+            target_reachable: false,
+            target_http_status: None,
+            latency_ms: None,
+            verdict: format!(
+                "🔴 专线「{} (:{} )」当前处于熔断/暂停拦截状态，已物理阻断流量以防暴露真实 IP。",
+                line.name, line.local_port
+            ),
+        });
+    }
+
+    let proxy = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{}", line.local_port))
+        .map_err(|e| e.to_string())?;
+    let client = reqwest::Client::builder()
+        .proxy(proxy)
+        .timeout(Duration::from_secs(8))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let started = Instant::now();
+    let target_url = format!("https://{}", host.split('/').next().unwrap_or(&host));
+    let (ip_res, site_res) = tokio::join!(
+        client.get("https://api.ipify.org").send(),
+        client.get(&target_url).send(),
+    );
+
+    let observed_exit_ip = match ip_res {
+        Ok(resp) => resp
+            .text()
+            .await
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| s.parse::<std::net::IpAddr>().is_ok()),
+        Err(_) => None,
+    };
+
+    let (target_reachable, target_http_status) = match site_res {
+        Ok(resp) => (true, Some(resp.status().as_u16())),
+        Err(_) => (false, None),
+    };
+    let latency_ms = Some(started.elapsed().as_millis() as u64);
+
+    let matches_expected_exit = match (&expected_exit_ip, &observed_exit_ip) {
+        (Some(exp), Some(obs)) => exp.eq_ignore_ascii_case(obs),
+        (None, Some(_)) => true,
+        _ => false,
+    };
+
+    let pac_matched = matched_rule.is_some();
+    let verdict = if let Some(ref bd) = bypassed_by {
+        if underlying_pac_rule.is_some() {
+            format!(
+                "⚠️ 直连覆盖提醒：「{}」虽在分流名单中，但已被省流排除规则（{}）置顶覆盖为直连（不走固定 IP）！若需走固定出口，请前往「分流与场景」将其从省流排除移除。",
+                host, bd
+            )
+        } else {
+            format!(
+                "ℹ️ 「{}」当前命中大文件省流排除规则（{}），日常浏览器将直连访问而不消耗住宅 IP 流量。",
+                host, bd
+            )
+        }
+    } else {
+        match (&observed_exit_ip, matches_expected_exit, pac_matched) {
+            (Some(obs), true, true) => format!(
+                "✅ 核验通过：日常浏览器 PAC 已绑定「{}」，实测经由 :{} 走出固定 IP {}（目标站 {}）！",
+                host,
+                line.local_port,
+                obs,
+                target_http_status
+                    .map(|c| format!("HTTP {c}"))
+                    .unwrap_or_else(|| "连接超时".to_owned())
+            ),
+            (Some(obs), true, false) => format!(
+                "⚠️ 专线实测正常（经 :{} 走出固定 IP {}），但「{}」尚未勾选进日常浏览器分流名单！建议点右侧一键绑定，或通过隔离浏览器访问。",
+                line.local_port, obs, host
+            ),
+            (Some(obs), false, _) => format!(
+                "🔴 出口不一致警告：实测走出 {}，与预期固定 IP {} 不一致，请立即执行体检锁定！",
+                obs,
+                expected_exit_ip.as_deref().unwrap_or("—")
+            ),
+            (None, _, _) => format!(
+                "❌ 专线「{} (:{})」当前未能连出公网，请使用「一键排障」检查前置通道或代理账密。",
+                line.name, line.local_port
+            ),
+        }
+    };
+
+    Ok(RouteVerifyResult {
+        target_host: host,
+        pac_matched,
+        matched_rule_domain: matched_rule.map(|r| r.domain),
+        bypassed: bypassed_by.is_some(),
+        matched_bypass_domain: bypassed_by,
+        line_id: Some(line.id),
+        line_name: Some(line.name),
+        local_port: Some(line.local_port),
+        gate_state,
+        expected_exit_ip,
+        observed_exit_ip,
+        matches_expected_exit,
+        target_reachable,
+        target_http_status,
+        latency_ms,
+        verdict,
+    })
+}
+
+#[tauri::command]
+async fn check_lan_firewall_status(port: u16) -> LanFirewallStatus {
+    let allow_command = format!(
+        "New-NetFirewallRule -DisplayName \"AnchorIP Studio LAN (:{port})\" -Direction Inbound -LocalPort {port} -Protocol TCP -Profile Private -Action Allow"
+    );
+    #[cfg(windows)]
+    {
+        let rule_detected = tokio::task::spawn_blocking(move || {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let ps = format!(
+                "$r = Get-NetFirewallPortFilter -Protocol TCP -ErrorAction SilentlyContinue | Where-Object {{ $_.LocalPort -eq '{port}' }}; if ($r) {{ 'ALLOW_FOUND' }}"
+            );
+            std::process::Command::new("powershell.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+                .output()
+                .ok()
+                .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("ALLOW_FOUND"))
+        })
+        .await
+        .unwrap_or(false);
+
+        LanFirewallStatus {
+            platform: "windows".to_owned(),
+            rule_detected,
+            allow_command,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        LanFirewallStatus {
+            platform: std::env::consts::OS.to_owned(),
+            rule_detected: true,
+            allow_command,
+        }
+    }
+}
+
+fn maybe_spawn_telemetry_heartbeat(state: Arc<AppState>) {
+    if !state.config.read().telemetry_enabled {
+        return;
+    }
+    let today_utc = Utc::now().format("%Y-%m-%d").to_string();
+    if !telemetry::needs_heartbeat_flush(&state.telemetry.read(), &today_utc) {
+        return;
+    }
+    if state
+        .last_telemetry_attempt
+        .read()
+        .is_some_and(|ts| ts.elapsed() < TELEMETRY_RETRY_BACKOFF)
+    {
+        return;
+    }
+    if state
+        .telemetry_flushing
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    *state.last_telemetry_attempt.write() = Some(Instant::now());
+
+    tokio::spawn(async move {
+        let (cfg, probes, snapshot_store) = {
+            let c = state.config.read().clone();
+            let p = state.probes.read().clone();
+            let s = state.telemetry.read().clone();
+            (c, p, s)
+        };
+        if cfg.telemetry_enabled {
+            let payload = telemetry::build_l2_payload(&cfg, &probes, &snapshot_store);
+            let sent_clicks = payload.partner_clicks.clone();
+            if telemetry::send_l2_heartbeat(&payload).await {
+                let mut store = state.telemetry.write();
+                store.last_heartbeat_date = Some(today_utc);
+                for (k, sent_count) in sent_clicks {
+                    if let Some(cur) = store.pending_partner_clicks.get_mut(&k) {
+                        *cur = cur.saturating_sub(sent_count);
+                        if *cur == 0 {
+                            store.pending_partner_clicks.remove(&k);
+                        }
+                    }
+                }
+                telemetry::save_telemetry_store(&store);
+            }
+        }
+        state.telemetry_flushing.store(false, Ordering::Release);
+    });
+}
+
+/// Combined early-exit handler for:
+/// 1. Desktop Shortcut launches (`--launch-workspace <id>`)
+/// 2. Single-instance auto-wakeup (if AnchorIP Studio is already running in tray, brings it to focus
+///    and exits `0` instead of opening a conflicting second instance).
+pub fn try_handle_early_exit() -> Option<i32> {
+    if let Some(code) = try_handle_cli_args() {
+        return Some(code);
+    }
+    try_wake_existing_instance()
+}
+
+fn try_wake_existing_instance() -> Option<i32> {
+    let cfg = storage::load_config();
+    let port = if cfg.local_api_port == 0 {
+        18199
+    } else {
+        cfg.local_api_port
+    };
+    // Fast 0.05ms check: if port is free, no existing instance is running -> proceed immediately
+    if let Ok(probe_listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+        drop(probe_listener);
+        return None;
+    }
+
+    let start_hidden = std::env::args().any(|a| a == "--minimized");
+    let token = cfg.api_token;
+    if token.trim().is_empty() {
+        return None;
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    let woke = rt.block_on(async move {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(900))
+            .build()
+            .ok()?;
+        let auth = format!("Bearer {token}");
+        let resp = if start_hidden {
+            client
+                .get(format!("http://127.0.0.1:{port}/api/v1/status"))
+                .header("Authorization", &auth)
+                .send()
+                .await
+                .ok()?
+        } else {
+            client
+                .post(format!("http://127.0.0.1:{port}/api/v1/window/show"))
+                .header("Authorization", &auth)
+                .send()
+                .await
+                .ok()?
+        };
+        resp.status().is_success().then_some(())
+    });
+
+    woke.map(|_| 0)
+}
+
+/// Headless fast-path for Desktop Shortcuts (`anchorip-studio.exe --launch-workspace <id>`).
+/// Delegates launch through the running daemon's authenticated Local API so Fail-Closed checks
+/// and WebRTC/TZ/Lang flags are ALWAYS enforced. Auto-starts Studio minimized if not running.
+pub fn try_handle_cli_args() -> Option<i32> {
+    let args: Vec<String> = std::env::args().collect();
+    let idx = args.iter().position(|a| a == "--launch-workspace")?;
+    let workspace_id = args.get(idx + 1)?.trim().to_owned();
+    if workspace_id.is_empty() {
+        return Some(1);
+    }
+
+    let cfg = storage::load_config();
+    let port = if cfg.local_api_port == 0 {
+        18199
+    } else {
+        cfg.local_api_port
+    };
+    let token = cfg.api_token;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    let result = rt.block_on(async move {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .map_err(|e| e.to_string())?;
+
+        let launch_url = format!("http://127.0.0.1:{port}/api/v1/workspaces/launch");
+        let status_url = format!("http://127.0.0.1:{port}/api/v1/status");
+        let auth = format!("Bearer {token}");
+
+        // If Studio daemon is not running yet, spawn it minimized and wait up to 8s
+        let alive = client
+            .get(&status_url)
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .is_ok();
+        if !alive {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).arg("--minimized").spawn();
+            }
+            let mut ready = false;
+            for _ in 0..16 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if client
+                    .get(&status_url)
+                    .header("Authorization", &auth)
+                    .send()
+                    .await
+                    .is_ok()
+                {
+                    ready = true;
+                    break;
+                }
+            }
+            if !ready {
+                return Err(
+                    "无法连接 AnchorIP Studio 守护进程，请先打开主程序确保固定 IP 端口在线"
+                        .to_owned(),
+                );
+            }
+        }
+
+        let resp = client
+            .post(&launch_url)
+            .header("Authorization", &auth)
+            .json(&serde_json::json!({ "workspaceId": workspace_id }))
+            .send()
+            .await
+            .map_err(|e| format!("调用本地守护接口失败: {e}"))?;
+
+        let status = resp.status();
+        let body: serde_json::Value = resp.json().await.unwrap_or_default();
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(body
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("固定专线未就绪或已触发防漂移熔断，已阻止启动")
+                .to_owned())
+        }
+    });
+
+    match result {
+        Ok(()) => Some(0),
+        Err(msg) => {
+            show_cli_block_notice(&msg);
+            Some(1)
+        }
+    }
+}
+
+fn show_cli_block_notice(message: &str) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let escaped = message.replace('\'', "''");
+        let ps = format!(
+            "$ws = New-Object -ComObject WScript.Shell; \
+             $ws.Popup('{escaped}', 0, 'AnchorIP Studio · 防漂移启动拦截', 48) | Out-Null"
+        );
+        let _ = std::process::Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        eprintln!("[AnchorIP Studio] {message}");
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let app_state = Arc::new(AppState::new());
+    let start_hidden_flag = std::env::args().any(|a| a == "--minimized");
+
+    let close_state = Arc::clone(&app_state);
+    let tray_state = Arc::clone(&app_state);
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .manage(Arc::clone(&app_state))
+        .on_window_event(move |window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event
+                && !close_state.quitting.load(Ordering::Acquire)
+                && close_state.config.read().minimize_to_tray
+            {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .setup(move |app| {
+            *app_state.app_handle.write() = Some(app.handle().clone());
+            let hide_on_boot = start_hidden_flag || app_state.config.read().start_minimized;
+            if hide_on_boot
+                && let Some(w) = app.get_webview_window("main")
+            {
+                let _ = w.hide();
+            }
+
+            // Ensure OS autostart entry matches default/saved `launch_at_login = true` on official builds
+            // without touching developer PC registry during `cargo test` or `tauri dev`.
+            #[cfg(not(debug_assertions))]
+            {
+                let (login_on, min_on) = {
+                    let cfg = app_state.config.read();
+                    (cfg.launch_at_login, cfg.start_minimized)
+                };
+                if login_on {
+                    let _ = autostart::apply_launch_at_login(true, min_on);
+                }
+            }
+
+            // Start all configured fixed-IP gateway ports & local control API immediately on startup
+            let startup_state = Arc::clone(&app_state);
+            tauri::async_runtime::spawn(async move {
+                local_api::spawn_local_api(Arc::clone(&startup_state));
+                if let Err(err) = startup_state
+                    .gateway
+                    .sync_lines(startup_state.line_specs())
+                    .await
+                {
+                    startup_state.push_event(GuardEvent {
+                        id: Uuid::new_v4().to_string(),
+                        ts: Utc::now(),
+                        line_id: None,
+                        line_name: "本地网关引擎".to_owned(),
+                        kind: "gateway_bind_failed".to_owned(),
+                        severity: "error".to_owned(),
+                        message: format!("部分固定端口绑定失败，请检查端口冲突: {err}"),
+                        detail: None,
+                    });
+                }
+
+                // Initial upstream, expiry, silent catalog hot-reload & baseline verification on startup
+                {
+                    let cat_bg = Arc::clone(&startup_state);
+                    tokio::spawn(async move {
+                        let _ = refresh_provider_catalog_inner(&cat_bg, false).await;
+                    });
+                }
+                let _ = run_upstream_check(&startup_state, false).await;
+                check_expiring_lines(&startup_state);
+                if startup_state.config.read().guard_enabled {
+                    let _ = probe_all_enabled_lines(&startup_state).await;
+                }
+                maybe_spawn_telemetry_heartbeat(Arc::clone(&startup_state));
+
+                // Background continuous guard loop with 5s wake-jump detection
+                let mut last_guard_run = Instant::now();
+                let mut last_tick_wall = Utc::now();
+                let mut last_tick_mono = Instant::now();
+                let mut pending_active_secs: u64 = 0;
+
+                loop {
+                    tokio::time::sleep(Duration::from_secs(GUARD_TICK_SECS)).await;
+
+                    let now_wall = Utc::now();
+                    let now_mono = Instant::now();
+                    let wall_delta = (now_wall - last_tick_wall).num_seconds();
+                    let mono_delta = now_mono.duration_since(last_tick_mono).as_secs();
+                    last_tick_wall = now_wall;
+                    last_tick_mono = now_mono;
+
+                    let (enabled, interval, reprobe_on_wake) = {
+                        let cfg = startup_state.config.read();
+                        (
+                            cfg.guard_enabled,
+                            cfg.guard_interval_secs.clamp(30, 3600),
+                            cfg.reprobe_on_wake,
+                        )
+                    };
+
+                    let woke_from_sleep = reprobe_on_wake
+                        && detect_wake_jump(
+                            wall_delta,
+                            mono_delta,
+                            GUARD_TICK_SECS as i64,
+                            WAKE_JUMP_THRESHOLD_SECS,
+                        );
+
+                    if woke_from_sleep {
+                        startup_state.push_event(GuardEvent {
+                            id: Uuid::new_v4().to_string(),
+                            ts: now_wall,
+                            line_id: None,
+                            line_name: "系统休眠守护".to_owned(),
+                            kind: "system_wake".to_owned(),
+                            severity: "ok".to_owned(),
+                            message: format!(
+                                "检测到设备从休眠唤醒（跨度约 {}s），已立即复检上游与全部固定专线",
+                                wall_delta
+                            ),
+                            detail: None,
+                        });
+                        last_guard_run = Instant::now();
+                        let _ = run_upstream_check(&startup_state, false).await;
+                        let _ = probe_all_enabled_lines(&startup_state).await;
+                        check_expiring_lines(&startup_state);
+                        let cat_bg = Arc::clone(&startup_state);
+                        tokio::spawn(async move {
+                            let _ = refresh_provider_catalog_inner(&cat_bg, false).await;
+                        });
+                        continue;
+                    }
+
+                    // Enforce per-line daily traffic budgets every 5s tick
+                    check_daily_traffic_budgets(&startup_state);
+
+                    // Accumulate genuine active usage time ONLY on non-sleep ticks (capped per 5s tick),
+                    // flushing to telemetry.json once every 60s to keep disk I/O negligible.
+                    let tick_active = mono_delta.clamp(1, GUARD_TICK_SECS * 3);
+                    pending_active_secs = pending_active_secs.saturating_add(tick_active);
+                    if pending_active_secs >= ACTIVE_USAGE_FLUSH_SECS {
+                        let star_should_notify = {
+                            let star_cfg = startup_state.catalog.read().catalog.star_prompt.clone();
+                            let mut store = startup_state.telemetry.write();
+                            let prev_show =
+                                telemetry::evaluate_star_prompt(&store, &star_cfg, now_wall)
+                                    .should_show;
+                            store.active_usage_secs =
+                                store.active_usage_secs.saturating_add(pending_active_secs);
+                            telemetry::save_telemetry_store(&store);
+                            let next_status =
+                                telemetry::evaluate_star_prompt(&store, &star_cfg, now_wall);
+                            (!prev_show && next_status.should_show).then_some(next_status)
+                        };
+                        pending_active_secs = 0;
+                        if let Some(status) = star_should_notify
+                            && let Some(app_h) = startup_state.app_handle.read().as_ref()
+                        {
+                            let _ = app_h.emit("anchorip://star-prompt-ready", &status);
+                        }
+                        maybe_spawn_telemetry_heartbeat(Arc::clone(&startup_state));
+                    }
+
+                    if startup_state.catalog.read().is_stale() {
+                        let cat_bg = Arc::clone(&startup_state);
+                        tokio::spawn(async move {
+                            let _ = refresh_provider_catalog_inner(&cat_bg, false).await;
+                        });
+                    }
+
+                    if !enabled || last_guard_run.elapsed().as_secs() < interval {
+                        continue;
+                    }
+
+                    last_guard_run = Instant::now();
+                    let _ = run_upstream_check(&startup_state, false).await;
+                    let _ = probe_all_enabled_lines(&startup_state).await;
+                    check_expiring_lines(&startup_state);
+                }
+            });
+
+            // Native system tray (Show / Re-verify All / Quit)
+            let show = MenuItem::with_id(app, "show", "打开 AnchorIP Studio", true, None::<&str>)?;
+            let probe_now =
+                MenuItem::with_id(app, "probe_all", "立即全量复检固定出口", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "退出 AnchorIP Studio", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &probe_now, &quit])?;
+            let _tray = TrayIconBuilder::new()
+                .icon(app.default_window_icon().cloned().expect("app icon"))
+                .menu(&menu)
+                .tooltip("AnchorIP Studio · 固定 IP 工作空间与防漂移卫士（托盘守护中）")
+                .on_menu_event(move |app, event| match event.id.as_ref() {
+                    "show" => {
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.unminimize();
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                    }
+                    "probe_all" => {
+                        let st = Arc::clone(&tray_state);
+                        tauri::async_runtime::spawn(async move {
+                            let _ = run_upstream_check(&st, false).await;
+                            let _ = probe_all_enabled_lines(&st).await;
+                        });
+                    }
+                    "quit" => {
+                        tray_state.quitting.store(true, Ordering::Release);
+                        tray_state.gateway.shutdown_all();
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                        && let Some(w) = tray.app_handle().get_webview_window("main")
+                    {
+                        let _ = w.unminimize();
+                        let _ = w.show();
+                        let _ = w.set_focus();
+                    }
+                })
+                .build(app)?;
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_dashboard_state,
+            save_studio_settings,
+            check_upstream_health,
+            upsert_line,
+            replace_line_exit,
+            toggle_line_lan_share,
+            batch_import_lines,
+            delete_line,
+            probe_line,
+            probe_all_lines,
+            probe_line_sites,
+            probe_adhoc_sites,
+            set_line_lock_baseline,
+            batch_set_lines_lock,
+            confirm_exit_swap_and_resume,
+            toggle_line_pause,
+            upsert_workspace,
+            delete_workspace,
+            launch_workspace,
+            create_workspace_shortcut,
+            clear_workspace_cache,
+            open_workspace_profile_dir,
+            get_provider_catalog,
+            get_local_routing_presets,
+            save_local_routing_presets,
+            open_local_routing_presets_file,
+            upsert_pac_rule,
+            batch_upsert_pac_rules,
+            batch_delete_pac_rules,
+            delete_pac_rule,
+            get_pac_script,
+            write_project_env,
+            probe_adhoc_proxy,
+            test_alert_webhook,
+            export_backup_bundle,
+            import_backup_bundle,
+            generate_diagnostic_report,
+            upsert_app_route,
+            delete_app_route,
+            clear_guard_events,
+            clear_connection_records,
+            check_workspace_association_risk,
+            export_workspace_bundle,
+            import_workspace_bundle,
+            export_rule_pack,
+            import_rule_pack,
+            add_bypass_domain,
+            remove_bypass_domain,
+            preview_telemetry_payload,
+            dismiss_star_prompt,
+            record_partner_click,
+            detect_antidetect_browsers,
+            push_lines_to_antidetect_browser,
+            export_port_pool_template,
+            reassign_pool_ports,
+            diagnose_line_connectivity,
+            verify_target_route,
+            check_lan_firewall_status,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running AnchorIP Studio");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anchor_gateway::{ChainMode, ProxyEndpoint, ProxyProtocol};
+    use chrono::TimeZone;
+
+    #[test]
+    fn wake_jump_detection_triggers_on_sleep_and_ignores_normal_ticks() {
+        // Normal 5s tick
+        assert!(!detect_wake_jump(5, 5, 5, 25));
+        assert!(!detect_wake_jump(7, 7, 5, 25));
+
+        // Laptop slept for 4 minutes: wall clock jumped 245s while monotonic paused at 5s
+        assert!(detect_wake_jump(245, 5, 5, 25));
+
+        // Laptop Modern Standby where both wall and monotonic jumped 90s over a 5s sleep
+        assert!(detect_wake_jump(90, 90, 5, 25));
+    }
+
+    #[test]
+    fn expiry_alert_evaluates_thresholds_cleanly() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 25, 10, 0, 0).unwrap();
+        let make_line = |exp: Option<&str>| FixedLineConfig {
+            id: "l1".to_owned(),
+            name: "US 01".to_owned(),
+            region_tag: "US".to_owned(),
+            local_port: 18101,
+            enabled: true,
+            chain_mode: ChainMode::UpstreamChain,
+            jump: None,
+            exit: ProxyEndpoint {
+                protocol: ProxyProtocol::Socks5,
+                host: "203.0.113.10".to_owned(),
+                port: 12321,
+                username: None,
+                password: None,
+            },
+            lan_share: false,
+            lan_username: None,
+            lan_password: None,
+            manual_paused: false,
+            protection_mode: ProtectionMode::AlertOnly,
+            locked_ip: None,
+            locked_country_code: None,
+            provider_name: Some("IPDeep".to_owned()),
+            expires_at: exp.map(str::to_owned),
+            monthly_cost_usd: Some(3.5),
+            daily_traffic_limit_mb: None,
+            pause_on_traffic_limit: true,
+            note: String::new(),
+        };
+
+        // > 7 days away -> no alert
+        assert!(evaluate_expiry_alert(&make_line(Some("2027-01-15")), now).is_none());
+
+        // 5 days away -> warn
+        let (d5, sev5, _) = evaluate_expiry_alert(&make_line(Some("2026-12-30")), now).unwrap();
+        assert_eq!(d5, 5);
+        assert_eq!(sev5, "warn");
+
+        // 2 days away -> error
+        let (d2, sev2, _) = evaluate_expiry_alert(&make_line(Some("2026-12-27")), now).unwrap();
+        assert_eq!(d2, 2);
+        assert_eq!(sev2, "error");
+
+        // Expired -> error with negative days
+        let (d_past, sev_past, msg_past) =
+            evaluate_expiry_alert(&make_line(Some("2026-12-23")), now).unwrap();
+        assert_eq!(d_past, -2);
+        assert_eq!(sev_past, "error");
+        assert!(msg_past.contains("过期"));
+    }
+
+    #[test]
+    fn auto_lock_baseline_locks_first_verified_exit_without_overwriting_existing() {
+        let mut line = FixedLineConfig {
+            id: "l1".to_owned(),
+            name: "US 01".to_owned(),
+            region_tag: String::new(),
+            local_port: 18101,
+            enabled: true,
+            chain_mode: ChainMode::UpstreamChain,
+            jump: None,
+            exit: ProxyEndpoint {
+                protocol: ProxyProtocol::Socks5,
+                host: "203.0.113.10".to_owned(),
+                port: 12321,
+                username: None,
+                password: None,
+            },
+            lan_share: false,
+            lan_username: None,
+            lan_password: None,
+            manual_paused: false,
+            protection_mode: ProtectionMode::ExactIpLock,
+            locked_ip: None,
+            locked_country_code: None,
+            provider_name: None,
+            expires_at: None,
+            monthly_cost_usd: None,
+            daily_traffic_limit_mb: None,
+            pause_on_traffic_limit: true,
+            note: String::new(),
+        };
+        let make_report = |ip: &str, cc: &str| ProbeReport {
+            line_id: "l1".to_owned(),
+            ok: true,
+            exit_ip: Some(ip.to_owned()),
+            secondary_ip: Some(ip.to_owned()),
+            dual_source_match: true,
+            latency_ms: Some(120),
+            country: Some("United States".to_owned()),
+            country_code: Some(cc.to_owned()),
+            city: None,
+            timezone: None,
+            asn: None,
+            asn_type: None,
+            org: None,
+            company_type: None,
+            is_dual_isp: None,
+            is_datacenter: None,
+            is_proxy: None,
+            is_vpn: None,
+            is_tor: None,
+            is_abuser: None,
+            degraded_risk_signals: false,
+            score: 100,
+            grade: "A+".to_owned(),
+            verdict: "OK".to_owned(),
+            intel_provider: None,
+            fraud_score: None,
+            secondary_intel_source: None,
+            lock_triggered: false,
+            lock_message: None,
+            probed_at: Utc::now(),
+            error: None,
+        };
+
+        // First probe auto-populates baseline
+        let msg = apply_auto_lock_baseline(&mut line, &make_report("203.0.113.10", "US"));
+        assert!(msg.is_some());
+        assert_eq!(line.locked_ip.as_deref(), Some("203.0.113.10"));
+        assert_eq!(line.locked_country_code.as_deref(), Some("US"));
+
+        // Subsequent probe with a different IP must NOT overwrite locked baseline!
+        assert!(apply_auto_lock_baseline(&mut line, &make_report("198.51.100.99", "JP")).is_none());
+        assert_eq!(line.locked_ip.as_deref(), Some("203.0.113.10"));
+
+        // Drifted probe on disk MUST restore Fail-Closed PausedByLock state on app restart
+        let drifted = make_report("198.51.100.99", "JP");
+        let restored = should_restore_lock_pause(&line, Some(&drifted));
+        assert_eq!(restored.as_ref().map(|(s, _)| *s), Some(LineGateState::PausedByLock));
+
+        // Matching probe stays Active
+        let matching = make_report("203.0.113.10", "US");
+        assert!(should_restore_lock_pause(&line, Some(&matching)).is_none());
+
+        // Manual pause also survives restart
+        line.manual_paused = true;
+        assert_eq!(
+            should_restore_lock_pause(&line, Some(&matching)).map(|(s, _)| s),
+            Some(LineGateState::PausedManual)
+        );
+
+        // Fail-Closed invariant: PausedByLock strictly outranks PausedManual when BOTH are present
+        assert_eq!(
+            should_restore_lock_pause(&line, Some(&drifted)).map(|(s, _)| s),
+            Some(LineGateState::PausedByLock)
+        );
+        assert!(has_unconfirmed_drift_lock(&line, Some(&drifted)).is_some());
+    }
+
+    #[tokio::test]
+    async fn gateway_gate_state_of_and_clear_persisted_pauses_track_fail_closed_states() {
+        let gw = GatewayManager::new();
+        assert_eq!(gw.gate_state_of("l1"), None);
+
+        gw.pause_line("l1", LineGateState::PausedByLock, "drift".to_owned());
+        assert_eq!(gw.gate_state_of("l1"), Some(LineGateState::PausedByLock));
+
+        // Clearing persisted pauses resets stale pre-backup states cleanly
+        gw.clear_persisted_pauses();
+        assert_eq!(gw.gate_state_of("l1"), None);
+
+        // Pre-seeded PausedManual applies immediately when listener binds
+        gw.pause_line("l2", LineGateState::PausedManual, "manual".to_owned());
+        let tmp = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let free_port = tmp.local_addr().unwrap().port();
+        drop(tmp);
+
+        gw.sync_lines(vec![LineSpec {
+            id: "l2".to_owned(),
+            name: "Manual Paused Line".to_owned(),
+            local_port: free_port,
+            enabled: true,
+            chain_mode: ChainMode::Direct,
+            jump: None,
+            exit: ProxyEndpoint {
+                protocol: ProxyProtocol::Socks5,
+                host: "127.0.0.1".to_owned(),
+                port: 9,
+                username: None,
+                password: None,
+            },
+            lan_share: false,
+            lan_username: None,
+            lan_password: None,
+        }])
+        .await
+        .unwrap();
+
+        assert_eq!(gw.gate_state_of("l2"), Some(LineGateState::PausedManual));
+        gw.shutdown_all();
+    }
+}

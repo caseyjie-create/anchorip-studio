@@ -1,0 +1,2332 @@
+import {
+  AlertTriangle,
+  AppWindow,
+  Bot,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Download,
+  Eraser,
+  ExternalLink,
+  FileCode2,
+  FolderOpen,
+  Globe,
+  Layers,
+  Lock,
+  Pencil,
+  Play,
+  Plus,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
+import { maskIpDisplay } from '../data/geo-places'
+import {
+  APP_PRESET_CATEGORIES,
+  DESKTOP_APP_PRESETS,
+  evaluateSitePresetStatus,
+  SITE_PRESET_CATEGORIES,
+  SITE_ROUTING_PRESETS,
+  splitCustomPacTargets,
+  type AppPresetCategory,
+  type DesktopAppPreset,
+  type SitePresetCategory,
+  type SiteRoutingPreset,
+} from '../data/routing-presets'
+import {
+  BrandIcon,
+  PRESET_CATEGORIES,
+  WORKSPACE_PRESETS,
+  type PresetCategoryId,
+  type WorkspacePreset,
+} from '../data/workspace-presets'
+import type {
+  AppRouteBinding,
+  BrowserKind,
+  DashboardState,
+  LocalRoutingPresetsResponse,
+  RemoteRoutingPresets,
+  WorkspaceConfig,
+  WorkspaceKind,
+} from '../types'
+
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
+
+function isGeckoBrowser(
+  browserKind?: BrowserKind | null,
+  customPath?: string | null,
+): boolean {
+  if (browserKind === 'firefox' || browserKind === 'camoufox') return true
+  if (browserKind === 'custom' && /camoufox|firefox/i.test(customPath ?? '')) return true
+  return false
+}
+
+function classifyPacTarget(
+  target: string,
+  bi: (zh: string, en: string) => string,
+): { label: string; isIp: boolean } {
+  const clean = target.trim()
+  if (/^\d{1,3}(\.\d{1,3}){3}\/\d{1,2}$/.test(clean)) {
+    return { label: 'CIDR · isInNet', isIp: true }
+  }
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(clean) || clean.includes(':')) {
+    return { label: bi('单 IP 精确', 'Exact IP'), isIp: true }
+  }
+  return { label: bi('域名 + 子域', 'Domain + Sub'), isIp: false }
+}
+
+export type RoutingSubTab = 'pac' | 'isolated' | 'apps'
+
+export function WorkspacesView({
+  state,
+  sitePresets = SITE_ROUTING_PRESETS,
+  appPresets = DESKTOP_APP_PRESETS,
+  localPresets,
+  presetsVersionLabel,
+  onHotReloadPresets,
+  onOpenLocalPresetsFile,
+  onSaveLocalPresets,
+  bi,
+  busy,
+  masked = false,
+  subTab,
+  onSubTabChange,
+  onSaveWorkspace,
+  onDeleteWorkspace,
+  onLaunch,
+  onExportWorkspaceBundle,
+  onImportWorkspaceBundle,
+  onExportRulePack,
+  onImportRulePack,
+  onToggleBypassHeavy,
+  onAddBypassDomain,
+  onRemoveBypassDomain,
+  onCreateShortcut,
+  onClearCache,
+  onOpenProfileDir,
+  onUpsertPacRule,
+  onBatchUpsertPacRules,
+  onBatchDeletePacRules,
+  onDeletePacRule,
+  onWriteProjectEnv,
+  onUpsertAppRoute,
+  onDeleteAppRoute,
+  onCopyText,
+}: {
+  state: DashboardState
+  sitePresets?: SiteRoutingPreset[]
+  appPresets?: DesktopAppPreset[]
+  localPresets?: LocalRoutingPresetsResponse | null
+  presetsVersionLabel?: string
+  onHotReloadPresets?: () => Promise<void>
+  onOpenLocalPresetsFile?: () => Promise<void>
+  onSaveLocalPresets?: (presets: RemoteRoutingPresets) => Promise<void>
+  bi: (zh: string, en: string) => string
+  busy: string | null
+  masked?: boolean
+  subTab: RoutingSubTab
+  onSubTabChange: (tab: RoutingSubTab) => void
+  onSaveWorkspace: (ws: WorkspaceConfig) => Promise<void>
+  onDeleteWorkspace: (id: string) => Promise<void>
+  onLaunch: (id: string) => void
+  onExportWorkspaceBundle: (wsId: string, passphrase: string, wsName: string) => Promise<void>
+  onImportWorkspaceBundle: (
+    bundleJson: string,
+    passphrase: string,
+    targetLineId?: string | null,
+  ) => Promise<void>
+  onExportRulePack: (name: string, description: string) => Promise<void>
+  onImportRulePack: (packJson: string, targetLineId: string) => Promise<void>
+  onToggleBypassHeavy: (enabled: boolean) => Promise<void>
+  onAddBypassDomain: (domain: string) => Promise<void>
+  onRemoveBypassDomain: (domain: string) => Promise<void>
+  onCreateShortcut: (id: string) => void
+  onClearCache: (id: string) => void
+  onOpenProfileDir: (id: string) => void
+  onUpsertPacRule: (domain: string, lineId: string, note?: string) => Promise<void>
+  onBatchUpsertPacRules: (domains: string[], lineId: string, note?: string) => Promise<void>
+  onBatchDeletePacRules: (domains: string[], label?: string) => Promise<void>
+  onDeletePacRule: (ruleId: string) => Promise<void>
+  onWriteProjectEnv: (projectDir: string, lineId: string) => Promise<void>
+  onUpsertAppRoute: (route: AppRouteBinding) => Promise<void>
+  onDeleteAppRoute: (routeId: string) => Promise<void>
+  onCopyText: (text: string, label: string) => void
+}) {
+  const { config, browsers, probes, snapshots, workspaceRuntime } = state
+
+  // Site / IP Checkbox Wall state
+  const [pacLineId, setPacLineId] = useState(config.lines[0]?.id ?? '')
+  const [siteCat, setSiteCat] = useState<'all' | SitePresetCategory>('all')
+  const [siteSearch, setSiteSearch] = useState('')
+  const [pacDomain, setPacDomain] = useState('')
+  const [pacNote, setPacNote] = useState('')
+  const [showAllPacRules, setShowAllPacRules] = useState(false)
+  const [pacBottomTab, setPacBottomTab] = useState<'custom' | 'bypass'>('custom')
+  const [ruleToolsMenu, setRuleToolsMenu] = useState<{ top: number; left: number } | null>(null)
+  const [localEditorOpen, setLocalEditorOpen] = useState(false)
+  const [localEditorText, setLocalEditorText] = useState('')
+  const [localEditorError, setLocalEditorError] = useState<string | null>(null)
+
+  // Isolated Workspaces state
+  const [presetsModalOpen, setPresetsModalOpen] = useState(false)
+  const [presetCat, setPresetCat] = useState<'all' | PresetCategoryId>('all')
+  const [quickLineId, setQuickLineId] = useState<string>(config.lines[0]?.id ?? '')
+  const [wsFilter, setWsFilter] = useState<'all' | PresetCategoryId>('all')
+  const [menuState, setMenuState] = useState<{ wsId: string; top: number; left: number } | null>(null)
+
+  // Custom / Edit workspace modal state
+  const [open, setOpen] = useState(false)
+  const [editingWs, setEditingWs] = useState<WorkspaceConfig | null>(null)
+  const [draftPresetId, setDraftPresetId] = useState<string | null>(null)
+  const [draftCategory, setDraftCategory] = useState<string | null>(null)
+  const [name, setName] = useState('')
+  const [kind, setKind] = useState<WorkspaceKind>('browser')
+  const [lineId, setLineId] = useState(config.lines[0]?.id ?? '')
+  const [browser, setBrowser] = useState<BrowserKind>(browsers[0]?.kind ?? 'chrome')
+  const [urlsText, setUrlsText] = useState('https://anchor-ip.cc/check/')
+  const [projectDir, setProjectDir] = useState('')
+  const [appCommand, setAppCommand] = useState('')
+  const [preflightCheck, setPreflightCheck] = useState(true)
+  const [blockWebrtcLeak, setBlockWebrtcLeak] = useState(true)
+  const [alignTimezoneLang, setAlignTimezoneLang] = useState(true)
+  const [cdpEnabled, setCdpEnabled] = useState(false)
+  const [cdpPort, setCdpPort] = useState(9222)
+  const [customBrowserPath, setCustomBrowserPath] = useState('')
+
+  // Rule Pack & Heavy-Domain Bypass UI state
+  const [bypassInput, setBypassInput] = useState('')
+  const [rulePackModal, setRulePackModal] = useState<'export' | 'import' | null>(null)
+  const [packName, setPackName] = useState('跨境电商 + AI 常用分流包')
+  const [packDesc, setPackDesc] = useState('')
+  const [packImportJson, setPackImportJson] = useState('')
+
+  // Encrypted Workspace Migration Bundle UI state
+  const [wsExportTarget, setWsExportTarget] = useState<WorkspaceConfig | null>(null)
+  const [wsBundlePass, setWsBundlePass] = useState('')
+  const [wsImportOpen, setWsImportOpen] = useState(false)
+  const [wsImportJson, setWsImportJson] = useState('')
+  const [wsImportPass, setWsImportPass] = useState('')
+  const [wsImportLineId, setWsImportLineId] = useState(config.lines[0]?.id ?? '')
+
+  // Desktop App Checkbox Wall state
+  const [appLineId, setAppLineId] = useState(config.lines[0]?.id ?? '')
+  const [appCat, setAppCat] = useState<'all' | AppPresetCategory>('all')
+  const [appSearch, setAppSearch] = useState('')
+  const [appName, setAppName] = useState('')
+  const [appExe, setAppExe] = useState('')
+  const [includeChildren, setIncludeChildren] = useState(true)
+
+  useEffect(() => {
+    if (!menuState && !ruleToolsMenu) return
+    const close = () => {
+      setMenuState(null)
+      setRuleToolsMenu(null)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close()
+    }
+    window.addEventListener('click', close)
+    window.addEventListener('scroll', close, true)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('click', close)
+      window.removeEventListener('scroll', close, true)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [menuState, ruleToolsMenu])
+
+  const openRuleToolsMenu = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation()
+    setMenuState(null)
+    if (ruleToolsMenu) {
+      setRuleToolsMenu(null)
+      return
+    }
+    const rect = e.currentTarget.getBoundingClientRect()
+    const menuWidth = 246
+    const left = Math.max(12, Math.min(rect.right - menuWidth, window.innerWidth - menuWidth - 12))
+    setRuleToolsMenu({ top: rect.bottom + 6, left })
+  }
+
+  const openLocalPresetEditor = () => {
+    setRuleToolsMenu(null)
+    setLocalEditorError(null)
+    const starter: RemoteRoutingPresets = localPresets?.presets ?? {
+      version: 'local-custom-1',
+      updatedAt: new Date().toISOString().slice(0, 10),
+      sitePresets: [
+        {
+          id: 'site-claude',
+          domains: [
+            'claude.ai',
+            'claude.com',
+            'anthropic.com',
+            'claudeusercontent.com',
+            '160.79.104.0/23',
+            '153.61.224.0/22',
+          ],
+        },
+      ],
+      appPresets: [],
+      heavyBypassDomains: [],
+    }
+    setLocalEditorText(JSON.stringify(starter, null, 2))
+    setLocalEditorOpen(true)
+  }
+
+  const handleSaveLocalEditor = async () => {
+    if (!onSaveLocalPresets) return
+    try {
+      const parsed = JSON.parse(localEditorText) as RemoteRoutingPresets
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        setLocalEditorError(bi('请输入合法的 JSON 对象结构', 'Please provide a valid JSON object'))
+        return
+      }
+      setLocalEditorError(null)
+      await onSaveLocalPresets(parsed)
+      setLocalEditorOpen(false)
+    } catch (err) {
+      setLocalEditorError(String(err))
+    }
+  }
+
+  const effectivePacLine =
+    config.lines.find((l) => l.id === pacLineId)?.id ?? config.lines[0]?.id ?? ''
+  const effectiveQuickLine =
+    config.lines.find((l) => l.id === quickLineId)?.id ?? config.lines[0]?.id ?? ''
+  const effectiveAppLine =
+    config.lines.find((l) => l.id === appLineId)?.id ?? config.lines[0]?.id ?? ''
+
+  // Map normalized domain -> PacRule for O(1) checkbox state lookup
+  const pacByDomain = useMemo(() => {
+    const map = new Map<string, (typeof config.pacRules)[number]>()
+    for (const r of config.pacRules) {
+      if (r.enabled) map.set(r.domain.trim().toLowerCase(), r)
+    }
+    return map
+  }, [config.pacRules])
+
+  const allPresetDomains = useMemo(() => {
+    const set = new Set<string>()
+    for (const p of sitePresets) {
+      for (const d of p.domains) set.add(d.toLowerCase())
+    }
+    return set
+  }, [sitePresets])
+
+  const customPacRules = useMemo(
+    () => config.pacRules.filter((r) => !allPresetDomains.has(r.domain.trim().toLowerCase())),
+    [config.pacRules, allPresetDomains],
+  )
+
+  const checkedSitePresetCount = useMemo(
+    () =>
+      sitePresets.filter(
+        (p) => evaluateSitePresetStatus(p, pacByDomain).state === 'checked',
+      ).length,
+    [sitePresets, pacByDomain],
+  )
+
+  const partialSitePresets = useMemo(
+    () =>
+      sitePresets
+        .map((preset) => ({
+          preset,
+          status: evaluateSitePresetStatus(preset, pacByDomain),
+        }))
+        .filter((x) => x.status.state === 'partial'),
+    [sitePresets, pacByDomain],
+  )
+
+  const handleCompleteAllPartialPresets = async () => {
+    for (const { preset, status } of partialSitePresets) {
+      const targetLine = status.otherLineId || effectivePacLine
+      if (!targetLine) continue
+      await onBatchUpsertPacRules(preset.domains, targetLine, bi(preset.nameZh, preset.nameEn))
+    }
+  }
+
+  const filteredSitePresets = useMemo(() => {
+    const q = siteSearch.trim().toLowerCase()
+    return sitePresets.filter((p) => {
+      if (siteCat !== 'all' && p.category !== siteCat) return false
+      if (!q) return true
+      return (
+        p.nameZh.toLowerCase().includes(q) ||
+        p.nameEn.toLowerCase().includes(q) ||
+        p.descZh.toLowerCase().includes(q) ||
+        p.domains.some((d) => d.toLowerCase().includes(q))
+      )
+    })
+  }, [sitePresets, siteCat, siteSearch])
+
+  const allFilteredCheckedOnCurrentLine = useMemo(
+    () =>
+      Boolean(effectivePacLine) &&
+      filteredSitePresets.length > 0 &&
+      filteredSitePresets.every(
+        (p) => evaluateSitePresetStatus(p, pacByDomain, effectivePacLine).state === 'checked',
+      ),
+    [filteredSitePresets, pacByDomain, effectivePacLine],
+  )
+
+  const handleToggleAllFilteredSites = async () => {
+    if (!effectivePacLine || filteredSitePresets.length === 0) return
+    const domains = Array.from(new Set(filteredSitePresets.flatMap((p) => p.domains)))
+    const catLabel =
+      siteCat === 'all'
+        ? bi('全部常用网站', 'All Websites')
+        : bi(
+            SITE_PRESET_CATEGORIES.find((c) => c.id === siteCat)?.zh ?? '当前分类',
+            SITE_PRESET_CATEGORIES.find((c) => c.id === siteCat)?.en ?? 'Current Category',
+          )
+    if (allFilteredCheckedOnCurrentLine) {
+      await onBatchDeletePacRules(domains, catLabel)
+    } else {
+      await onBatchUpsertPacRules(domains, effectivePacLine, catLabel)
+    }
+  }
+
+  const handleToggleSitePreset = async (preset: SiteRoutingPreset) => {
+    if (!effectivePacLine) return
+    const status = evaluateSitePresetStatus(preset, pacByDomain, effectivePacLine)
+    if (status.state === 'checked') {
+      // Uncheck: remove all companion domains of this preset
+      await onBatchDeletePacRules(preset.domains, bi(preset.nameZh, preset.nameEn))
+    } else {
+      // Check, complete partial domains, or reassign from another line to current line
+      await onBatchUpsertPacRules(
+        preset.domains,
+        effectivePacLine,
+        bi(preset.nameZh, preset.nameEn),
+      )
+    }
+  }
+
+  // Desktop App preset state lookup
+  const appByExe = useMemo(() => {
+    const map = new Map<string, AppRouteBinding>()
+    for (const r of config.appRoutes) {
+      if (r.enabled) map.set(r.executableName.trim().toLowerCase(), r)
+    }
+    return map
+  }, [config.appRoutes])
+
+  const filteredAppPresets = useMemo(() => {
+    const q = appSearch.trim().toLowerCase()
+    return appPresets.filter((p) => {
+      if (appCat !== 'all' && p.category !== appCat) return false
+      if (!q) return true
+      return (
+        p.nameZh.toLowerCase().includes(q) ||
+        p.nameEn.toLowerCase().includes(q) ||
+        p.executableName.toLowerCase().includes(q) ||
+        p.descZh.toLowerCase().includes(q)
+      )
+    })
+  }, [appPresets, appCat, appSearch])
+
+  const handleToggleAppPreset = async (preset: DesktopAppPreset) => {
+    if (!effectiveAppLine) return
+    const existing = appByExe.get(preset.executableName.toLowerCase())
+    if (existing && existing.lineId === effectiveAppLine) {
+      await onDeleteAppRoute(existing.id)
+    } else {
+      await onUpsertAppRoute({
+        id: existing?.id ?? '',
+        appName: bi(preset.nameZh, preset.nameEn),
+        executableName: preset.executableName,
+        lineId: effectiveAppLine,
+        includeChildren: preset.includeChildren,
+        enabled: true,
+      })
+    }
+  }
+
+  const filteredPresets = useMemo(
+    () =>
+      presetCat === 'all'
+        ? WORKSPACE_PRESETS
+        : WORKSPACE_PRESETS.filter((p) => p.category === presetCat),
+    [presetCat],
+  )
+
+  const filteredWorkspaces = useMemo(
+    () =>
+      wsFilter === 'all'
+        ? config.workspaces
+        : config.workspaces.filter((w) => w.category === wsFilter),
+    [config.workspaces, wsFilter],
+  )
+
+  const browserLinePeers = useMemo(() => {
+    const map = new Map<string, WorkspaceConfig[]>()
+    for (const w of config.workspaces) {
+      if (w.kind !== 'browser') continue
+      const arr = map.get(w.lineId) ?? []
+      arr.push(w)
+      map.set(w.lineId, arr)
+    }
+    return map
+  }, [config.workspaces])
+
+  const handleQuickAddPreset = async (preset: WorkspacePreset) => {
+    if (!effectiveQuickLine) return
+    if (preset.kind !== 'browser') {
+      setPresetsModalOpen(false)
+      setEditingWs(null)
+      setDraftPresetId(preset.id)
+      setDraftCategory(preset.category)
+      setName(bi(preset.nameZh, preset.nameEn))
+      setKind(preset.kind)
+      setLineId(effectiveQuickLine)
+      setBrowser(browsers[0]?.kind ?? 'chrome')
+      setUrlsText('')
+      setProjectDir('')
+      setAppCommand('')
+      setPreflightCheck(true)
+      setBlockWebrtcLeak(true)
+      setAlignTimezoneLang(true)
+      setOpen(true)
+      return
+    }
+    await onSaveWorkspace({
+      id: '',
+      name: bi(preset.nameZh, preset.nameEn),
+      kind: preset.kind,
+      lineId: effectiveQuickLine,
+      presetId: preset.id,
+      category: preset.category,
+      browser: preset.defaultBrowser ?? browsers[0]?.kind ?? 'chrome',
+      startupUrls: preset.startupUrls,
+      projectDir: null,
+      appCommand: null,
+      preflightCheck: true,
+      blockWebrtcLeak: true,
+      alignTimezoneLang: true,
+      createdAt: new Date().toISOString(),
+    })
+    setPresetsModalOpen(false)
+  }
+
+  const handleOpenCustom = () => {
+    setEditingWs(null)
+    setDraftPresetId(null)
+    setDraftCategory(null)
+    setName('')
+    setKind('browser')
+    setLineId(effectiveQuickLine)
+    setBrowser(browsers[0]?.kind ?? 'chrome')
+    setUrlsText('https://anchor-ip.cc/check/')
+    setProjectDir('')
+    setAppCommand('')
+    setPreflightCheck(true)
+    setBlockWebrtcLeak(true)
+    setAlignTimezoneLang(true)
+    setCdpEnabled(false)
+    setCdpPort(9222)
+    setCustomBrowserPath('')
+    setOpen(true)
+  }
+
+  const handleOpenEdit = (ws: WorkspaceConfig) => {
+    setEditingWs(ws)
+    setDraftPresetId(ws.presetId ?? null)
+    setDraftCategory(ws.category ?? null)
+    setName(ws.name)
+    setKind(ws.kind)
+    setLineId(ws.lineId)
+    setBrowser(ws.browser ?? browsers[0]?.kind ?? 'chrome')
+    setUrlsText((ws.startupUrls ?? []).join('\n'))
+    setProjectDir(ws.projectDir ?? '')
+    setAppCommand(ws.appCommand ?? '')
+    setPreflightCheck(ws.preflightCheck)
+    setBlockWebrtcLeak(ws.blockWebrtcLeak ?? true)
+    setAlignTimezoneLang(ws.alignTimezoneLang ?? true)
+    setCdpEnabled(Boolean(ws.cdpEnabled))
+    setCdpPort(ws.cdpPort ?? 9222)
+    setCustomBrowserPath(ws.customBrowserPath ?? '')
+    setOpen(true)
+  }
+
+  const handleSubmitModal = async () => {
+    if (!name.trim() || !lineId) return
+    if (kind === 'browser' && browser === 'custom' && !customBrowserPath.trim()) return
+    const supportsCdp = kind === 'browser' && !isGeckoBrowser(browser, customBrowserPath)
+    await onSaveWorkspace({
+      id: editingWs?.id ?? '',
+      name: name.trim(),
+      kind,
+      lineId,
+      presetId: draftPresetId,
+      category: draftCategory ?? (kind === 'browser' ? 'ecommerce' : 'ai'),
+      browser: kind === 'browser' ? browser : null,
+      startupUrls:
+        kind === 'browser'
+          ? urlsText
+              .split(/\r?\n/)
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [],
+      projectDir: kind !== 'browser' ? projectDir.trim() || null : null,
+      appCommand: kind === 'app' ? appCommand.trim() || null : null,
+      preflightCheck,
+      blockWebrtcLeak,
+      alignTimezoneLang,
+      cdpEnabled: supportsCdp ? cdpEnabled : false,
+      cdpPort:
+        supportsCdp && cdpEnabled
+          ? Math.max(1024, Math.min(65535, Number(cdpPort) || 9222))
+          : null,
+      customBrowserPath: kind === 'browser' && browser === 'custom' ? customBrowserPath.trim() || null : null,
+      createdAt: editingWs?.createdAt ?? new Date().toISOString(),
+    })
+    setOpen(false)
+  }
+
+  const openWsMenu = (e: React.MouseEvent<HTMLButtonElement>, wsId: string) => {
+    e.stopPropagation()
+    if (menuState?.wsId === wsId) {
+      setMenuState(null)
+      return
+    }
+    const rect = e.currentTarget.getBoundingClientRect()
+    const menuWidth = 204
+    const menuEstHeight = 190
+    const left = Math.max(12, Math.min(rect.right - menuWidth, window.innerWidth - menuWidth - 12))
+    const top =
+      rect.bottom + menuEstHeight > window.innerHeight - 12
+        ? Math.max(12, rect.top - menuEstHeight - 4)
+        : rect.bottom + 4
+    setMenuState({ wsId, top, left })
+  }
+
+  const menuWs = menuState ? config.workspaces.find((w) => w.id === menuState.wsId) ?? null : null
+  const menuWsLine = menuWs ? config.lines.find((l) => l.id === menuWs.lineId) ?? null : null
+  const pacUrl = `http://127.0.0.1:${config.localApiPort || 18199}/proxy.pac`
+
+  return (
+    <div className="stack">
+      {/* GitHub Signature UnderlineNav (Coral Active Bar) */}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 12,
+          flexWrap: 'wrap',
+          borderBottom: '1px solid var(--gh-border)',
+        }}
+      >
+        <div className="gh-underline-nav" role="tablist" style={{ borderBottom: 'none' }}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === 'pac'}
+            className={`gh-underline-tab ${subTab === 'pac' ? 'active' : ''}`}
+            onClick={() => onSubTabChange('pac')}
+          >
+            <Layers size={14} />
+            <span>{bi('网站与 IP 勾选分流', 'Website & IP Checklist')}</span>
+            <span className="gh-counter">{checkedSitePresetCount + customPacRules.length}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === 'isolated'}
+            className={`gh-underline-tab ${subTab === 'isolated' ? 'active' : ''}`}
+            onClick={() => onSubTabChange('isolated')}
+          >
+            <Globe size={14} />
+            <span>{bi('独立隔离浏览器 & 终端', 'Isolated Browsers & CLI')}</span>
+            <span className="gh-counter">{config.workspaces.length}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === 'apps'}
+            className={`gh-underline-tab ${subTab === 'apps' ? 'active' : ''}`}
+            onClick={() => onSubTabChange('apps')}
+          >
+            <AppWindow size={14} />
+            <span>{bi('桌面软件勾选转发', 'Desktop App Checklist')}</span>
+            <span className="gh-counter">{config.appRoutes.length}</span>
+          </button>
+        </div>
+        <span className="muted" style={{ fontSize: 11.5, paddingBottom: 6 }}>
+          {subTab === 'pac'
+            ? bi('最轻最常用：勾选常用网站或填 IP/CIDR 即在日常浏览器生效', 'Lightest mode: tick sites or add IPs/CIDRs for your regular browser')
+            : subTab === 'isolated'
+              ? bi('多店铺/多账号防串号：独立 Cookie、防 WebRTC 泄漏、自动对时区', 'Multi-account isolation: separate Cookies, WebRTC lock & timezone alignment')
+              : bi('让 Cursor / Telegram / Discord 等桌面软件走固定 IP', 'Route native desktop apps through fixed IP')}
+        </span>
+      </div>
+
+      {/* Sub-Tab 1 (DEFAULT): V2.4-Inspired Website & IP Checkbox Wall */}
+      {subTab === 'pac' && (
+        <div className="stack" style={{ gap: 14 }}>
+          {/* Target Fixed IP Picker + Browser Activation Strip */}
+          <section className="gh-box">
+            <div className="gh-box-body" style={{ background: 'var(--gh-subtle)' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  <strong style={{ fontSize: 13 }}>
+                    {bi('① 当前分配到哪条固定 IP：', '① Assign ticked sites to:')}
+                  </strong>
+                  <select
+                    className="select"
+                    style={{ width: 'auto', minWidth: 230, fontWeight: 600 }}
+                    value={effectivePacLine}
+                    onChange={(e) => setPacLineId(e.target.value)}
+                  >
+                    {config.lines.length === 0 ? (
+                      <option value="">{bi('请先在「固定 IP 池」添加一条住宅 IP', 'Add a Fixed IP first')}</option>
+                    ) : (
+                      config.lines.map((l) => {
+                        const p = probes[l.id]
+                        const portText = masked ? '••••' : String(l.localPort)
+                        return (
+                          <option key={l.id} value={l.id}>
+                            {l.name} (:{portText})
+                            {p?.exitIp ? ` · ${maskIpDisplay(p.exitIp, masked)} (${p.grade})` : ''}
+                          </option>
+                        )
+                      })
+                    )}
+                  </select>
+                </div>
+
+                <div className="row-actions" style={{ gap: 6 }}>
+                  {onHotReloadPresets && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={busy !== null}
+                      onClick={() => void onHotReloadPresets()}
+                      title={bi(
+                        '实时拉取云端最新规则库并重读本地 routing_presets.local.json',
+                        'Hot-reload cloud presets and local routing_presets.local.json',
+                      )}
+                    >
+                      <RefreshCw size={12} />
+                      {busy === 'hotReloadPresets'
+                        ? bi('热更中…', 'Reloading…')
+                        : bi('热更规则库', 'Hot Reload')}
+                    </button>
+                  )}
+                  <button type="button" className="btn btn-sm" onClick={openRuleToolsMenu}>
+                    <span>{bi('规则包与本地文件', 'Rules & Local')}</span>
+                    <ChevronDown size={11} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() =>
+                      onCopyText(
+                        `${config.localApiPort || 18199}:${config.apiToken}`,
+                        bi('已复制浏览器助手连接码！打开 Chrome/Edge 扩展粘贴一次，以后勾选自动同步', 'Copied browser extension pairing code'),
+                      )
+                    }
+                  >
+                    <Copy size={12} />
+                    {bi('复制插件连接码', 'Copy Extension Code')}
+                  </button>
+                </div>
+              </div>
+              <div
+                className="muted"
+                style={{
+                  marginTop: 8,
+                  fontSize: 11.5,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <span>
+                  {bi(
+                    '勾选常用网站（已补全登录、验证、API 与官方 IPv4 网段），未勾选网站照常直连。支持云端及本地 JSON 实时热更新。',
+                    'Tick websites to cover login, API & official IPv4 CIDRs cleanly. Supports cloud + local JSON hot-reloading.',
+                  )}
+                </span>
+                <span className="mono" style={{ fontSize: 11 }}>
+                  {bi('规则库', 'Presets')}: {presetsVersionLabel || 'builtin'}
+                  {localPresets?.exists ? bi(' · 本地覆盖已激活', ' · Local Active') : ''}
+                </span>
+              </div>
+            </div>
+          </section>
+
+          {ruleToolsMenu && (
+            <div
+              className="action-menu"
+              style={{ top: ruleToolsMenu.top, left: ruleToolsMenu.left, minWidth: 246 }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              {onOpenLocalPresetsFile && (
+                <button
+                  type="button"
+                  className="action-menu-item"
+                  onClick={() => {
+                    setRuleToolsMenu(null)
+                    void onOpenLocalPresetsFile()
+                  }}
+                >
+                  <FolderOpen size={13} />
+                  <span>{bi('打开本地实时规则文件 (.json)', 'Open Local Rules File (.json)')}</span>
+                </button>
+              )}
+              {onSaveLocalPresets && (
+                <button
+                  type="button"
+                  className="action-menu-item"
+                  onClick={openLocalPresetEditor}
+                >
+                  <FileCode2 size={13} />
+                  <span>{bi('内置编辑本地实时规则覆盖', 'Edit Local Preset Overrides')}</span>
+                </button>
+              )}
+              <div className="action-menu-sep" />
+              <button
+                type="button"
+                className="action-menu-item"
+                onClick={() => {
+                  setRuleToolsMenu(null)
+                  onCopyText(pacUrl, bi(`已复制 PAC 链接：${pacUrl}`, `Copied PAC URL: ${pacUrl}`))
+                }}
+              >
+                <Copy size={13} />
+                <span>{bi('复制 PAC 订阅链接', 'Copy PAC URL')}</span>
+              </button>
+              <button
+                type="button"
+                className="action-menu-item"
+                onClick={() => {
+                  setRuleToolsMenu(null)
+                  setRulePackModal('export')
+                }}
+              >
+                <Download size={13} />
+                <span>{bi('导出可分享规则包 (.anchor-rules.json)', 'Export Rule Pack')}</span>
+              </button>
+              <button
+                type="button"
+                className="action-menu-item"
+                disabled={!effectivePacLine}
+                onClick={() => {
+                  setRuleToolsMenu(null)
+                  setRulePackModal('import')
+                }}
+              >
+                <Upload size={13} />
+                <span>{bi('导入分流规则包', 'Import Rule Pack')}</span>
+              </button>
+            </div>
+          )}
+
+          {/* Partial Preset Auto-Complete Banner (e.g. after Hot-Reload adds new domains/IP CIDRs) */}
+          {partialSitePresets.length > 0 && (
+            <div
+              style={{
+                borderRadius: 10,
+                padding: '9px 14px',
+                background: 'var(--gh-accent-subtle)',
+                border: '1px solid var(--gh-accent-border)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                flexWrap: 'wrap',
+                fontSize: 12,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Sparkles size={14} color="var(--gh-accent)" />
+                <span>
+                  {bi(
+                    `检测到 ${partialSitePresets.length} 个已勾选套件有新增域名/IP 段（${partialSitePresets.map((x) => x.preset.nameZh).slice(0, 3).join('、')}），一键补全防漏走流：`,
+                    `${partialSitePresets.length} ticked bundle(s) have newly added domains/CIDRs (${partialSitePresets.map((x) => x.preset.nameEn).slice(0, 3).join(', ')}):`,
+                  )}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={busy !== null}
+                onClick={() => void handleCompleteAllPartialPresets()}
+              >
+                {bi('一键补全全部新增规则', 'Complete All New Targets')}
+              </button>
+            </div>
+          )}
+
+          {/* Curated Website / Service Preset Checkbox Wall */}
+          <section className="gh-box">
+            <div className="gh-box-header">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <h3 className="gh-box-title">
+                  <Sparkles size={14} color="var(--gh-success-fg)" />
+                  {bi('常用网站一键勾选', 'Popular Websites')}
+                  <span className="gh-counter">
+                    {checkedSitePresetCount} / {sitePresets.length}
+                  </span>
+                </h3>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={busy !== null || !effectivePacLine || filteredSitePresets.length === 0}
+                  onClick={() => void handleToggleAllFilteredSites()}
+                >
+                  {allFilteredCheckedOnCurrentLine
+                    ? bi('取消全选当前列表', 'Uncheck Filtered')
+                    : bi('一键全选当前列表', 'Tick All Filtered')}
+                </button>
+                <div style={{ position: 'relative', minWidth: 200, maxWidth: 260, flex: '0 1 240px' }}>
+                  <Search
+                    size={13}
+                    style={{ position: 'absolute', left: 9, top: '50%', transform: 'translateY(-50%)', color: 'var(--gh-fg-muted)' }}
+                  />
+                  <input
+                    className="input"
+                    style={{ paddingLeft: 28, minHeight: 27, paddingTop: 3, paddingBottom: 3, fontSize: 12 }}
+                    value={siteSearch}
+                    onChange={(e) => setSiteSearch(e.target.value)}
+                    placeholder={bi('搜索 Claude / ChatGPT / TikTok / IP 段…', 'Search websites or CIDRs…')}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="gh-box-body">
+              <div style={{ marginBottom: 11 }}>
+                <div className="segmented" role="group">
+                  <button type="button" aria-pressed={siteCat === 'all'} onClick={() => setSiteCat('all')}>
+                    {bi(`全部 (${sitePresets.length})`, `All (${sitePresets.length})`)}
+                  </button>
+                  {SITE_PRESET_CATEGORIES.map((cat) => (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      aria-pressed={siteCat === cat.id}
+                      onClick={() => setSiteCat(cat.id)}
+                    >
+                      {bi(cat.zh, cat.en)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="check-wall">
+                {filteredSitePresets.map((preset) => {
+                  const status = evaluateSitePresetStatus(preset, pacByDomain, effectivePacLine)
+                  const isCurrentLine = status.state === 'checked'
+                  const isOtherLine = status.state === 'other-line'
+                  const isPartial = status.state === 'partial'
+                  const otherLineName = status.otherLineId
+                    ? config.lines.find((l) => l.id === status.otherLineId)?.name ?? ''
+                    : ''
+
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      role="checkbox"
+                      aria-checked={isPartial ? 'mixed' : isCurrentLine || isOtherLine}
+                      disabled={busy !== null || !effectivePacLine}
+                      className={`check-card ${isCurrentLine ? 'checked' : isOtherLine || isPartial ? 'other-line' : ''}`}
+                      title={preset.domains.join(', ')}
+                      onClick={() => void handleToggleSitePreset(preset)}
+                    >
+                      <span className="check-box">
+                        {(isCurrentLine || isOtherLine) && <Check size={11} strokeWidth={3} />}
+                        {isPartial && <span style={{ width: 7, height: 2, background: 'currentColor', borderRadius: 1 }} />}
+                      </span>
+                      {preset.iconId ? (
+                        <BrandIcon presetId={preset.iconId} size={15} />
+                      ) : (
+                        <span
+                          className="mono-badge"
+                          style={{ background: preset.badgeBg, color: preset.badgeFg }}
+                        >
+                          {preset.shortCode}
+                        </span>
+                      )}
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                          <strong style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {bi(preset.nameZh, preset.nameEn)}
+                          </strong>
+                          <span className="muted mono" style={{ fontSize: 10, flexShrink: 0 }}>
+                            {preset.domains.length}{bi('域', 'd')}
+                          </span>
+                        </div>
+                        <div className="muted" style={{ fontSize: 10.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {isPartial
+                            ? bi(
+                                `已绑 ${status.matchedCount}/${preset.domains.length} 域（点击补全）`,
+                                `${status.matchedCount}/${preset.domains.length} domains (complete)`,
+                              )
+                            : isOtherLine
+                              ? bi(`当前走：${otherLineName}`, `On: ${otherLineName}`)
+                              : bi(preset.descZh, preset.descEn)}
+                        </div>
+                      </div>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          </section>
+
+          {/* Unified 2-Tab Bottom Box: Custom Rules | Heavy-Domain Data Saver Bypass */}
+          <section className="gh-box">
+            <div className="gh-box-header" style={{ paddingTop: 0, paddingBottom: 0 }}>
+              <div className="gh-underline-tabs" style={{ borderBottom: 'none' }}>
+                <button
+                  type="button"
+                  className={`gh-underline-tab ${pacBottomTab === 'custom' ? 'active' : ''}`}
+                  onClick={() => setPacBottomTab('custom')}
+                >
+                  <Plus size={13} />
+                  <span>{bi('自定义域名 / IP / CIDR', 'Custom Domains & IPs')}</span>
+                  <span className="gh-counter">{customPacRules.length}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`gh-underline-tab ${pacBottomTab === 'bypass' ? 'active' : ''}`}
+                  onClick={() => setPacBottomTab('bypass')}
+                >
+                  <ShieldCheck size={13} />
+                  <span>{bi('大文件省流排除 (直连)', 'Data-Saver Bypass')}</span>
+                  <span className="gh-counter">{(config.bypassDomains ?? []).length}</span>
+                </button>
+              </div>
+
+              <div className="row-actions-nowrap" style={{ padding: '7px 0' }}>
+                {pacBottomTab === 'custom' ? (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => setShowAllPacRules((v) => !v)}
+                  >
+                    {showAllPacRules ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                    {showAllPacRules
+                      ? bi('只看自定义规则', 'Custom Only')
+                      : bi(`查看全部明细 (${config.pacRules.length})`, `All Rules (${config.pacRules.length})`)}
+                  </button>
+                ) : (
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer' }}>
+                    <span className="muted">{bi('自动排除 OS / Chrome 更新域', 'Auto-bypass OS updates')}</span>
+                    <span className="ui-switch">
+                      <input
+                        type="checkbox"
+                        checked={config.bypassHeavyDomains ?? true}
+                        onChange={(e) => void onToggleBypassHeavy(e.target.checked)}
+                      />
+                      <span className="ui-switch-track" />
+                    </span>
+                  </label>
+                )}
+              </div>
+            </div>
+
+            {pacBottomTab === 'custom' ? (
+              <>
+                <div className="gh-box-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div className="muted" style={{ fontSize: 12 }}>
+                    {bi(
+                      '上面没列出的网站或公司内网/服务器 IP 均可直接添加，支持域名（example.com）、单个 IP（203.0.113.5）和网段（203.0.113.0/24）。',
+                      'Add any custom hostname (example.com), single IP (203.0.113.5), or IPv4 CIDR subnet (203.0.113.0/24).',
+                    )}
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) 180px auto', gap: 8 }}>
+                    <input
+                      className="input mono"
+                      value={pacDomain}
+                      onChange={(e) => setPacDomain(e.target.value)}
+                      placeholder={bi('输入域名、单个 IP 或 CIDR（逗号/空格批量，如 api.mycorp.com, 203.0.113.5, 198.51.100.0/24）', 'Domain, IP, or CIDR (e.g. 203.0.113.5, 198.51.100.0/24)')}
+                    />
+                    <input
+                      className="input"
+                      value={pacNote}
+                      onChange={(e) => setPacNote(e.target.value)}
+                      placeholder={bi('备注（可选）', 'Note (optional)')}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={splitCustomPacTargets(pacDomain).length === 0 || !effectivePacLine}
+                      onClick={() => {
+                        const targets = splitCustomPacTargets(pacDomain)
+                        if (targets.length === 0 || !effectivePacLine) return
+                        const req =
+                          targets.length === 1
+                            ? onUpsertPacRule(targets[0], effectivePacLine, pacNote.trim() || undefined)
+                            : onBatchUpsertPacRules(
+                                targets,
+                                effectivePacLine,
+                                pacNote.trim() || bi('自定义规则', 'Custom Rules'),
+                              )
+                        void req.then(() => {
+                          setPacDomain('')
+                          setPacNote('')
+                        })
+                      }}
+                    >
+                      <Plus size={12} />
+                      {bi('添加到当前固定 IP', 'Add Rule')}
+                    </button>
+                  </div>
+                </div>
+
+                {(showAllPacRules ? config.pacRules : customPacRules).length > 0 && (
+                  <div style={{ borderTop: '1px solid var(--gh-border-muted)', overflowX: 'auto' }}>
+                    <table className="table">
+                      <thead>
+                        <tr>
+                          <th>{bi('目标（域名 / IP / 网段）', 'Target (Domain / IP / CIDR)')}</th>
+                          <th>{bi('匹配模式', 'Match Mode')}</th>
+                          <th>{bi('归属固定 IP', 'Assigned Line')}</th>
+                          <th>{bi('备注', 'Note')}</th>
+                          <th style={{ width: 70 }}>{bi('移除', 'Remove')}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(showAllPacRules ? config.pacRules : customPacRules).map((rule) => {
+                          const line = config.lines.find((l) => l.id === rule.lineId)
+                          const matchKind = classifyPacTarget(rule.domain, bi)
+                          return (
+                            <tr key={rule.id}>
+                              <td className="mono" style={{ fontWeight: 600 }}>{rule.domain}</td>
+                              <td>
+                                <span className={`gh-label ${matchKind.isIp ? 'gh-label-info' : ''}`}>
+                                  {matchKind.label}
+                                </span>
+                              </td>
+                              <td>
+                                {line ? (
+                                  <>
+                                    {line.name}{' '}
+                                    <span className="muted mono">
+                                      (:{masked ? '••••' : line.localPort})
+                                    </span>
+                                  </>
+                                ) : (
+                                  bi('专线已删除', 'Deleted')
+                                )}
+                              </td>
+                              <td className="muted">{rule.note || '—'}</td>
+                              <td>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost"
+                                  onClick={() => void onDeletePacRule(rule.id)}
+                                  title={bi('移除规则', 'Remove rule')}
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              </td>
+                            </tr>
+                          )
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="gh-box-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div className="muted" style={{ fontSize: 12 }}>
+                  {bi(
+                    '命中以下域名时强制直连（PAC 优先级高于代理规则），避免浏览器静默更新或下载大安装包白白烧掉按量计费的住宅流量。',
+                    'Matched domains bypass the fixed IP (evaluated before proxy rules in PAC) so OS/Chrome updates and CDNs never waste metered residential traffic.',
+                  )}
+                </div>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <input
+                    className="input mono"
+                    style={{ maxWidth: 320, minHeight: 28, fontSize: 12 }}
+                    value={bypassInput}
+                    onChange={(e) => setBypassInput(e.target.value)}
+                    placeholder={bi('添加省流排除域名（如 dl.google.com, cdn.example.com）', 'Add bypass domain (e.g. dl.google.com)')}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={!bypassInput.trim() || busy !== null}
+                    onClick={() => {
+                      const dom = bypassInput.trim()
+                      if (!dom) return
+                      void onAddBypassDomain(dom).then(() => setBypassInput(''))
+                    }}
+                  >
+                    <Plus size={12} />
+                    {bi('加入省流排除', 'Add Bypass')}
+                  </button>
+                  {(config.bypassDomains ?? []).map((dom) => (
+                    <span key={dom} className="pill mono" style={{ gap: 5 }}>
+                      {dom}
+                      <button
+                        type="button"
+                        style={{
+                          border: 'none',
+                          background: 'transparent',
+                          cursor: 'pointer',
+                          padding: 0,
+                          display: 'inline-flex',
+                          color: 'inherit',
+                        }}
+                        title={bi('移除', 'Remove')}
+                        onClick={() => void onRemoveBypassDomain(dom)}
+                      >
+                        <X size={11} />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* Sub-Tab 2: Isolated Browser & Terminal Workspaces */}
+      {subTab === 'isolated' && (
+        <section className="gh-box">
+          <div className="gh-box-header">
+            <h3 className="gh-box-title">
+              <Globe size={14} color="var(--gh-accent)" />
+              {bi('独立隔离浏览器 & AI 专属终端', 'Isolated Browsers & Developer Terminals')}
+              <span className="gh-counter">{config.workspaces.length}</span>
+            </h3>
+            <div className="row-actions">
+              <div className="segmented">
+                <button type="button" aria-pressed={wsFilter === 'all'} onClick={() => setWsFilter('all')}>
+                  {bi('全部', 'All')}
+                </button>
+                {PRESET_CATEGORIES.map((c) => (
+                  <button key={c.id} type="button" aria-pressed={wsFilter === c.id} onClick={() => setWsFilter(c.id)}>
+                    {bi(c.zh, c.en)}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={config.lines.length === 0}
+                onClick={() => setPresetsModalOpen(true)}
+              >
+                <Sparkles size={13} />
+                {bi(`从常用场景创建 (${WORKSPACE_PRESETS.length})`, `Add Preset (${WORKSPACE_PRESETS.length})`)}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={config.lines.length === 0}
+                onClick={handleOpenCustom}
+              >
+                <Plus size={12} />
+                {bi('自定义空间', 'Custom')}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={config.lines.length === 0}
+                onClick={() => {
+                  setWsImportLineId(effectiveQuickLine)
+                  setWsImportOpen(true)
+                }}
+                title={bi('导入其他电脑导出的 AES-256-GCM 加密环境包（含 Cookie 登录态）', 'Import encrypted workspace bundle (.anchorws.json)')}
+              >
+                <Upload size={12} />
+                {bi('导入加密环境包', 'Import Bundle')}
+              </button>
+            </div>
+          </div>
+
+          <div className="gh-box-body">
+            <div className="muted" style={{ marginBottom: 12, fontSize: 12 }}>
+              {bi(
+                '平时只用几个网站时，前面「网站与 IP 勾选分流」最轻便；只有同平台多账号 / 多店铺需要彻底隔离 Cookie、防 WebRTC 与对时区时，在这里创建独立窗口。',
+                'Use Website Checklist for everyday browsing; use Isolated Browsers here when running multiple accounts/stores needing separate Cookies, WebRTC protection & aligned timezone.',
+              )}
+            </div>
+          {filteredWorkspaces.length === 0 ? (
+            <div className="empty-state" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}>
+              <div>
+                {config.lines.length === 0
+                  ? bi('请先在「固定 IP 池」添加一条住宅 IP，再创建独立隔离浏览器。', 'Add a Fixed Residential IP first before creating isolated workspaces.')
+                  : bi('当前分类还没有独立隔离工作空间，点击下方按钮从 18 个官方场景中一键创建。', 'No isolated workspaces in this category yet — browse the 18 official presets.')}
+              </div>
+              {config.lines.length > 0 && (
+                <button type="button" className="btn btn-primary btn-sm" onClick={() => setPresetsModalOpen(true)}>
+                  <Sparkles size={13} />
+                  {bi('打开常用场景库（Claude / ChatGPT / TikTok / Amazon…）', 'Browse Official Presets')}
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="grid-2">
+              {filteredWorkspaces.map((ws) => {
+                const line = config.lines.find((l) => l.id === ws.lineId)
+                const probe = line ? probes[line.id] : undefined
+                const snap = line ? snapshots.find((s) => s.lineId === line.id) : undefined
+                const rt = workspaceRuntime?.[ws.id]
+                const paused = snap?.gateState === 'pausedByLock' || snap?.gateState === 'pausedManual'
+                return (
+                  <div
+                    key={ws.id}
+                    style={{
+                      border: '1px solid var(--border)',
+                      borderRadius: 11,
+                      padding: '13px 15px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 10,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 10 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                        <BrandIcon presetId={ws.presetId} size={20} />
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            <strong style={{ fontSize: 14.5 }}>{ws.name}</strong>
+                            <span className="pill">
+                              {ws.kind === 'browser'
+                                ? (ws.browser ?? 'chrome').toUpperCase()
+                                : ws.kind === 'terminal'
+                                  ? bi('终端', 'CLI')
+                                  : bi('应用', 'App')}
+                            </span>
+                            {paused && <span className="pill pill-error">{bi('已自动拦截', 'Paused')}</span>}
+                          </div>
+                          <div className="muted" style={{ marginTop: 2 }}>
+                            {line ? (
+                              <>
+                                {line.name}{' '}
+                                <span className="mono">(:{masked ? '••••' : line.localPort})</span>
+                                {probe?.exitIp && (
+                                  <>
+                                    {' · '}
+                                    <span className="mono">
+                                      {maskIpDisplay(probe.exitIp, masked)}
+                                    </span>{' '}
+                                    ({probe.grade})
+                                  </>
+                                )}
+                              </>
+                            ) : (
+                              bi('绑定的专线已删除', 'Bound line missing')
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {ws.kind === 'browser' && (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        {ws.blockWebrtcLeak && (
+                          <span className="pill pill-ok">
+                            <ShieldCheck size={10} />
+                            {bi('WebRTC 防漏', 'WebRTC Safe')}
+                          </span>
+                        )}
+                        {ws.alignTimezoneLang && (rt?.effectiveTimezone || rt?.effectiveLang) && (
+                          <span className="pill pill-info mono">
+                            {[rt?.effectiveTimezone, rt?.effectiveLang].filter(Boolean).join(' · ')}
+                          </span>
+                        )}
+                        {rt?.profileExists && (
+                          <span className="pill mono">{formatSize(rt.profileSizeBytes)}</span>
+                        )}
+                        {ws.cdpEnabled && !isGeckoBrowser(ws.browser, ws.customBrowserPath) && (
+                          <span
+                            className="pill pill-info mono"
+                            title={bi(
+                              '已开启本机回环 CDP 端口，可供 Playwright / Browser-Use / Claude Code 接管',
+                              'Loopback-only CDP enabled for Playwright / AI Agents',
+                            )}
+                          >
+                            <Bot size={10} />
+                            CDP :{ws.cdpPort || 9222}
+                          </span>
+                        )}
+                        {(browserLinePeers.get(ws.lineId)?.length ?? 0) > 1 && (
+                          <span
+                            className="pill pill-warn"
+                            title={bi(
+                              `与 ${(browserLinePeers.get(ws.lineId) ?? []).filter((p) => p.id !== ws.id).map((p) => p.name).join('、')} 共用同一固定 IP；高敏多账号建议分配独立专线`,
+                              'Shares this fixed IP with another browser workspace',
+                            )}
+                          >
+                            <AlertTriangle size={10} />
+                            {bi('共享出口防串号提醒', 'Shared Exit')}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="row-actions" style={{ justifyContent: 'space-between' }}>
+                      <div className="row-actions" style={{ gap: 6 }}>
+                        <button
+                          type="button"
+                          className="btn btn-emerald btn-sm"
+                          disabled={busy !== null || !line || paused}
+                          onClick={() => onLaunch(ws.id)}
+                        >
+                          <Play size={12} />
+                          {busy === `launch:${ws.id}` ? bi('核验启动…', 'Launching…') : bi('核验并启动', 'Verify & Launch')}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={busy !== null || !line}
+                          onClick={() => onCreateShortcut(ws.id)}
+                          title={bi('生成防绕过桌面快捷方式', 'Create Fail-Closed desktop shortcut')}
+                        >
+                          <ExternalLink size={12} />
+                          {bi('桌面快捷方式', 'Shortcut')}
+                        </button>
+                        {ws.kind === 'browser' && line && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() =>
+                              onCopyText(
+                                `http://127.0.0.1:${config.localApiPort || 18199}/verify?port=${line.localPort}`,
+                                bi(
+                                  '已复制防关联真走流自检页网址，粘贴到该隔离浏览器打开即可核验出口 IP、WebRTC 与时区！',
+                                  'Copied anti-correlation verification URL',
+                                ),
+                              )
+                            }
+                            title={bi('复制本地真走流与防关联自检页网址', 'Copy local browser verification URL')}
+                          >
+                            <ShieldCheck size={12} />
+                            {bi('自检网址', 'Verify URL')}
+                          </button>
+                        )}
+                        {ws.kind === 'browser' &&
+                          ws.cdpEnabled &&
+                          !isGeckoBrowser(ws.browser, ws.customBrowserPath) && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => {
+                              const p = ws.cdpPort || 9222
+                              onCopyText(
+                                `const browser = await chromium.connectOverCDP("http://127.0.0.1:${p}");`,
+                                bi(
+                                  `已复制 Playwright / AI 接管代码（127.0.0.1:${p}）`,
+                                  `Copied Playwright CDP snippet (127.0.0.1:${p})`,
+                                ),
+                              )
+                            }}
+                            title={bi('复制 Playwright / Browser-Use / Claude Code 接管代码', 'Copy Playwright connectOverCDP snippet')}
+                          >
+                            <Bot size={12} />
+                            {bi('复制 AI 接管代码', 'Copy CDP')}
+                          </button>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={(e) => openWsMenu(e, ws.id)}
+                      >
+                        {bi('更多', 'More')}
+                        <ChevronDown size={12} />
+                      </button>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+          </div>
+        </section>
+      )}
+
+      {/* Sub-Tab 3: Pre-Built 16 Desktop App Checkbox Wall + Custom .exe */}
+      {subTab === 'apps' && (
+        <div className="stack" style={{ gap: 14 }}>
+          <section className="gh-box">
+            <div className="gh-box-body" style={{ background: 'var(--gh-subtle)' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  <strong style={{ fontSize: 13 }}>
+                    {bi('勾选软件将走哪条固定 IP：', 'Route ticked desktop apps via:')}
+                  </strong>
+                  <select
+                    className="select"
+                    style={{ width: 'auto', minWidth: 220, fontWeight: 600 }}
+                    value={effectiveAppLine}
+                    onChange={(e) => setAppLineId(e.target.value)}
+                  >
+                    {config.lines.length === 0 ? (
+                      <option value="">{bi('请先添加固定 IP', 'Add a Fixed IP first')}</option>
+                    ) : (
+                      config.lines.map((l) => (
+                        <option key={l.id} value={l.id}>
+                          {l.name} (:{masked ? '••••' : l.localPort})
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
+                <span className={`pill ${state.appRouterStatus?.addonInstalled ? 'pill-ok' : 'pill-info'}`}>
+                  {state.appRouterStatus?.addonInstalled
+                    ? bi('已检测到 ProxiFyre 插件', 'ProxiFyre Add-On Detected')
+                    : bi('配置自动同步 · 按需放入可选 ProxiFyre 插件', 'Config Synced · Optional ProxiFyre Add-On')}
+                </span>
+              </div>
+              <div className="muted" style={{ marginTop: 7, fontSize: 11.5 }}>
+                {bi(
+                  '直接勾选你想单独走固定 IP 的 Windows 桌面软件（含子进程继承），也支持在下方手动填写任意 .exe 文件名；主程序始终保持零驱动轻量化。',
+                  'Tick Windows desktop apps to route through this fixed IP (with child-process inheritance), or add any custom .exe below.',
+                )}
+              </div>
+            </div>
+          </section>
+
+          {/* 16 Curated Desktop App Checkbox Wall */}
+          <section className="gh-box">
+            <div className="gh-box-header">
+              <h3 className="gh-box-title">
+                <AppWindow size={14} color="var(--gh-success-fg)" />
+                {bi('常用桌面软件一键勾选', 'Popular Desktop Apps')}
+                <span className="gh-counter">{appPresets.length}</span>
+              </h3>
+              <div style={{ position: 'relative', minWidth: 200, maxWidth: 250, flex: '0 1 240px' }}>
+                <Search
+                  size={13}
+                  style={{ position: 'absolute', left: 9, top: '50%', transform: 'translateY(-50%)', color: 'var(--gh-fg-muted)' }}
+                />
+                <input
+                  className="input"
+                  style={{ paddingLeft: 28, minHeight: 27, paddingTop: 3, paddingBottom: 3, fontSize: 12 }}
+                  value={appSearch}
+                  onChange={(e) => setAppSearch(e.target.value)}
+                  placeholder={bi('搜索 Cursor / Telegram…', 'Search desktop apps…')}
+                />
+              </div>
+            </div>
+
+            <div className="gh-box-body">
+              <div style={{ marginBottom: 11 }}>
+                <div className="segmented" role="group">
+                  <button type="button" aria-pressed={appCat === 'all'} onClick={() => setAppCat('all')}>
+                    {bi(`全部 (${appPresets.length})`, `All (${appPresets.length})`)}
+                  </button>
+                  {APP_PRESET_CATEGORIES.map((cat) => (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      aria-pressed={appCat === cat.id}
+                      onClick={() => setAppCat(cat.id)}
+                    >
+                      {bi(cat.zh, cat.en)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="check-wall">
+                {filteredAppPresets.map((preset) => {
+                  const matched = appByExe.get(preset.executableName.toLowerCase())
+                  const isCurrentLine = Boolean(matched && matched.lineId === effectiveAppLine)
+                  const isOtherLine = Boolean(matched && matched.lineId !== effectiveAppLine)
+                  const otherName = isOtherLine
+                    ? config.lines.find((l) => l.id === matched?.lineId)?.name ?? ''
+                    : ''
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      role="checkbox"
+                      aria-checked={isCurrentLine || isOtherLine}
+                      disabled={busy !== null || !effectiveAppLine}
+                      className={`check-card ${isCurrentLine ? 'checked' : isOtherLine ? 'other-line' : ''}`}
+                      onClick={() => void handleToggleAppPreset(preset)}
+                    >
+                      <span className="check-box">
+                        {(isCurrentLine || isOtherLine) && <Check size={11} strokeWidth={3} />}
+                      </span>
+                      <span className="mono-badge" style={{ background: preset.badgeBg, color: preset.badgeFg }}>
+                        {preset.shortCode}
+                      </span>
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                          <strong style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {bi(preset.nameZh, preset.nameEn)}
+                          </strong>
+                          <span className="muted mono" style={{ fontSize: 10, flexShrink: 0 }}>
+                            {preset.executableName}
+                          </span>
+                        </div>
+                        <div className="muted" style={{ fontSize: 10.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {isOtherLine
+                            ? bi(`当前走：${otherName}`, `On: ${otherName}`)
+                            : bi(preset.descZh, preset.descEn)}
+                        </div>
+                      </div>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          </section>
+
+          {/* Custom Desktop App Form + Bound Apps Table */}
+          <section className="gh-box">
+            <div className="gh-box-header">
+              <h3 className="gh-box-title">
+                <Plus size={14} color="var(--gh-accent)" />
+                {bi('自定义其他桌面软件 (.exe)', 'Custom Desktop Executable (.exe)')}
+                <span className="gh-counter">{config.appRoutes.length}</span>
+              </h3>
+            </div>
+            <div className="gh-box-body">
+              <div style={{ display: 'grid', gridTemplateColumns: '170px minmax(0,1fr) auto auto', gap: 8, alignItems: 'center' }}>
+                <input
+                  className="input"
+                  value={appName}
+                  onChange={(e) => setAppName(e.target.value)}
+                  placeholder={bi('软件名 (如 企业工具)', 'App name')}
+                />
+                <input
+                  className="input mono"
+                  value={appExe}
+                  onChange={(e) => setAppExe(e.target.value)}
+                  placeholder="MyApp.exe"
+                />
+                <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12, whiteSpace: 'nowrap', cursor: 'pointer' }}>
+                  <input type="checkbox" checked={includeChildren} onChange={(e) => setIncludeChildren(e.target.checked)} />
+                  <span>{bi('含子进程', '+Children')}</span>
+                </label>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={!appExe.trim() || !effectiveAppLine}
+                  onClick={() => {
+                    void onUpsertAppRoute({
+                      id: '',
+                      appName: appName.trim() || appExe.trim(),
+                      executableName: appExe.trim(),
+                      lineId: effectiveAppLine,
+                      includeChildren,
+                      enabled: true,
+                    }).then(() => {
+                      setAppName('')
+                      setAppExe('')
+                    })
+                  }}
+                >
+                  <Plus size={12} />
+                  {bi('添加软件', 'Add App')}
+                </button>
+              </div>
+              {state.appRouterStatus && (
+                <div className="muted mono" style={{ marginTop: 8, fontSize: 11 }}>
+                  {bi('配置文件路径：', 'Config path: ')}
+                  {state.appRouterStatus.configPath}
+                </div>
+              )}
+            </div>
+
+            {config.appRoutes.length > 0 && (
+              <div style={{ borderTop: '1px solid var(--gh-border-muted)', overflowX: 'auto' }}>
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>{bi('已启用转发的软件', 'Bound App')}</th>
+                      <th>{bi('程序文件名', 'Executable')}</th>
+                      <th>{bi('固定通道端口', 'Channel Port')}</th>
+                      <th>{bi('子进程继承', 'Children')}</th>
+                      <th style={{ width: 70 }}>{bi('移除', 'Remove')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {config.appRoutes.map((r) => {
+                      const line = config.lines.find((l) => l.id === r.lineId)
+                      return (
+                        <tr key={r.id}>
+                          <td><strong>{r.appName}</strong></td>
+                          <td className="mono">{r.executableName}</td>
+                          <td className="mono">
+                            {line
+                              ? `${line.name} (127.0.0.1:${masked ? '••••' : line.localPort})`
+                              : bi('专线已删除', 'Deleted')}
+                          </td>
+                          <td>
+                            <span className={`pill ${r.includeChildren ? 'pill-ok' : ''}`}>
+                              {r.includeChildren ? bi('自动继承子进程', 'Included') : bi('仅主进程', 'Main only')}
+                            </span>
+                          </td>
+                          <td>
+                            <button type="button" className="btn btn-sm btn-ghost" onClick={() => void onDeleteAppRoute(r.id)}>
+                              <Trash2 size={12} />
+                            </button>
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* Floating More Action Menu for Workspace Cards */}
+      {menuState && menuWs && (
+        <div
+          className="action-menu"
+          style={{ top: menuState.top, left: menuState.left }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="action-menu-item"
+            onClick={() => {
+              setMenuState(null)
+              handleOpenEdit(menuWs)
+            }}
+          >
+            <Pencil size={13} />
+            <span>{bi('编辑工作空间配置', 'Edit Workspace')}</span>
+          </button>
+          {menuWs.kind === 'browser' && (
+            <>
+              <button
+                type="button"
+                className="action-menu-item"
+                onClick={() => {
+                  setMenuState(null)
+                  onOpenProfileDir(menuWs.id)
+                }}
+              >
+                <FolderOpen size={13} />
+                <span>{bi('打开独立数据目录', 'Open Profile Folder')}</span>
+              </button>
+              <button
+                type="button"
+                className="action-menu-item"
+                onClick={() => {
+                  setMenuState(null)
+                  onClearCache(menuWs.id)
+                }}
+              >
+                <Eraser size={13} />
+                <span>{bi('仅清缓存（保留 Cookie）', 'Clear Cache (Keep Cookies)')}</span>
+              </button>
+              <button
+                type="button"
+                className="action-menu-item"
+                onClick={() => {
+                  setMenuState(null)
+                  setWsBundlePass('')
+                  setWsExportTarget(menuWs)
+                }}
+              >
+                <Lock size={13} />
+                <span>{bi('导出加密环境包 (含 Cookie)', 'Export Encrypted Bundle')}</span>
+              </button>
+            </>
+          )}
+          {menuWs.kind !== 'browser' && menuWs.projectDir && menuWsLine && (
+            <button
+              type="button"
+              className="action-menu-item"
+              onClick={() => {
+                setMenuState(null)
+                void onWriteProjectEnv(menuWs.projectDir!, menuWsLine.id)
+              }}
+            >
+              <FileCode2 size={13} />
+              <span>{bi('生成 .anchor-ip.yaml', 'Write .anchor-ip.yaml')}</span>
+            </button>
+          )}
+          <div className="action-menu-sep" />
+          <button
+            type="button"
+            className="action-menu-item danger"
+            onClick={() => {
+              setMenuState(null)
+              void onDeleteWorkspace(menuWs.id)
+            }}
+          >
+            <Trash2 size={13} />
+            <span>{bi('删除此工作空间', 'Delete Workspace')}</span>
+          </button>
+        </div>
+      )}
+
+      {/* 18-Preset Brand Picker Modal for Isolated Browsers */}
+      {presetsModalOpen && (
+        <div className="modal-backdrop" onClick={() => setPresetsModalOpen(false)}>
+          <div
+            className="modal"
+            style={{ width: 'min(820px, 94vw)', maxHeight: '86vh', overflowY: 'auto' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="card-header" style={{ marginBottom: 4 }}>
+              <div>
+                <h3 className="card-title">
+                  <Sparkles size={16} color="var(--emerald)" />
+                  {bi('从常用场景一键创建隔离工作空间', 'Create Isolated Workspace from Presets')}
+                </h3>
+                <div className="muted" style={{ marginTop: 2 }}>
+                  {bi('先选择要绑定的固定住宅 IP，再点击任意场景立即建好隔离窗口。', 'Choose the target Fixed IP line below and click any preset to add.')}
+                </div>
+              </div>
+              <div className="row-actions">
+                <span className="muted">{bi('绑定专线：', 'Line:')}</span>
+                <select
+                  className="select"
+                  style={{ width: 'auto', padding: '5px 10px', fontSize: 12.5 }}
+                  value={effectiveQuickLine}
+                  onChange={(e) => setQuickLineId(e.target.value)}
+                >
+                  {config.lines.map((l) => (
+                    <option key={l.id} value={l.id}>
+                      {l.name} (:{l.localPort})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="segmented" role="group">
+              <button type="button" aria-pressed={presetCat === 'all'} onClick={() => setPresetCat('all')}>
+                {bi(`全部 (${WORKSPACE_PRESETS.length})`, `All (${WORKSPACE_PRESETS.length})`)}
+              </button>
+              {PRESET_CATEGORIES.map((cat) => (
+                <button
+                  key={cat.id}
+                  type="button"
+                  aria-pressed={presetCat === cat.id}
+                  onClick={() => setPresetCat(cat.id)}
+                >
+                  {bi(cat.zh, cat.en)}
+                </button>
+              ))}
+            </div>
+
+            <div className="preset-grid">
+              {filteredPresets.map((preset) => (
+                <div key={preset.id} className="preset-card">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                    <BrandIcon presetId={preset.id} size={18} />
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontWeight: 700, fontSize: 13 }}>{bi(preset.nameZh, preset.nameEn)}</div>
+                      <div className="muted" style={{ fontSize: 11.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {bi(preset.descZh, preset.descEn)}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busy !== null || !effectiveQuickLine}
+                    onClick={() => void handleQuickAddPreset(preset)}
+                  >
+                    <Plus size={12} />
+                    {bi('添加', 'Add')}
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            <div className="row-actions" style={{ justifyContent: 'flex-end' }}>
+              <button type="button" className="btn btn-sm" onClick={() => setPresetsModalOpen(false)}>
+                {bi('关闭', 'Close')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Custom / Edit Workspace Modal */}
+      {open && (
+        <div className="modal-backdrop" onClick={() => setOpen(false)}>
+          <div className="modal" style={{ maxHeight: '88vh', overflowY: 'auto' }} onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ margin: 0 }}>
+              {editingWs
+                ? bi(`编辑工作空间 · ${editingWs.name}`, `Edit Workspace · ${editingWs.name}`)
+                : bi('配置隔离工作空间', 'Configure Isolated Workspace')}
+            </h3>
+            <div className="field">
+              <label>{bi('空间名称', 'Workspace Name')}</label>
+              <input
+                className="input"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder={bi('例如：美国独立站运营 / 项目专属终端', 'e.g. US Store / Project Terminal')}
+              />
+            </div>
+
+            <div className="field-row">
+              <div className="field">
+                <label>{bi('类型', 'Type')}</label>
+                <select className="select" value={kind} onChange={(e) => setKind(e.target.value as WorkspaceKind)}>
+                  <option value="browser">{bi('独立浏览器工作空间', 'Isolated Browser Profile')}</option>
+                  <option value="terminal">{bi('AI / 开发者专属终端', 'AI / Dev Terminal')}</option>
+                  <option value="app">{bi('桌面应用启动器 (Cursor 等)', 'Desktop App Launcher')}</option>
+                </select>
+              </div>
+              <div className="field">
+                <label>{bi('绑定固定专线', 'Fixed IP Line')}</label>
+                <select className="select" value={lineId} onChange={(e) => setLineId(e.target.value)}>
+                  {config.lines.map((l) => (
+                    <option key={l.id} value={l.id}>
+                      {l.name} (:{l.localPort})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {kind === 'browser' &&
+              (browserLinePeers.get(lineId) ?? []).some((w) => w.id !== editingWs?.id) && (
+                <div
+                  style={{
+                    background: 'var(--amber-soft)',
+                    color: 'var(--amber)',
+                    border: '1px solid color-mix(in srgb, var(--amber) 40%, var(--border))',
+                    borderRadius: 8,
+                    padding: '7px 10px',
+                    fontSize: 12,
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                  }}
+                >
+                  <AlertTriangle size={14} />
+                  <span>
+                    {bi(
+                      `防串号提示：该专线已绑定「${(browserLinePeers.get(lineId) ?? []).filter((w) => w.id !== editingWs?.id).map((w) => w.name).join('、')}」，若用于多店铺/同平台多账号建议选用其他独立固定专线。`,
+                      'Anti-mixup notice: another browser workspace already uses this line. Use separate lines for multi-account isolation.',
+                    )}
+                  </span>
+                </div>
+              )}
+
+            {kind === 'browser' && (
+              <>
+                <div className="field">
+                  <label>{bi('选择浏览器内核', 'Browser Engine')}</label>
+                  <select className="select" value={browser} onChange={(e) => setBrowser(e.target.value as BrowserKind)}>
+                    {browsers.length > 0 ? (
+                      browsers.map((b) => (
+                        <option key={b.kind} value={b.kind}>
+                          {b.name}
+                        </option>
+                      ))
+                    ) : (
+                      <>
+                        <option value="chrome">Google Chrome</option>
+                        <option value="edge">Microsoft Edge</option>
+                        <option value="brave">Brave</option>
+                        <option value="firefox">Firefox</option>
+                      </>
+                    )}
+                    {!browsers.some((b) => b.kind === 'camoufox') && (
+                      <option value="camoufox">{bi('Camoufox（开源反检测 Firefox 内核）', 'Camoufox (Open-Source Anti-Detect)')}</option>
+                    )}
+                    <option value="custom">{bi('自定义浏览器可执行路径 (.exe)', 'Custom Browser Executable')}</option>
+                  </select>
+                </div>
+                {browser === 'custom' && (
+                  <div className="field">
+                    <label>{bi('自定义浏览器可执行文件路径', 'Custom Browser Executable Path')}</label>
+                    <input
+                      className="input mono"
+                      value={customBrowserPath}
+                      onChange={(e) => setCustomBrowserPath(e.target.value)}
+                      placeholder="C:\Users\...\camoufox\camoufox.exe 或其他 Chromium/Gecko 路径"
+                    />
+                  </div>
+                )}
+                <div className="field">
+                  <label>{bi('启动默认打开网址（每行一个，可选）', 'Startup URLs (one per line)')}</label>
+                  <textarea className="textarea" style={{ minHeight: 72 }} value={urlsText} onChange={(e) => setUrlsText(e.target.value)} />
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                    <input type="checkbox" checked={blockWebrtcLeak} onChange={(e) => setBlockWebrtcLeak(e.target.checked)} />
+                    <span>{bi('防止网页读取本机真实 IP（WebRTC 保护）', 'Block WebRTC real-IP leak (disable non-proxied UDP)')}</span>
+                  </label>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                    <input type="checkbox" checked={alignTimezoneLang} onChange={(e) => setAlignTimezoneLang(e.target.checked)} />
+                    <span>{bi('按固定出口所在地自动对齐浏览器时区与语言', 'Auto-align browser timezone & language with exit IP')}</span>
+                  </label>
+                  {!isGeckoBrowser(browser, customBrowserPath) ? (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                        <input type="checkbox" checked={cdpEnabled} onChange={(e) => setCdpEnabled(e.target.checked)} />
+                        <span>{bi('开放本机 AI / Playwright 接管口 (CDP 127.0.0.1)', 'Enable loopback AI/Playwright CDP port (127.0.0.1)')}</span>
+                      </label>
+                      {cdpEnabled && (
+                        <input
+                          type="number"
+                          className="input mono"
+                          style={{ width: 92, padding: '3px 7px', minHeight: 26, fontSize: 12 }}
+                          value={cdpPort}
+                          min={1024}
+                          max={65535}
+                          onChange={(e) => setCdpPort(Number(e.target.value) || 9222)}
+                        />
+                      )}
+                    </div>
+                  ) : (
+                    <div className="muted" style={{ fontSize: 11.5 }}>
+                      {bi(
+                        '提示：CDP (connectOverCDP) 仅适用于 Chrome / Edge / Brave 内核；Camoufox / Firefox 请直接使用 Playwright Firefox 协议或桌面隔离窗口。',
+                        'Note: Chromium CDP applies to Chrome / Edge / Brave; Camoufox / Firefox use Gecko profile isolation.',
+                      )}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+
+            {kind !== 'browser' && (
+              <div className="field">
+                <label>{bi('项目文件夹路径（填写后可一键生成 .anchor-ip.yaml）', 'Project Directory (supports .anchor-ip.yaml)')}</label>
+                <input className="input" value={projectDir} onChange={(e) => setProjectDir(e.target.value)} placeholder="D:\Projects\my-ai-app" />
+              </div>
+            )}
+
+            {kind === 'app' && (
+              <div className="field">
+                <label>{bi('应用可执行路径或命令（Cursor 留空时自动检测常见安装路径）', 'App Executable / Command (Cursor auto-detected if blank)')}</label>
+                <input className="input" value={appCommand} onChange={(e) => setAppCommand(e.target.value)} placeholder="C:\Users\...\Programs\cursor\Cursor.exe" />
+              </div>
+            )}
+
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+              <input type="checkbox" checked={preflightCheck} onChange={(e) => setPreflightCheck(e.target.checked)} />
+              <span>{bi('开启启动前出口核验（若专线漂移或拦截，阻止启动）', 'Pre-flight exit verification before launch')}</span>
+            </label>
+
+            <div className="row-actions" style={{ justifyContent: 'flex-end' }}>
+              <button type="button" className="btn" onClick={() => setOpen(false)}>
+                {bi('取消', 'Cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={
+                  !name.trim() ||
+                  !lineId ||
+                  (kind === 'browser' && browser === 'custom' && !customBrowserPath.trim())
+                }
+                onClick={() => void handleSubmitModal()}
+              >
+                {editingWs ? bi('保存修改', 'Save Changes') : bi('保存工作空间', 'Save Workspace')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Shareable Rule Pack Export / Import Modal */}
+      {rulePackModal && (
+        <div className="modal-backdrop" onClick={() => setRulePackModal(null)}>
+          <div className="modal" style={{ width: 'min(520px, 92vw)' }} onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ margin: 0 }}>
+              {rulePackModal === 'export'
+                ? bi('导出可分享分流规则包 (.anchor-rules.json)', 'Export Shareable Rule Pack')
+                : bi('导入分流规则包 (.anchor-rules.json)', 'Import Shareable Rule Pack')}
+            </h3>
+            {rulePackModal === 'export' ? (
+              <>
+                <div className="muted" style={{ fontSize: 12 }}>
+                  {bi(
+                    '仅导出当前已勾选的域名、桌面软件文件名与省流排除列表；绝不含任何代理 IP、端口、账号密码或 Webhook 凭据，可放心分享给同事或社群。',
+                    'Exports only domains, app executable names, and bypass list — zero IPs, ports, or credentials.',
+                  )}
+                </div>
+                <div className="field">
+                  <label>{bi('规则包名称', 'Rule Pack Name')}</label>
+                  <input className="input" value={packName} onChange={(e) => setPackName(e.target.value)} />
+                </div>
+                <div className="field">
+                  <label>{bi('说明（可选）', 'Description (optional)')}</label>
+                  <input
+                    className="input"
+                    value={packDesc}
+                    onChange={(e) => setPackDesc(e.target.value)}
+                    placeholder={bi('例如：AI 开发 + 美区跨境店铺必备分流集', 'e.g. AI + US E-Commerce starter rules')}
+                  />
+                </div>
+                <div className="row-actions" style={{ justifyContent: 'flex-end' }}>
+                  <button type="button" className="btn btn-sm" onClick={() => setRulePackModal(null)}>
+                    {bi('取消', 'Cancel')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => {
+                      void onExportRulePack(packName, packDesc).then(() => setRulePackModal(null))
+                    }}
+                  >
+                    <Download size={12} />
+                    {bi('生成并下载规则包', 'Download Rule Pack')}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="muted" style={{ fontSize: 12 }}>
+                  {bi(
+                    '将导入的域名与桌面软件规则自动绑定到上方已选中的固定专线，并合并省流排除域名。',
+                    'Imports domains and desktop app rules onto the currently selected Fixed IP line.',
+                  )}
+                </div>
+                <input
+                  type="file"
+                  accept=".json,.anchor-rules.json"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0]
+                    if (!file) return
+                    void file.text().then((t) => setPackImportJson(t))
+                  }}
+                />
+                <textarea
+                  className="textarea mono"
+                  style={{ minHeight: 110, fontSize: 11.5 }}
+                  value={packImportJson}
+                  onChange={(e) => setPackImportJson(e.target.value)}
+                  placeholder='{"format":"anchorip-rule-pack","version":1,...}'
+                />
+                <div className="row-actions" style={{ justifyContent: 'flex-end' }}>
+                  <button type="button" className="btn btn-sm" onClick={() => setRulePackModal(null)}>
+                    {bi('取消', 'Cancel')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={!packImportJson.trim() || !effectivePacLine}
+                    onClick={() => {
+                      void onImportRulePack(packImportJson, effectivePacLine).then(() => {
+                        setPackImportJson('')
+                        setRulePackModal(null)
+                      })
+                    }}
+                  >
+                    <Upload size={12} />
+                    {bi('立即导入并生效', 'Import & Apply')}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Export Single Encrypted Workspace Bundle Modal */}
+      {wsExportTarget && (
+        <div className="modal-backdrop" onClick={() => setWsExportTarget(null)}>
+          <div className="modal" style={{ width: 'min(480px, 92vw)' }} onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ margin: 0 }}>
+              {bi(`导出加密环境包 · ${wsExportTarget.name}`, `Export Encrypted Bundle · ${wsExportTarget.name}`)}
+            </h3>
+            <div className="muted" style={{ fontSize: 12, lineHeight: 1.5 }}>
+              {bi(
+                '将使用 AES-256-GCM 加密打包该隔离浏览器的配置与核心 Cookie/会话文件（自动剥离缓存目录），导出前请先完全关闭该隔离浏览器窗口。注：Camoufox / Firefox 导出的加密包跨不同电脑可直接恢复登录 Cookie；Windows 下 Chrome / Edge 的 Cookie 受当前 Windows 账户 DPAPI 保护（适合本机重装/备份恢复，跨不同电脑免登迁移推荐选用 Camoufox / Firefox 内核）。',
+                'Packs workspace settings + Cookie/session files with AES-256-GCM (close browser first). Note: Camoufox/Firefox cookies transfer directly across PCs; Windows Chrome/Edge cookies are bound to the local Windows user DPAPI key.',
+              )}
+            </div>
+            <div className="field">
+              <label>{bi('设置加密口令（至少 6 位）', 'Encryption Passphrase (min 6 chars)')}</label>
+              <input
+                type="password"
+                className="input"
+                value={wsBundlePass}
+                onChange={(e) => setWsBundlePass(e.target.value)}
+                placeholder="••••••••"
+              />
+            </div>
+            <div className="row-actions" style={{ justifyContent: 'flex-end' }}>
+              <button type="button" className="btn btn-sm" onClick={() => setWsExportTarget(null)}>
+                {bi('取消', 'Cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={wsBundlePass.trim().length < 6}
+                onClick={() => {
+                  const target = wsExportTarget
+                  const pass = wsBundlePass
+                  void onExportWorkspaceBundle(target.id, pass, target.name).then(() => {
+                    setWsBundlePass('')
+                    setWsExportTarget(null)
+                  })
+                }}
+              >
+                <Lock size={12} />
+                {bi('加密并下载 (.anchorws.json)', 'Encrypt & Download')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Import Single Encrypted Workspace Bundle Modal */}
+      {wsImportOpen && (
+        <div className="modal-backdrop" onClick={() => setWsImportOpen(false)}>
+          <div className="modal" style={{ width: 'min(520px, 92vw)' }} onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ margin: 0 }}>
+              {bi('导入加密环境包 (.anchorws.json)', 'Import Encrypted Workspace Bundle')}
+            </h3>
+            <div className="field">
+              <label>{bi('导入后绑定到哪条固定专线', 'Bind Imported Workspace to Line')}</label>
+              <select
+                className="select"
+                value={wsImportLineId || effectiveQuickLine}
+                onChange={(e) => setWsImportLineId(e.target.value)}
+              >
+                {config.lines.map((l) => (
+                  <option key={l.id} value={l.id}>
+                    {l.name} (:{l.localPort})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label>{bi('选择 .anchorws.json 文件（或粘贴内容）', 'Choose .anchorws.json File (or Paste)')}</label>
+              <input
+                type="file"
+                accept=".json,.anchorws.json"
+                onChange={(e) => {
+                  const file = e.target.files?.[0]
+                  if (!file) return
+                  void file.text().then((t) => setWsImportJson(t))
+                }}
+              />
+              <textarea
+                className="textarea mono"
+                style={{ minHeight: 86, fontSize: 11.5 }}
+                value={wsImportJson}
+                onChange={(e) => setWsImportJson(e.target.value)}
+                placeholder='{"format":"anchorip-workspace-bundle","version":1,...}'
+              />
+            </div>
+            <div className="field">
+              <label>{bi('解密口令', 'Decryption Passphrase')}</label>
+              <input
+                type="password"
+                className="input"
+                value={wsImportPass}
+                onChange={(e) => setWsImportPass(e.target.value)}
+                placeholder="••••••••"
+              />
+            </div>
+            <div className="row-actions" style={{ justifyContent: 'flex-end' }}>
+              <button type="button" className="btn btn-sm" onClick={() => setWsImportOpen(false)}>
+                {bi('取消', 'Cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={!wsImportJson.trim() || wsImportPass.trim().length < 6}
+                onClick={() => {
+                  void onImportWorkspaceBundle(
+                    wsImportJson,
+                    wsImportPass,
+                    wsImportLineId || effectiveQuickLine,
+                  ).then(() => {
+                    setWsImportJson('')
+                    setWsImportPass('')
+                    setWsImportOpen(false)
+                  })
+                }}
+              >
+                <Upload size={12} />
+                {bi('解密并恢复工作空间', 'Decrypt & Import')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Local Real-Time Presets JSON Override Editor Modal */}
+      {localEditorOpen && (
+        <div className="modal-backdrop" onClick={() => setLocalEditorOpen(false)}>
+          <div className="modal" style={{ width: 'min(620px, 94vw)' }} onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ margin: 0 }}>
+              {bi('本地实时规则覆盖编辑器 (routing_presets.local.json)', 'Local Real-Time Preset Overrides')}
+            </h3>
+            <div className="muted" style={{ fontSize: 12, lineHeight: 1.5 }}>
+              {bi(
+                '修改保存后立即叠加到内置与云端规则库之上（优先级最高），支持为现有套件（如 site-claude）追加域名/IPv4 CIDR，或新增自定义套件。',
+                'Saved overrides layer immediately on top of built-in and remote presets. Add new domains/IPv4 CIDRs to existing IDs (e.g. site-claude) or add new bundles.',
+              )}
+              {localPresets?.path && (
+                <div className="mono" style={{ marginTop: 4, fontSize: 11 }}>
+                  {localPresets.path}
+                </div>
+              )}
+            </div>
+            <textarea
+              className="textarea mono"
+              style={{ minHeight: 240, fontSize: 11.5 }}
+              value={localEditorText}
+              onChange={(e) => setLocalEditorText(e.target.value)}
+            />
+            {localEditorError && (
+              <div className="pill pill-error" style={{ alignSelf: 'flex-start' }}>
+                {localEditorError}
+              </div>
+            )}
+            <div className="row-actions" style={{ justifyContent: 'space-between' }}>
+              {onOpenLocalPresetsFile ? (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void onOpenLocalPresetsFile()}
+                >
+                  <FolderOpen size={12} />
+                  {bi('在系统编辑器中打开文件', 'Open File in OS Editor')}
+                </button>
+              ) : (
+                <span />
+              )}
+              <div className="row-actions">
+                <button type="button" className="btn btn-sm" onClick={() => setLocalEditorOpen(false)}>
+                  {bi('取消', 'Cancel')}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={busy !== null}
+                  onClick={() => void handleSaveLocalEditor()}
+                >
+                  {bi('保存并立即热生效', 'Save & Hot-Apply')}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

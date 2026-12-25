@@ -1,0 +1,24 @@
+[package]
+name = "anchor-gateway"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Pure Rust RFC HTTP CONNECT & SOCKS5 local chain-forwarding gateway with instant Kill-Switch"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_Networking_WinSock",
+  "Win32_System_Threading",
+] }

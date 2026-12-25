@@ -1,0 +1,13 @@
+{
+  "name": "anchorip-cli",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency Fail-Closed CLI wrapper for AnchorIP Studio (anchor run / check / status / pair)",
+  "bin": {
+    "anchor": "./bin/anchor.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/cli.test.mjs"
+  }
+}

@@ -1,0 +1,1206 @@
+use crate::AppState;
+use crate::model::{FixedLineConfig, GuardEvent, PacRule, StudioConfig};
+use crate::storage;
+use chrono::Utc;
+use sha2::{Digest, Sha256};
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::time::timeout;
+use uuid::Uuid;
+
+const MAX_HTTP_REQ_BYTES: usize = 256 * 1024;
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Common heavy browser/OS update CDN domains excluded from metered residential IP routing
+/// when `bypass_heavy_domains` is enabled (saves residential proxy GB quotas).
+pub const DEFAULT_HEAVY_BYPASS_DOMAINS: &[&str] = &[
+    "gvt1.com",
+    "update.googleapis.com",
+    "dl.google.com",
+    "windowsupdate.com",
+    "swcdn.apple.com",
+];
+
+pub fn pac_script_hash(script: &str) -> String {
+    let digest = Sha256::digest(script.as_bytes());
+    let mut out = String::with_capacity(16);
+    for b in &digest[..8] {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Normalizes a user-supplied PAC routing target:
+/// - IPv4 CIDR (`203.0.113.0/24`) -> canonical `203.0.113.0/24`
+/// - Single IP (`203.0.113.5`) -> `203.0.113.5`
+/// - URL or wildcard domain (`https://claude.ai/chat`, `*.openai.com`) -> `claude.ai`, `openai.com`
+pub fn normalize_domain(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    // Preserve valid IPv4 CIDR notation like 203.0.113.0/24
+    if let Some((ip_part, prefix_part)) = trimmed.split_once('/')
+        && !prefix_part.contains('/')
+        && let Ok(v4) = ip_part.trim().parse::<Ipv4Addr>()
+        && let Ok(prefix) = prefix_part.trim().parse::<u8>()
+        && prefix <= 32
+    {
+        return format!("{v4}/{prefix}");
+    }
+
+    trimmed
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches("*.")
+        .trim_start_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn ipv4_cidr_to_pac_expr(target: &str) -> Option<String> {
+    let (ip_str, prefix_str) = target.split_once('/')?;
+    let ip: Ipv4Addr = ip_str.parse().ok()?;
+    let prefix: u8 = prefix_str.parse().ok()?;
+    if prefix > 32 {
+        return None;
+    }
+    let mask_u32: u32 = if prefix == 0 {
+        0
+    } else {
+        !0u32 << (32 - prefix)
+    };
+    let net_ip = Ipv4Addr::from(u32::from(ip) & mask_u32);
+    let mask_ip = Ipv4Addr::from(mask_u32);
+    Some(format!("isInNet(host, '{net_ip}', '{mask_ip}')"))
+}
+
+fn pac_condition_for_rule(target: &str) -> String {
+    let safe = target.replace('\'', "");
+    if let Some(cidr_expr) = ipv4_cidr_to_pac_expr(&safe) {
+        return cidr_expr;
+    }
+    if safe.parse::<IpAddr>().is_ok() {
+        return format!("host === '{safe}'");
+    }
+    format!("host === '{safe}' || dnsDomainIs(host, '.{safe}')")
+}
+
+/// Checks whether `host` is bypassed (`DIRECT`) ahead of PAC proxy rules via either
+/// `bypass_heavy_domains` defaults or user-configured `bypass_domains`.
+pub fn find_matching_bypass_domain(config: &StudioConfig, host: &str) -> Option<String> {
+    let clean_host = normalize_domain(host);
+    if clean_host.is_empty() {
+        return None;
+    }
+    if config.bypass_heavy_domains {
+        for d in DEFAULT_HEAVY_BYPASS_DOMAINS {
+            if domain_matches(&clean_host, d) {
+                return Some((*d).to_owned());
+            }
+        }
+    }
+    for d in &config.bypass_domains {
+        let clean_rule = normalize_domain(d);
+        if !clean_rule.is_empty() && domain_matches(&clean_host, &clean_rule) {
+            return Some(clean_rule);
+        }
+    }
+    None
+}
+
+/// Generates a standards-compliant PAC script routing bound domains, single IPs, and IPv4 CIDRs
+/// to their dedicated AnchorIP Studio local fixed-IP ports while leaving unbound traffic untouched (`DIRECT`).
+/// FAIL-CLOSED INVARIANT: Rules bound to a disabled or deleted line NEVER fall back to `DIRECT`;
+/// they point to the stopped local port (or closed loopback `:9`) so connections fail closed.
+pub fn render_pac_script(config: &StudioConfig) -> String {
+    let mut rules_js = Vec::new();
+    let mut bypass_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    if config.bypass_heavy_domains {
+        for d in DEFAULT_HEAVY_BYPASS_DOMAINS {
+            bypass_set.insert((*d).to_owned());
+        }
+    }
+    for d in &config.bypass_domains {
+        let clean = normalize_domain(d);
+        if !clean.is_empty() {
+            bypass_set.insert(clean);
+        }
+    }
+    for target in bypass_set {
+        let cond = pac_condition_for_rule(&target);
+        rules_js.push(format!("  if ({cond}) return 'DIRECT';"));
+    }
+
+    for rule in &config.pac_rules {
+        if !rule.enabled {
+            continue;
+        }
+        let target = normalize_domain(&rule.domain);
+        if target.is_empty() {
+            continue;
+        }
+        let target_port = config
+            .lines
+            .iter()
+            .find(|l| l.id == rule.line_id)
+            .map(|l| l.local_port)
+            .filter(|&p| p > 0)
+            .unwrap_or(9);
+        let cond = pac_condition_for_rule(&target);
+        rules_js.push(format!(
+            "  if ({cond}) return 'PROXY 127.0.0.1:{target_port}';"
+        ));
+    }
+
+    format!(
+        "// AnchorIP Studio Auto-Generated PAC (Domains, IPs & IPv4 CIDRs -> Fixed-IP Channels)\n\
+         function FindProxyForURL(url, host) {{\n\
+         {}\n\
+           return 'DIRECT';\n\
+         }}\n",
+        rules_js.join("\n")
+    )
+}
+
+pub fn spawn_local_api(state: Arc<AppState>) {
+    let port = if state.config.read().local_api_port == 0 {
+        18199
+    } else {
+        state.config.read().local_api_port
+    };
+    tokio::spawn(async move {
+        let listener = match TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(l) => l,
+            Err(err) => {
+                state.push_event(GuardEvent {
+                    id: Uuid::new_v4().to_string(),
+                    ts: Utc::now(),
+                    line_id: None,
+                    line_name: "本地控制接口".to_owned(),
+                    kind: "local_api_bind_failed".to_owned(),
+                    severity: "error".to_owned(),
+                    message: format!("本地控制端口 127.0.0.1:{port} 被占用，浏览器扩展与快捷方式可能受影响: {err}"),
+                    detail: None,
+                });
+                return;
+            }
+        };
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                continue;
+            };
+            let st = Arc::clone(&state);
+            tokio::spawn(async move {
+                let _ = handle_http_request(&mut socket, st).await;
+            });
+        }
+    });
+}
+
+/// Reads a complete HTTP/1.1 request header block plus full `Content-Length` body across arbitrary
+/// TCP packet boundaries so split header/body writes from `fetch` or `reqwest` are never truncated.
+async fn read_full_http_request<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+) -> anyhow::Result<Option<(String, String)>> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_length: usize = 0;
+
+    loop {
+        if let Some(h_end) = header_end
+            && buf.len() >= h_end + content_length
+        {
+            break;
+        }
+        if buf.len() >= MAX_HTTP_REQ_BYTES {
+            anyhow::bail!("HTTP request exceeds maximum size");
+        }
+        let n = timeout(HTTP_READ_TIMEOUT, stream.read(&mut chunk)).await??;
+        if n == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+
+        if header_end.is_none()
+            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            let h_end = pos + 4;
+            header_end = Some(h_end);
+            let head_str = String::from_utf8_lossy(&buf[..pos]);
+            for line in head_str.lines().skip(1) {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                    && let Ok(len) = v.trim().parse::<usize>()
+                {
+                    content_length = len.min(MAX_HTTP_REQ_BYTES.saturating_sub(h_end));
+                }
+            }
+        }
+    }
+
+    let Some(h_end) = header_end else {
+        return Ok(None);
+    };
+    let head = String::from_utf8_lossy(&buf[..h_end - 4]).into_owned();
+    let body_end = (h_end + content_length).min(buf.len());
+    let body = String::from_utf8_lossy(&buf[h_end..body_end]).into_owned();
+    Ok(Some((head, body)))
+}
+
+async fn handle_http_request(
+    socket: &mut tokio::net::TcpStream,
+    state: Arc<AppState>,
+) -> anyhow::Result<()> {
+    let Some((head, body)) = read_full_http_request(socket).await? else {
+        return Ok(());
+    };
+    let mut lines = head.lines();
+    let first = lines.next().unwrap_or("");
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or("GET");
+    let full_path = parts.next().unwrap_or("/");
+    let (path, query) = full_path.split_once('?').unwrap_or((full_path, ""));
+
+    let mut origin = String::new();
+    let mut auth_header = String::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            if kl == "origin" {
+                origin = v.trim().to_owned();
+            } else if kl == "authorization" {
+                auth_header = v.trim().to_owned();
+            }
+        }
+    }
+
+    let cors_origin = if origin.starts_with("chrome-extension://")
+        || origin.starts_with("moz-extension://")
+        || origin.starts_with("http://127.0.0.1")
+        || origin.starts_with("http://localhost")
+    {
+        origin.clone()
+    } else {
+        String::new()
+    };
+
+    if method == "OPTIONS" {
+        write_response(socket, 204, "text/plain", "", &cors_origin).await?;
+        return Ok(());
+    }
+
+    // Public loopback-only PAC endpoint
+    if method == "GET" && path == "/proxy.pac" {
+        let pac = render_pac_script(&state.config.read());
+        write_response(
+            socket,
+            200,
+            "application/x-ns-proxy-autoconfig; charset=utf-8",
+            &pac,
+            &cors_origin,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    // Loopback-only in-browser Exit IP + WebRTC + Timezone/Locale Anti-Correlation Verification Page
+    if method == "GET" && path == "/verify" {
+        let expected_port = extract_query_param(query, "port")
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(0);
+        let html = render_browser_verify_html(expected_port);
+        write_response(socket, 200, "text/html; charset=utf-8", &html, "").await?;
+        return Ok(());
+    }
+
+    // Strictly same-origin loopback verification helper called ONLY by `http://127.0.0.1:<port>/verify`.
+    // Rejects cross-origin web pages (`https://...`) so external websites can never probe local exit metadata.
+    if method == "POST" && path == "/api/v1/verify-ip" {
+        let trusted_loopback = origin.starts_with("http://127.0.0.1:")
+            || origin.starts_with("http://localhost:")
+            || origin.starts_with("chrome-extension://")
+            || origin.starts_with("moz-extension://");
+        if !trusted_loopback {
+            write_json(
+                socket,
+                403,
+                &serde_json::json!({ "error": "forbidden_origin" }),
+                "",
+            )
+            .await?;
+            return Ok(());
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        let observed_ip = parsed
+            .get("observedIp")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let expected_port = parsed
+            .get("expectedPort")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u16;
+        let result = match_observed_browser_ip(&state, observed_ip, expected_port);
+        write_json(socket, 200, &result, &cors_origin).await?;
+        return Ok(());
+    }
+
+    // All /api/v1/* endpoints require a non-empty Bearer token matching api_token
+    let expected_token = state.config.read().api_token.clone();
+    let provided = auth_header
+        .strip_prefix("Bearer ")
+        .or_else(|| auth_header.strip_prefix("bearer "))
+        .unwrap_or("")
+        .trim();
+    if !verify_bearer_token(&expected_token, provided) {
+        write_json(
+            socket,
+            401,
+            &serde_json::json!({ "error": "unauthorized", "message": "Invalid AnchorIP Studio local API token" }),
+            &cors_origin,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    match (method, path) {
+        ("POST", "/api/v1/window/show") => {
+            state.focus_main_window();
+            write_json(socket, 200, &serde_json::json!({ "ok": true }), &cors_origin).await?;
+        }
+        ("GET", "/api/v1/status") => {
+            let cfg = state.config.read().clone();
+            let pac_script = render_pac_script(&cfg);
+            let safe_lines: Vec<serde_json::Value> = cfg
+                .lines
+                .iter()
+                .map(|l: &FixedLineConfig| {
+                    serde_json::json!({
+                        "id": l.id,
+                        "name": l.name,
+                        "localPort": l.local_port,
+                        "enabled": l.enabled,
+                        "chainMode": l.chain_mode,
+                        "protectionMode": l.protection_mode,
+                        "lockedIp": l.locked_ip,
+                        "lockedCountryCode": l.locked_country_code,
+                    })
+                })
+                .collect();
+            let pac_hash = pac_script_hash(&pac_script);
+            let payload = serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "upstreamHealth": state.upstream_health.read().clone(),
+                "lines": safe_lines,
+                "snapshots": state.gateway.snapshots(),
+                "probes": state.probes.read().clone(),
+                "pacRules": cfg.pac_rules,
+                "bypassHeavyDomains": cfg.bypass_heavy_domains,
+                "bypassDomains": cfg.bypass_domains,
+                "pacScript": pac_script,
+                "pacHash": pac_hash,
+            });
+            write_json(socket, 200, &payload, &cors_origin).await?;
+        }
+        ("GET", "/api/v1/observe") => {
+            let domain = extract_query_param(query, "domain")
+                .map(|d| normalize_domain(&d))
+                .unwrap_or_default();
+            let since_ms = extract_query_param(query, "since")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            let cfg = state.config.read().clone();
+            let bypassed_by = find_matching_bypass_domain(&cfg, &domain);
+            let underlying_pac_rule = cfg
+                .pac_rules
+                .iter()
+                .find(|r| r.enabled && domain_matches(&domain, &r.domain));
+            // Bypass rules sit above PAC proxy rules, so an active bypass overrides `matchedRule`.
+            let effective_matched = if bypassed_by.is_some() {
+                None
+            } else {
+                underlying_pac_rule
+            };
+            let conns: Vec<_> = state
+                .gateway
+                .recent_connections(120)
+                .into_iter()
+                .filter(|c| domain.is_empty() || domain_matches(&c.target_host.to_ascii_lowercase(), &domain))
+                .filter(|c| since_ms == 0 || c.started_at.timestamp_millis() >= since_ms)
+                .take(16)
+                .collect();
+            let payload = serde_json::json!({
+                "domain": domain,
+                "matchedRule": effective_matched,
+                "overriddenPacRule": bypassed_by.as_ref().and(underlying_pac_rule),
+                "bypassedBy": bypassed_by,
+                "connections": conns,
+                "observedAt": Utc::now().timestamp_millis(),
+            });
+            write_json(socket, 200, &payload, &cors_origin).await?;
+        }
+        ("POST", "/api/v1/workspaces/launch") => {
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            let workspace_id = parsed
+                .get("workspaceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let ignore_assoc = parsed
+                .get("ignoreAssociationRisk")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if workspace_id.is_empty() {
+                write_json(
+                    socket,
+                    400,
+                    &serde_json::json!({ "ok": false, "error": "workspaceId is required" }),
+                    &cors_origin,
+                )
+                .await?;
+                return Ok(());
+            }
+            if !ignore_assoc {
+                let risk = crate::evaluate_workspace_risk_for_state(&state, &workspace_id);
+                if risk.has_risk && risk.risk_level == "high" {
+                    let block_msg = format!(
+                        "{}\n\n为防多账号同 IP 关联封号，桌面快捷方式已自动拦截本次启动；请打开 AnchorIP Studio 主界面一键切换空闲专线或确认继续。",
+                        risk.message
+                    );
+                    write_json(
+                        socket,
+                        409,
+                        &serde_json::json!({ "ok": false, "error": block_msg, "associationRisk": risk }),
+                        &cors_origin,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
+            match crate::launch_workspace_internal(&state, &workspace_id).await {
+                Ok(msg) => {
+                    write_json(
+                        socket,
+                        200,
+                        &serde_json::json!({ "ok": true, "message": msg }),
+                        &cors_origin,
+                    )
+                    .await?;
+                }
+                Err(err) => {
+                    write_json(
+                        socket,
+                        409,
+                        &serde_json::json!({ "ok": false, "error": err }),
+                        &cors_origin,
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("POST", "/api/v1/pac-rules/batch") => {
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            let line_id = parsed
+                .get("lineId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let note = parsed
+                .get("note")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Via Browser Extension Bundle")
+                .to_owned();
+            let domains: Vec<String> = parsed
+                .get("domains")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .map(normalize_domain)
+                        .filter(|d| !d.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if domains.is_empty() || line_id.is_empty() {
+                write_json(
+                    socket,
+                    400,
+                    &serde_json::json!({ "error": "domains and lineId are required" }),
+                    &cors_origin,
+                )
+                .await?;
+                return Ok(());
+            }
+            let (count, pac_rules, pac_script) = {
+                let mut guard = state.config.write();
+                let mut applied = 0usize;
+                for domain in domains {
+                    applied += 1;
+                    if let Some(existing) = guard
+                        .pac_rules
+                        .iter_mut()
+                        .find(|r| r.domain.eq_ignore_ascii_case(&domain))
+                    {
+                        existing.line_id = line_id.clone();
+                        existing.enabled = true;
+                        existing.note = note.clone();
+                    } else {
+                        guard.pac_rules.push(PacRule {
+                            id: format!("pac_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                            domain,
+                            line_id: line_id.clone(),
+                            enabled: true,
+                            note: note.clone(),
+                        });
+                    }
+                }
+                let _ = storage::save_config(&guard);
+                (applied, guard.pac_rules.clone(), render_pac_script(&guard))
+            };
+            let pac_hash = pac_script_hash(&pac_script);
+            write_json(
+                socket,
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "appliedCount": count,
+                    "appliedAt": Utc::now().timestamp_millis(),
+                    "pacRules": pac_rules,
+                    "pacScript": pac_script,
+                    "pacHash": pac_hash,
+                }),
+                &cors_origin,
+            )
+            .await?;
+        }
+        ("POST", "/api/v1/pac-rules") => {
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            let domain = parsed
+                .get("domain")
+                .and_then(|v| v.as_str())
+                .map(normalize_domain)
+                .unwrap_or_default();
+            let line_id = parsed
+                .get("lineId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            if domain.is_empty() || line_id.is_empty() {
+                write_json(
+                    socket,
+                    400,
+                    &serde_json::json!({ "error": "domain and lineId are required" }),
+                    &cors_origin,
+                )
+                .await?;
+                return Ok(());
+            }
+            let (pac_rules, pac_script) = {
+                let mut guard = state.config.write();
+                if let Some(existing) = guard
+                    .pac_rules
+                    .iter_mut()
+                    .find(|r| r.domain.eq_ignore_ascii_case(&domain))
+                {
+                    existing.line_id = line_id;
+                    existing.enabled = true;
+                } else {
+                    guard.pac_rules.push(PacRule {
+                        id: format!("pac_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                        domain,
+                        line_id,
+                        enabled: true,
+                        note: "Via Browser Extension".to_owned(),
+                    });
+                }
+                let _ = storage::save_config(&guard);
+                (guard.pac_rules.clone(), render_pac_script(&guard))
+            };
+            let pac_hash = pac_script_hash(&pac_script);
+            write_json(
+                socket,
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "appliedAt": Utc::now().timestamp_millis(),
+                    "pacRules": pac_rules,
+                    "pacScript": pac_script,
+                    "pacHash": pac_hash,
+                }),
+                &cors_origin,
+            )
+            .await?;
+        }
+        ("DELETE", "/api/v1/pac-rules") => {
+            let mut targets: std::collections::HashSet<String> = std::collections::HashSet::new();
+            if let Some(d) = extract_query_param(query, "domain") {
+                let clean = normalize_domain(&d);
+                if !clean.is_empty() {
+                    targets.insert(clean);
+                }
+            }
+            if let Some(multi) = extract_query_param(query, "domains") {
+                for raw in multi.split(',') {
+                    let clean = normalize_domain(raw);
+                    if !clean.is_empty() {
+                        targets.insert(clean);
+                    }
+                }
+            }
+            let (pac_rules, pac_script) = {
+                let mut guard = state.config.write();
+                if !targets.is_empty() {
+                    guard
+                        .pac_rules
+                        .retain(|r| !targets.contains(&normalize_domain(&r.domain)));
+                    let _ = storage::save_config(&guard);
+                }
+                (guard.pac_rules.clone(), render_pac_script(&guard))
+            };
+            let pac_hash = pac_script_hash(&pac_script);
+            write_json(
+                socket,
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "appliedAt": Utc::now().timestamp_millis(),
+                    "pacRules": pac_rules,
+                    "pacScript": pac_script,
+                    "pacHash": pac_hash,
+                }),
+                &cors_origin,
+            )
+            .await?;
+        }
+        _ => {
+            write_json(
+                socket,
+                404,
+                &serde_json::json!({ "error": "not_found" }),
+                &cors_origin,
+            )
+            .await?;
+        }
+    }
+
+    Ok(())
+}
+
+fn verify_bearer_token(expected: &str, provided: &str) -> bool {
+    let exp = expected.trim();
+    let prov = provided.trim();
+    !exp.is_empty() && !prov.is_empty() && exp == prov
+}
+
+pub(crate) fn match_observed_browser_ip(
+    state: &Arc<AppState>,
+    observed_ip: &str,
+    expected_port: u16,
+) -> serde_json::Value {
+    let clean_ip = observed_ip.trim();
+    if clean_ip.is_empty() {
+        return serde_json::json!({
+            "matched": false,
+            "configuredLines": state.config.read().lines.len(),
+            "reason": "empty_ip",
+        });
+    }
+
+    let cfg = state.config.read().clone();
+    let probes = state.probes.read().clone();
+    let snapshots = state.gateway.snapshots();
+
+    // Prefer exact port match first if `expected_port > 0`, otherwise match any active line whose
+    // verified exit_ip, locked_ip, or static host matches the browser's self-observed public IP.
+    let mut candidates: Vec<&FixedLineConfig> = cfg.lines.iter().collect();
+    if expected_port > 0 {
+        candidates.sort_by_key(|l| if l.local_port == expected_port { 0 } else { 1 });
+    }
+
+    for line in candidates {
+        let probe = probes.get(&line.id);
+        let probe_ip = probe.and_then(|p| p.exit_ip.as_deref()).unwrap_or("");
+        let locked_ip = line.locked_ip.as_deref().unwrap_or("");
+        let host_ip = line.exit.host.as_str();
+
+        if (!probe_ip.is_empty() && probe_ip.eq_ignore_ascii_case(clean_ip))
+            || (!locked_ip.is_empty() && locked_ip.eq_ignore_ascii_case(clean_ip))
+            || host_ip.eq_ignore_ascii_case(clean_ip)
+        {
+            let snap = snapshots.iter().find(|s| s.line_id == line.id);
+            let port_matches_expected = expected_port == 0 || line.local_port == expected_port;
+            return serde_json::json!({
+                "matched": true,
+                "portMatchesExpected": port_matches_expected,
+                "expectedPort": expected_port,
+                "lineName": line.name,
+                "localPort": line.local_port,
+                "protectionMode": line.protection_mode,
+                "gateState": snap.map(|s| format!("{:?}", s.gate_state)).unwrap_or_else(|| "Active".to_owned()),
+                "countryCode": probe.and_then(|p| p.country_code.clone()).or_else(|| line.locked_country_code.clone()),
+                "city": probe.and_then(|p| p.city.clone()),
+                "expectedTimezone": probe.and_then(|p| p.timezone.clone()),
+                "grade": probe.map(|p| p.grade.clone()),
+                "score": probe.map(|p| p.score),
+            });
+        }
+    }
+
+    serde_json::json!({
+        "matched": false,
+        "expectedPort": expected_port,
+        "configuredLines": cfg.lines.len(),
+    })
+}
+
+fn render_browser_verify_html(expected_port: u16) -> String {
+    format!(
+        r##"<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AnchorIP Studio · 浏览器真实出口与防关联自检台</title>
+  <style>
+    :root {{
+      --bg: #f6f8fa; --card: #ffffff; --fg: #1f2328; --muted: #656d76; --border: #d0d7de;
+      --ok-bg: #dafbe1; --ok-fg: #1a7f37; --ok-bd: #82e596;
+      --warn-bg: #fff8c5; --warn-fg: #9a6700; --warn-bd: #d4a72c;
+      --err-bg: #ffebe9; --err-fg: #cf222e; --err-bd: #ff8182;
+      --accent: #0969da;
+    }}
+    @media (prefers-color-scheme: dark) {{
+      :root {{
+        --bg: #0d1117; --card: #161b22; --fg: #e6edf3; --muted: #8b949e; --border: #30363d;
+        --ok-bg: rgba(46,160,67,0.16); --ok-fg: #3fb950; --ok-bd: rgba(46,160,67,0.45);
+        --warn-bg: rgba(187,128,9,0.16); --warn-fg: #d29922; --warn-bd: rgba(187,128,9,0.45);
+        --err-bg: rgba(248,81,73,0.16); --err-fg: #f85149; --err-bd: rgba(248,81,73,0.45);
+        --accent: #2f81f7;
+      }}
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0; padding: 28px 18px; background: var(--bg); color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    }}
+    .wrap {{ max-width: 760px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }}
+    .hdr {{ display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }}
+    .brand {{ font-weight: 700; font-size: 16px; display: flex; align-items: center; gap: 8px; }}
+    .badge {{ font-size: 12px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--border); background: var(--card); }}
+    .banner {{
+      padding: 18px 20px; border-radius: 8px; border: 1px solid var(--border); background: var(--card);
+      display: flex; flex-direction: column; gap: 6px;
+    }}
+    .banner.ok {{ background: var(--ok-bg); border-color: var(--ok-bd); color: var(--ok-fg); }}
+    .banner.warn {{ background: var(--warn-bg); border-color: var(--warn-bd); color: var(--warn-fg); }}
+    .banner.err {{ background: var(--err-bg); border-color: var(--err-bd); color: var(--err-fg); }}
+    .banner h1 {{ margin: 0; font-size: 19px; }}
+    .banner p {{ margin: 0; font-size: 13.5px; opacity: 0.92; }}
+    .grid {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }}
+    @media (max-width: 620px) {{ .grid {{ grid-template-columns: 1fr; }} }}
+    .card {{
+      background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px;
+      display: flex; flex-direction: column; gap: 5px;
+    }}
+    .label {{ font-size: 12px; color: var(--muted); font-weight: 600; }}
+    .val {{ font-size: 17px; font-weight: 700; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }}
+    .sub {{ font-size: 12.5px; color: var(--muted); }}
+    .btn {{
+      border: 1px solid var(--border); background: var(--card); color: var(--fg);
+      border-radius: 6px; padding: 6px 12px; font-size: 12.5px; font-weight: 600; cursor: pointer;
+    }}
+    .btn:hover {{ border-color: var(--accent); }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hdr">
+      <div class="brand">⚓ AnchorIP Studio · 浏览器真走流与防关联核验台</div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <span class="badge" id="port-hint">{port_label}</span>
+        <button class="btn" id="rerun-btn" type="button">重新实测</button>
+      </div>
+    </div>
+
+    <div id="verdict-banner" class="banner">
+      <h1 id="verdict-title">正在通过当前浏览器网络栈实测真实出口 IP…</h1>
+      <p id="verdict-desc">将直接请求公网检测源并与本机 AnchorIP 固定专线池比对，确认是否 100% 走对 IP。</p>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <span class="label">1. 当前浏览器真实公网出口 IP</span>
+        <span class="val" id="exit-ip">检测中…</span>
+        <span class="sub" id="exit-geo">—</span>
+      </div>
+      <div class="card">
+        <span class="label">2. 命中本机 AnchorIP 固定专线</span>
+        <span class="val" id="matched-line">核对中…</span>
+        <span class="sub" id="matched-lock">—</span>
+      </div>
+      <div class="card">
+        <span class="label">3. 浏览器 WebRTC 真实泄漏实测</span>
+        <span class="val" id="webrtc-val">采集中…</span>
+        <span class="sub" id="webrtc-sub">正在检测 RTCPeerConnection 候选地址</span>
+      </div>
+      <div class="card">
+        <span class="label">4. 浏览器时区 &amp; 语言防关联对齐</span>
+        <span class="val" id="tz-val">—</span>
+        <span class="sub" id="tz-sub">—</span>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const EXPECTED_PORT = {expected_port};
+    const $ = (id) => document.getElementById(id);
+
+    async function fetchBrowserPublicIp() {{
+      try {{
+        const r = await fetch('https://ipwho.is/', {{ cache: 'no-store' }});
+        if (r.ok) {{
+          const d = await r.json();
+          if (d && d.ip) {{
+            return {{
+              ip: d.ip,
+              countryCode: d.country_code || '',
+              country: d.country || '',
+              city: d.city || '',
+              isp: (d.connection && (d.connection.isp || d.connection.org)) || '',
+              timezone: (d.timezone && d.timezone.id) || '',
+            }};
+          }}
+        }}
+      }} catch (_) {{}}
+      const r2 = await fetch('https://api.ipify.org?format=json', {{ cache: 'no-store' }});
+      const d2 = await r2.json();
+      return {{ ip: d2.ip, countryCode: '', country: '', city: '', isp: '', timezone: '' }};
+    }}
+
+    async function checkWebRtc(observedExitIp) {{
+      if (typeof RTCPeerConnection === 'undefined') {{
+        return {{ ok: true, title: '✅ WebRTC 已禁用', sub: '当前浏览器完全禁用了 RTCPeerConnection，零泄漏风险' }};
+      }}
+      const ips = new Set();
+      try {{
+        const pc = new RTCPeerConnection({{ iceServers: [{{ urls: 'stun:stun.cloudflare.com:3478' }}] }});
+        pc.createDataChannel('check');
+        pc.onicecandidate = (e) => {{
+          if (!e.candidate || !e.candidate.candidate) return;
+          const m = /([0-9]{{1,3}}(?:\.[0-9]{{1,3}}){{3}})/.exec(e.candidate.candidate);
+          if (m && m[1] !== '0.0.0.0') ips.add(m[1]);
+        }};
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        await new Promise((r) => setTimeout(r, 1200));
+        pc.close();
+      }} catch (_) {{
+        return {{ ok: true, title: '✅ WebRTC 已封锁', sub: 'UDP 候选探测已被浏览器策略拦截' }};
+      }}
+      const leaked = [...ips].filter((ip) => ip !== observedExitIp);
+      if (leaked.length === 0) {{
+        return {{ ok: true, title: '✅ 零真实 IP 泄漏', sub: ips.size === 0 ? '未暴露任何非代理 UDP 候选地址' : '仅见当前固定出口 IP，无真实公网/内网泄漏' }};
+      }}
+      return {{ ok: false, title: '⚠️ 发现额外候选 IP', sub: 'WebRTC 暴露了 ' + leaked.join(', ') + '，建议开启防 WebRTC 泄漏' }};
+    }}
+
+    async function runAll() {{
+      const banner = $('verdict-banner');
+      banner.className = 'banner';
+      $('verdict-title').textContent = '正在通过当前浏览器网络栈实测真实出口 IP…';
+      $('verdict-desc').textContent = '请稍候（约 1~2 秒）…';
+
+      const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Unknown';
+      const browserLang = navigator.language || 'Unknown';
+      $('tz-val').textContent = browserTz + ' · ' + browserLang;
+
+      try {{
+        const pub = await fetchBrowserPublicIp();
+        $('exit-ip').textContent = pub.ip;
+        $('exit-geo').textContent = [pub.countryCode || pub.country, pub.city, pub.isp].filter(Boolean).join(' · ') || '已获取公网出口';
+
+        const [verifyResp, rtc] = await Promise.all([
+          fetch('/api/v1/verify-ip', {{
+            method: 'POST',
+            headers: {{ 'Content-Type': 'application/json' }},
+            body: JSON.stringify({{ observedIp: pub.ip, expectedPort: EXPECTED_PORT }}),
+          }}).then((r) => r.json()),
+          checkWebRtc(pub.ip),
+        ]);
+
+        $('webrtc-val').textContent = rtc.title;
+        $('webrtc-sub').textContent = rtc.sub;
+
+        const targetTz = verifyResp.expectedTimezone || pub.timezone;
+        if (targetTz && targetTz === browserTz) {{
+          $('tz-sub').textContent = '✅ 与出口地区时区 (' + targetTz + ') 完全一致';
+        }} else if (targetTz) {{
+          $('tz-sub').textContent = '提示：出口地区时区为 ' + targetTz + '（隔离工作空间或指纹浏览器可自动对齐）';
+        }} else {{
+          $('tz-sub').textContent = '当前浏览器语言与时区参数已读取';
+        }}
+
+        if (verifyResp.matched) {{
+          $('matched-line').textContent = verifyResp.lineName + ' (:' + verifyResp.localPort + ')';
+          $('matched-lock').textContent =
+            (verifyResp.grade ? '纯净度 ' + verifyResp.grade + ' · ' : '') +
+            '防漂移状态: ' + verifyResp.gateState;
+          if (verifyResp.portMatchesExpected) {{
+            banner.className = 'banner ok';
+            $('verdict-title').textContent = '✅ 走对 IP 了！当前浏览器正精准通过「' + verifyResp.lineName + ' (:' + verifyResp.localPort + ')」出网';
+            $('verdict-desc').textContent = '远端网站看到的公网 IP 为 ' + pub.ip + '，与你锁定的 AnchorIP 固定住宅专线完全一致，可放心登录业务账号。';
+          }} else {{
+            banner.className = 'banner warn';
+            $('verdict-title').textContent = '⚠️ 已走固定专线「' + verifyResp.lineName + ' (:' + verifyResp.localPort + ')」，但与预期端口 :' + EXPECTED_PORT + ' 不同';
+            $('verdict-desc').textContent = '当前公网出口 ' + pub.ip + ' 属于你的另一条固定专线，请核对当前浏览器或指纹环境绑定的端口号。';
+          }}
+        }} else {{
+          $('matched-line').textContent = '未命中任何固定专线';
+          $('matched-lock').textContent = '本机共配置 ' + (verifyResp.configuredLines || 0) + ' 条固定专线';
+          banner.className = 'banner err';
+          $('verdict-title').textContent = '❌ 注意：当前浏览器未走任何 AnchorIP 固定住宅 IP！';
+          $('verdict-desc').textContent = '当前浏览器暴露的公网 IP (' + pub.ip + ') 不在你的固定 IP 池中。若使用日常浏览器请确认右上角扩展已开启「PAC 自动同步」；若使用指纹浏览器请确认代理填为 127.0.0.1:18101+。';
+        }}
+      }} catch (err) {{
+        banner.className = 'banner err';
+        $('verdict-title').textContent = '❌ 当前浏览器无法访问外部网络（可能已被防漂移熔断拦截或代理未连通）';
+        $('verdict-desc').textContent = '防漏保护已生效，未降级裸奔直连。请回到 AnchorIP Studio 检查对应专线状态：' + err;
+        $('exit-ip').textContent = '已阻断 / 不可达';
+      }}
+    }}
+
+    $('rerun-btn').addEventListener('click', runAll);
+    runAll();
+  </script>
+</body>
+</html>"##,
+        port_label = if expected_port > 0 {
+            format!("预期本地端口 :{expected_port}")
+        } else {
+            "全池自动比对".to_owned()
+        },
+        expected_port = expected_port,
+    )
+}
+
+pub fn domain_matches(host: &str, rule_domain: &str) -> bool {
+    let h = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    let r = normalize_domain(rule_domain);
+    if h.is_empty() || r.is_empty() {
+        return false;
+    }
+    if let Some((ip_str, prefix_str)) = r.split_once('/')
+        && let (Ok(net_ip), Ok(host_ip), Ok(prefix)) = (
+            ip_str.parse::<Ipv4Addr>(),
+            h.parse::<Ipv4Addr>(),
+            prefix_str.parse::<u8>(),
+        )
+        && prefix <= 32
+    {
+        let mask: u32 = if prefix == 0 {
+            0
+        } else {
+            !0u32 << (32 - prefix)
+        };
+        return (u32::from(host_ip) & mask) == (u32::from(net_ip) & mask);
+    }
+    if let (Ok(rule_ip), Ok(host_ip)) = (r.parse::<IpAddr>(), h.parse::<IpAddr>()) {
+        return rule_ip == host_ip;
+    }
+    h == r || h.ends_with(&format!(".{r}"))
+}
+
+fn extract_query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return Some(storage::percent_decode_str(&v.replace('+', " ")));
+        }
+    }
+    None
+}
+
+async fn write_json(
+    socket: &mut tokio::net::TcpStream,
+    status: u16,
+    value: &serde_json::Value,
+    cors_origin: &str,
+) -> anyhow::Result<()> {
+    let body = serde_json::to_string(value)?;
+    write_response(socket, status, "application/json; charset=utf-8", &body, cors_origin).await
+}
+
+async fn write_response(
+    socket: &mut tokio::net::TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &str,
+    cors_origin: &str,
+) -> anyhow::Result<()> {
+    let reason = match status {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        _ => "Error",
+    };
+    let mut headers = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n",
+        body.len()
+    );
+    if !cors_origin.is_empty() {
+        headers.push_str(&format!(
+            "Access-Control-Allow-Origin: {cors_origin}\r\n\
+             Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
+             Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
+        ));
+    }
+    headers.push_str("\r\n");
+    socket.write_all(headers.as_bytes()).await?;
+    if !body.is_empty() {
+        socket.write_all(body.as_bytes()).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ProtectionMode;
+    use anchor_gateway::{ChainMode, ProxyEndpoint, ProxyProtocol};
+
+    #[test]
+    fn renders_pac_for_domains_exact_ips_ipv4_cidrs_and_fails_closed_when_disabled() {
+        assert_eq!(normalize_domain("https://Claude.ai/chat"), "claude.ai");
+        assert_eq!(normalize_domain("*.openai.com"), "openai.com");
+        assert_eq!(normalize_domain("203.0.113.5"), "203.0.113.5");
+        assert_eq!(normalize_domain("203.0.113.42/24"), "203.0.113.42/24");
+
+        let mut cfg = StudioConfig::default();
+        cfg.lines.push(FixedLineConfig {
+            id: "l1".to_owned(),
+            name: "US".to_owned(),
+            region_tag: "US".to_owned(),
+            local_port: 18101,
+            enabled: false, // Disabled line MUST still fail closed in PAC, never fall back to DIRECT!
+            chain_mode: ChainMode::Direct,
+            jump: None,
+            exit: ProxyEndpoint {
+                protocol: ProxyProtocol::Socks5,
+                host: "1.2.3.4".to_owned(),
+                port: 1080,
+                username: None,
+                password: None,
+            },
+            lan_share: false,
+            lan_username: None,
+            lan_password: None,
+            manual_paused: false,
+            protection_mode: ProtectionMode::AlertOnly,
+            locked_ip: None,
+            locked_country_code: None,
+            provider_name: None,
+            expires_at: None,
+            monthly_cost_usd: None,
+            daily_traffic_limit_mb: None,
+            pause_on_traffic_limit: true,
+            note: String::new(),
+        });
+        cfg.bypass_domains.push("video-cdn.example.com".to_owned());
+        cfg.pac_rules = vec![
+            PacRule { id: "1".to_owned(), domain: "chatgpt.com".to_owned(), line_id: "l1".to_owned(), enabled: true, note: String::new() },
+            PacRule { id: "2".to_owned(), domain: "203.0.113.5".to_owned(), line_id: "l1".to_owned(), enabled: true, note: String::new() },
+            PacRule { id: "3".to_owned(), domain: "198.51.100.12/24".to_owned(), line_id: "missing_line".to_owned(), enabled: true, note: String::new() },
+        ];
+
+        let pac = render_pac_script(&cfg);
+        assert!(pac.contains("if (host === 'gvt1.com' || dnsDomainIs(host, '.gvt1.com')) return 'DIRECT';"));
+        assert!(pac.contains("if (host === 'video-cdn.example.com' || dnsDomainIs(host, '.video-cdn.example.com')) return 'DIRECT';"));
+        assert!(pac.contains("if (host === 'chatgpt.com' || dnsDomainIs(host, '.chatgpt.com')) return 'PROXY 127.0.0.1:18101';"));
+        assert!(pac.contains("if (host === '203.0.113.5') return 'PROXY 127.0.0.1:18101';"));
+        assert!(pac.contains("if (isInNet(host, '198.51.100.0', '255.255.255.0')) return 'PROXY 127.0.0.1:9';"));
+
+        assert!(domain_matches("api.openai.com", "openai.com"));
+        assert!(domain_matches("198.51.100.88", "198.51.100.0/24"));
+        assert!(!domain_matches("198.51.101.1", "198.51.100.0/24"));
+        assert_eq!(
+            find_matching_bypass_domain(&cfg, "r2---sn.gvt1.com").as_deref(),
+            Some("gvt1.com")
+        );
+        assert_eq!(
+            find_matching_bypass_domain(&cfg, "dl.video-cdn.example.com").as_deref(),
+            Some("video-cdn.example.com")
+        );
+        cfg.bypass_heavy_domains = false;
+        assert_eq!(find_matching_bypass_domain(&cfg, "r2---sn.gvt1.com"), None);
+        assert!(!verify_bearer_token("", ""));
+        assert!(!verify_bearer_token("ast_123", ""));
+        assert!(verify_bearer_token("ast_123", "ast_123"));
+
+        // URL-encoded comma-separated bundle domains parse cleanly for atomic companion unbinding
+        let multi = extract_query_param(
+            "domains=chatgpt.com%2Copenai.com%2Coaistatic.com",
+            "domains",
+        )
+        .unwrap();
+        let parsed_bundle: Vec<String> = multi.split(',').map(normalize_domain).collect();
+        assert_eq!(
+            parsed_bundle,
+            vec!["chatgpt.com", "openai.com", "oaistatic.com"]
+        );
+    }
+
+    #[tokio::test]
+    async fn reassembles_http_post_body_split_across_tcp_packets() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let writer = tokio::spawn(async move {
+            let mut cli = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let body = r#"{"workspaceId":"ws_claude","domain":"203.0.113.0/24"}"#;
+            let hdr = format!(
+                "POST /api/v1/workspaces/launch HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            cli.write_all(hdr.as_bytes()).await.unwrap();
+            cli.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            cli.write_all(&body.as_bytes()[..15]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            cli.write_all(&body.as_bytes()[15..]).await.unwrap();
+        });
+
+        let (mut srv_sock, _) = listener.accept().await.unwrap();
+        let (_, body) = read_full_http_request(&mut srv_sock).await.unwrap().unwrap();
+        writer.await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["workspaceId"], "ws_claude");
+        assert_eq!(parsed["domain"], "203.0.113.0/24");
+    }
+}

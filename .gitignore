@@ -1,0 +1,25 @@
+node_modules/
+dist/
+target/
+release-artifacts/
+.wrangler/
+.env
+.env.*
+.dev.vars
+*.pem
+*.key
+*.sqlite
+*.sqlite-*
+*.log
+.DS_Store
+Thumbs.db
+
+# Local AI prompts, handoff cards & internal ops playbooks (keep local only, never publish)
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+docs/ai/
+docs/CATALOG_SCHEMA.md
+docs/GITHUB_REPO_SETUP.md
+docs/social-fixed-ip-guide-top-funnel.md
+packages/cloudflare-telemetry/

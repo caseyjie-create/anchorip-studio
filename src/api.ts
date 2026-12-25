@@ -1,0 +1,1998 @@
+import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+import { openUrl } from '@tauri-apps/plugin-opener'
+import type {
+  AlertSettings,
+  AntidetectPushResult,
+  AntidetectStatus,
+  AppRouteBinding,
+  AppRouterStatus,
+  AssociationRiskCheck,
+  ChainMode,
+  DashboardState,
+  FixedLineConfig,
+  L2TelemetryPayload,
+  LanFirewallStatus,
+  LineDiagnosisReport,
+  LineRuntimeSnapshot,
+  LocalRoutingPresetsResponse,
+  ProbeReport,
+  ProtectionMode,
+  ProviderCatalog,
+  ProxyEndpoint,
+  RemoteRoutingPresets,
+  RouteVerifyResult,
+  SiteCheckResult,
+  StarPromptStatus,
+  StudioConfig,
+  UpstreamHealth,
+  UpstreamSettings,
+  WorkspaceConfig,
+} from './types'
+
+export const isTauri = () =>
+  typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+
+export async function openExternal(url: string) {
+  if (isTauri()) {
+    await openUrl(url)
+  } else {
+    window.open(url, '_blank', 'noopener,noreferrer')
+  }
+}
+
+export async function getDashboardState(): Promise<DashboardState> {
+  if (!isTauri()) return previewState
+  return invoke<DashboardState>('get_dashboard_state')
+}
+
+export async function saveStudioSettings(patch: {
+  language?: string
+  theme?: string
+  guardEnabled?: boolean
+  guardIntervalSecs?: number
+  minimizeToTray?: boolean
+  launchAtLogin?: boolean
+  startMinimized?: boolean
+  reprobeOnWake?: boolean
+  telemetryEnabled?: boolean
+  bypassHeavyDomains?: boolean
+  bypassDomains?: string[]
+  proxycheckApiKey?: string | null
+  ipqsApiKey?: string | null
+  upstream?: UpstreamSettings
+  alerts?: AlertSettings
+}): Promise<StudioConfig> {
+  if (!isTauri()) {
+    previewState = {
+      ...previewState,
+      config: {
+        ...previewState.config,
+        ...patch,
+        proxycheckApiKey:
+          patch.proxycheckApiKey !== undefined
+            ? patch.proxycheckApiKey?.trim() || null
+            : previewState.config.proxycheckApiKey,
+        ipqsApiKey:
+          patch.ipqsApiKey !== undefined
+            ? patch.ipqsApiKey?.trim() || null
+            : previewState.config.ipqsApiKey,
+        upstream: patch.upstream ?? previewState.config.upstream,
+        alerts: patch.alerts ?? previewState.config.alerts,
+      },
+    }
+    return previewState.config
+  }
+  return invoke<StudioConfig>('save_studio_settings', patch)
+}
+
+export async function checkUpstreamHealth(): Promise<UpstreamHealth> {
+  if (!isTauri()) return previewState.upstreamHealth!
+  return invoke<UpstreamHealth>('check_upstream_health')
+}
+
+export async function upsertLine(line: FixedLineConfig): Promise<StudioConfig> {
+  if (!isTauri()) {
+    const idx = previewState.config.lines.findIndex((l) => l.id === line.id)
+    const used = new Set(previewState.config.lines.map((l) => l.localPort))
+    let localPort = line.localPort
+    if (!localPort) {
+      localPort = 18101
+      while (used.has(localPort)) localPort += 1
+    }
+    const next: FixedLineConfig = {
+      ...line,
+      id: line.id || `line_${Date.now().toString(36)}`,
+      localPort,
+    }
+    const lines = [...previewState.config.lines]
+    if (idx >= 0) lines[idx] = next
+    else lines.push(next)
+    previewState = { ...previewState, config: { ...previewState.config, lines } }
+    return previewState.config
+  }
+  return invoke<StudioConfig>('upsert_line', { line })
+}
+
+export async function replaceLineExit(params: {
+  lineId: string
+  rawProxy?: string | null
+  exit?: ProxyEndpoint | null
+  chainMode?: ChainMode | null
+  jump?: ProxyEndpoint | null
+  providerName?: string | null
+  expiresAt?: string | null
+  monthlyCostUsd?: number | null
+}): Promise<[StudioConfig, ProbeReport]> {
+  if (!isTauri()) {
+    const line = previewState.config.lines.find((l) => l.id === params.lineId)
+    const report = previewState.probes[params.lineId] ?? previewState.probes.demo_us
+    if (line && params.expiresAt) line.expiresAt = params.expiresAt
+    if (line && params.providerName) line.providerName = params.providerName
+    if (line && params.monthlyCostUsd != null) line.monthlyCostUsd = params.monthlyCostUsd
+    return [previewState.config, report]
+  }
+  return invoke<[StudioConfig, ProbeReport]>('replace_line_exit', params)
+}
+
+export async function clearWorkspaceCache(workspaceId: string): Promise<number> {
+  if (!isTauri()) {
+    const rt = previewState.workspaceRuntime[workspaceId]
+    if (rt) rt.profileSizeBytes = Math.round(rt.profileSizeBytes * 0.25)
+    return 14_200_000
+  }
+  return invoke<number>('clear_workspace_cache', { workspaceId })
+}
+
+export async function openWorkspaceProfileDir(workspaceId: string): Promise<string> {
+  if (!isTauri()) return `%APPDATA%\\AnchorIPStudio\\browser-profiles\\${workspaceId}`
+  return invoke<string>('open_workspace_profile_dir', { workspaceId })
+}
+
+export async function batchImportLines(
+  rawText: string,
+  chainMode: ChainMode,
+): Promise<[number, StudioConfig]> {
+  if (!isTauri()) return [0, previewState.config]
+  return invoke<[number, StudioConfig]>('batch_import_lines', { rawText, chainMode })
+}
+
+export async function deleteLine(lineId: string): Promise<StudioConfig> {
+  if (!isTauri()) {
+    previewState = {
+      ...previewState,
+      config: {
+        ...previewState.config,
+        lines: previewState.config.lines.filter((l) => l.id !== lineId),
+        pacRules: previewState.config.pacRules.filter((r) => r.lineId !== lineId),
+        appRoutes: previewState.config.appRoutes.filter((r) => r.lineId !== lineId),
+      },
+    }
+    return previewState.config
+  }
+  return invoke<StudioConfig>('delete_line', { lineId })
+}
+
+export async function probeLine(lineId: string): Promise<ProbeReport> {
+  if (!isTauri()) {
+    const line = previewState.config.lines.find((l) => l.id === lineId)
+    const report: ProbeReport = previewState.probes[lineId] ?? {
+      ...previewState.probes.demo_us,
+      lineId,
+      exitIp: line?.exit.host || '203.0.113.18',
+      secondaryIp: line?.exit.host || '203.0.113.18',
+      probedAt: new Date().toISOString(),
+    }
+    previewState = {
+      ...previewState,
+      probes: { ...previewState.probes, [lineId]: report },
+      config: {
+        ...previewState.config,
+        lines: previewState.config.lines.map((l) =>
+          l.id === lineId && l.protectionMode === 'exactIpLock' && !l.lockedIp
+            ? { ...l, lockedIp: report.exitIp ?? null, lockedCountryCode: report.countryCode ?? null }
+            : l,
+        ),
+      },
+    }
+    return report
+  }
+  return invoke<ProbeReport>('probe_line', { lineId })
+}
+
+export async function probeAllLines(): Promise<Record<string, ProbeReport>> {
+  if (!isTauri()) return previewState.probes
+  return invoke<Record<string, ProbeReport>>('probe_all_lines')
+}
+
+export async function probeLineSites(params: {
+  lineId: string
+  suite: string
+  customUrls?: string[] | null
+}): Promise<SiteCheckResult[]> {
+  if (!isTauri()) {
+    const mock = previewSiteProbesForSuite(params.suite, params.customUrls ?? [])
+    previewState = {
+      ...previewState,
+      siteProbes: { ...previewState.siteProbes, [params.lineId]: mock },
+    }
+    return mock
+  }
+  return invoke<SiteCheckResult[]>('probe_line_sites', params)
+}
+
+export async function probeAdhocSites(params: {
+  rawProxy: string
+  chainMode: ChainMode
+  suite: string
+  customUrls?: string[] | null
+}): Promise<SiteCheckResult[]> {
+  if (!isTauri()) return previewSiteProbesForSuite(params.suite, params.customUrls ?? [])
+  return invoke<SiteCheckResult[]>('probe_adhoc_sites', params)
+}
+
+export async function batchSetLinesLock(
+  protectionMode: ProtectionMode,
+): Promise<[number, StudioConfig]> {
+  if (!isTauri()) {
+    const lines = previewState.config.lines.map((l) => ({
+      ...l,
+      protectionMode,
+      lockedIp: l.lockedIp ?? previewState.probes[l.id]?.exitIp ?? null,
+      lockedCountryCode: l.lockedCountryCode ?? previewState.probes[l.id]?.countryCode ?? null,
+    }))
+    previewState = { ...previewState, config: { ...previewState.config, lines } }
+    return [lines.length, previewState.config]
+  }
+  return invoke<[number, StudioConfig]>('batch_set_lines_lock', { protectionMode })
+}
+
+function normalizePreviewTarget(raw: string): string {
+  const trimmed = raw.trim().replace(/^https?:\/\//i, '').trim()
+  if (!trimmed) return ''
+  if (/^\d{1,3}(?:\.\d{1,3}){3}\/\d{1,2}$/.test(trimmed)) return trimmed
+  return trimmed.split('/')[0].split(':')[0].replace(/^\*\./, '').replace(/^\.+/, '').toLowerCase()
+}
+
+export async function batchUpsertPacRules(params: {
+  domains: string[]
+  lineId: string
+  note?: string | null
+}): Promise<[number, StudioConfig]> {
+  if (!isTauri()) {
+    const next = [...previewState.config.pacRules]
+    let added = 0
+    for (const raw of params.domains) {
+      const clean = normalizePreviewTarget(raw)
+      if (!clean) continue
+      added += 1
+      const idx = next.findIndex((r) => r.domain.toLowerCase() === clean)
+      if (idx >= 0) next[idx] = { ...next[idx], lineId: params.lineId, enabled: true, note: params.note ?? next[idx].note }
+      else next.push({ id: `pac_${Date.now().toString(36)}_${added}`, domain: clean, lineId: params.lineId, enabled: true, note: params.note ?? '' })
+    }
+    previewState = { ...previewState, config: { ...previewState.config, pacRules: next } }
+    return [added, previewState.config]
+  }
+  return invoke<[number, StudioConfig]>('batch_upsert_pac_rules', params)
+}
+
+export async function setLineLockBaseline(params: {
+  lineId: string
+  protectionMode: ProtectionMode
+  lockedIp: string | null
+  lockedCountryCode: string | null
+}): Promise<StudioConfig> {
+  if (!isTauri()) return previewState.config
+  return invoke<StudioConfig>('set_line_lock_baseline', params)
+}
+
+export async function confirmExitSwapAndResume(lineId: string): Promise<ProbeReport> {
+  if (!isTauri()) return previewState.probes[lineId]
+  return invoke<ProbeReport>('confirm_exit_swap_and_resume', { lineId })
+}
+
+export async function toggleLineLanShare(params: {
+  lineId: string
+  enabled: boolean
+  regeneratePassword?: boolean
+}): Promise<StudioConfig> {
+  if (!isTauri()) {
+    const lines = previewState.config.lines.map((l) => {
+      if (l.id !== params.lineId) return l
+      const pass =
+        params.enabled && (params.regeneratePassword || !l.lanPassword)
+          ? `AnCh${Math.random().toString(36).slice(2, 10)}`
+          : l.lanPassword
+      return {
+        ...l,
+        lanShare: params.enabled,
+        lanUsername: params.enabled ? l.lanUsername || 'anchor' : l.lanUsername,
+        lanPassword: pass,
+      }
+    })
+    previewState = { ...previewState, config: { ...previewState.config, lines } }
+    return previewState.config
+  }
+  return invoke<StudioConfig>('toggle_line_lan_share', params)
+}
+
+export async function toggleLinePause(
+  lineId: string,
+  paused: boolean,
+): Promise<LineRuntimeSnapshot[]> {
+  if (!isTauri()) return previewState.snapshots
+  return invoke<LineRuntimeSnapshot[]>('toggle_line_pause', { lineId, paused })
+}
+
+export async function upsertWorkspace(ws: WorkspaceConfig): Promise<StudioConfig> {
+  if (!isTauri()) {
+    const next = { ...ws, id: ws.id || `ws_${Date.now().toString(36)}` }
+    const workspaces = [...previewState.config.workspaces]
+    const idx = workspaces.findIndex((w) => w.id === next.id)
+    if (idx >= 0) workspaces[idx] = next
+    else workspaces.push(next)
+    previewState = { ...previewState, config: { ...previewState.config, workspaces } }
+    return previewState.config
+  }
+  return invoke<StudioConfig>('upsert_workspace', { ws })
+}
+
+export async function deleteWorkspace(workspaceId: string): Promise<StudioConfig> {
+  if (!isTauri()) {
+    previewState = {
+      ...previewState,
+      config: {
+        ...previewState.config,
+        workspaces: previewState.config.workspaces.filter((w) => w.id !== workspaceId),
+      },
+    }
+    return previewState.config
+  }
+  return invoke<StudioConfig>('delete_workspace', { workspaceId })
+}
+
+export async function launchWorkspace(workspaceId: string): Promise<string> {
+  if (!isTauri()) return '预览模式：桌面端将自动核验固定出口并拉起独立工作空间'
+  return invoke<string>('launch_workspace', { workspaceId })
+}
+
+export async function createWorkspaceShortcut(workspaceId: string): Promise<string> {
+  if (!isTauri()) return '预览模式：已在桌面生成快捷方式'
+  return invoke<string>('create_workspace_shortcut', { workspaceId })
+}
+
+const DISALLOWED_CATALOG_TERMS = ['机场', 'airport', 'wgetcloud', 'tag-internet', 'tagss.pro']
+
+function hasDisallowedTerm(text?: string | null): boolean {
+  if (!text) return false
+  const low = text.toLowerCase()
+  return DISALLOWED_CATALOG_TERMS.some((t) => low.includes(t))
+}
+
+function isSafeHttps(url?: string | null): boolean {
+  if (!url) return false
+  const clean = url.trim()
+  return clean.startsWith('https://') && clean.length > 8 && !/\s/.test(clean)
+}
+
+function sanitizePreviewCatalog(raw: ProviderCatalog): ProviderCatalog | null {
+  if (!raw || !Array.isArray(raw.categories)) return null
+  const categories = raw.categories
+    .filter((c) => !c.hidden && c.id && c.title && !hasDisallowedTerm(c.id) && !hasDisallowedTerm(c.title))
+    .map((c) => ({
+      ...c,
+      providers: (c.providers ?? []).filter(
+        (p) =>
+          !p.hidden &&
+          p.id &&
+          p.name &&
+          isSafeHttps(p.url) &&
+          !hasDisallowedTerm(p.id) &&
+          !hasDisallowedTerm(p.name) &&
+          !hasDisallowedTerm(p.url),
+      ),
+    }))
+    .filter((c) => c.providers.length > 0)
+  if (categories.length === 0) return null
+  const banners = (raw.banners ?? [])
+    .filter(
+      (b) =>
+        !b.hidden &&
+        b.id &&
+        b.title &&
+        !hasDisallowedTerm(b.id) &&
+        !hasDisallowedTerm(b.title) &&
+        !hasDisallowedTerm(b.description),
+    )
+    .map((b) => ({
+      ...b,
+      url: isSafeHttps(b.url) && !hasDisallowedTerm(b.url) ? b.url!.trim() : null,
+    }))
+  return { ...raw, categories, banners }
+}
+
+export function getInitialPreviewCatalog(): ProviderCatalog | null {
+  return isTauri() ? null : previewCatalog
+}
+
+export async function getProviderCatalog(force = false): Promise<ProviderCatalog> {
+  if (!isTauri()) {
+    try {
+      const res = await fetch('https://api.anchor-ip.cc/api/v1/resources.json', {
+        cache: force ? 'reload' : 'no-cache',
+        signal:
+          typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
+            ? AbortSignal.timeout(5000)
+            : undefined,
+      })
+      if (res.ok) {
+        const cleaned = sanitizePreviewCatalog((await res.json()) as ProviderCatalog)
+        if (cleaned) return cleaned
+      }
+    } catch {
+      // Fallback to embedded preview catalog when running offline/isolated
+    }
+    return previewCatalog
+  }
+  return invoke<ProviderCatalog>('get_provider_catalog', { force })
+}
+
+export async function subscribeCatalogUpdates(
+  onUpdate: (catalog: ProviderCatalog) => void,
+): Promise<() => void> {
+  if (!isTauri()) return () => {}
+  return listen<ProviderCatalog>('catalog-updated', (event) => {
+    if (event.payload) onUpdate(event.payload)
+  })
+}
+
+export async function subscribeStarPromptReady(
+  onReady: (status: StarPromptStatus) => void,
+): Promise<() => void> {
+  if (!isTauri()) return () => {}
+  return listen<StarPromptStatus>('anchorip://star-prompt-ready', (event) => {
+    if (event.payload) onReady(event.payload)
+  })
+}
+
+let previewLocalPresets: RemoteRoutingPresets | null = null
+
+export async function getLocalRoutingPresets(): Promise<LocalRoutingPresetsResponse> {
+  if (!isTauri()) {
+    return {
+      path: '%APPDATA%\\AnchorIPStudio\\routing_presets.local.json',
+      exists: Boolean(previewLocalPresets),
+      presets: previewLocalPresets,
+    }
+  }
+  return invoke<LocalRoutingPresetsResponse>('get_local_routing_presets')
+}
+
+export async function saveLocalRoutingPresets(
+  presets: RemoteRoutingPresets,
+): Promise<LocalRoutingPresetsResponse> {
+  if (!isTauri()) {
+    previewLocalPresets = presets
+    return {
+      path: '%APPDATA%\\AnchorIPStudio\\routing_presets.local.json',
+      exists: true,
+      presets,
+    }
+  }
+  return invoke<LocalRoutingPresetsResponse>('save_local_routing_presets', { presets })
+}
+
+export async function openLocalRoutingPresetsFile(): Promise<string> {
+  if (!isTauri()) {
+    return '%APPDATA%\\AnchorIPStudio\\routing_presets.local.json'
+  }
+  return invoke<string>('open_local_routing_presets_file')
+}
+
+export async function subscribeLocalRoutingPresetsUpdates(
+  onUpdate: (resp: LocalRoutingPresetsResponse) => void,
+): Promise<() => void> {
+  if (!isTauri()) return () => {}
+  return listen<LocalRoutingPresetsResponse>('routing-presets-updated', (event) => {
+    if (event.payload) onUpdate(event.payload)
+  })
+}
+
+export async function previewTelemetryPayload(): Promise<L2TelemetryPayload> {
+  if (!isTauri()) {
+    const cfg = previewState.config
+    return {
+      schemaVersion: 2,
+      deviceHash: '9f84c2a17e0d5b31a6c8e412',
+      installCohortDate: '2026-12-25',
+      appVersion: '1.0.0',
+      buildChannel: 'official',
+      os: 'windows',
+      arch: 'x86_64',
+      uiLang: cfg.language === 'en' ? 'en' : 'zh',
+      uiTheme: cfg.theme,
+      activeUsageHours: 2.1,
+      totalDriftBlocks: 0,
+      features: {
+        lineCount: cfg.lines.length,
+        enabledLineCount: cfg.lines.filter((l) => l.enabled).length,
+        workspaceCount: cfg.workspaces.length,
+        pacRuleCount: cfg.pacRules.filter((r) => r.enabled).length,
+        appRouteCount: cfg.appRoutes.filter((r) => r.enabled).length,
+        hopMix: {
+          direct: cfg.lines.filter((l) => l.chainMode === 'direct').length,
+          twoHop: cfg.lines.filter((l) => l.chainMode === 'upstreamChain').length,
+          threeHop: cfg.lines.filter((l) => l.chainMode === 'jumpChain').length,
+        },
+        exactLockCount: cfg.lines.filter((l) => l.protectionMode === 'exactIpLock').length,
+        regionLockCount: cfg.lines.filter((l) => l.protectionMode === 'regionLock').length,
+        lanShareCount: cfg.lines.filter((l) => l.lanShare).length,
+        guardEnabled: cfg.guardEnabled,
+        launchAtLogin: cfg.launchAtLogin,
+        webhookAlertsEnabled: cfg.alerts.enabled,
+      },
+      exitCountries: { JP: 1, US: 1 },
+      providerMix: { cliproxy: 1, ipdeep: 1 },
+      partnerClicks: previewPartnerClicks,
+    }
+  }
+  return invoke<L2TelemetryPayload>('preview_telemetry_payload')
+}
+
+export async function dismissStarPrompt(clickedStar: boolean): Promise<StarPromptStatus> {
+  if (!isTauri()) {
+    const snoozedUntil = new Date(Date.now() + 10 * 86_400_000).toISOString()
+    if (clickedStar) {
+      previewPartnerClicks = {
+        ...previewPartnerClicks,
+        github_star: (previewPartnerClicks.github_star ?? 0) + 1,
+      }
+    }
+    const next: StarPromptStatus = {
+      ...(previewState.starPrompt ?? {
+        shouldShow: false,
+        enabled: true,
+        repoUrl: 'https://github.com/caseyjie-create/anchorip-studio',
+        activeUsageSecs: 7560,
+        minActiveSecs: 7200,
+        intervalDays: 10,
+      }),
+      shouldShow: false,
+      snoozedUntil,
+    }
+    previewState = { ...previewState, starPrompt: next }
+    return next
+  }
+  return invoke<StarPromptStatus>('dismiss_star_prompt', { clickedStar })
+}
+
+export async function recordPartnerClick(targetId: string): Promise<void> {
+  if (!isTauri()) {
+    const clean = targetId.trim().toLowerCase()
+    if (clean) {
+      previewPartnerClicks = {
+        ...previewPartnerClicks,
+        [clean]: (previewPartnerClicks[clean] ?? 0) + 1,
+      }
+    }
+    return
+  }
+  return invoke<void>('record_partner_click', { targetId })
+}
+
+export async function detectAntidetectBrowsers(
+  adspowerPort?: number,
+  bitbrowserPort?: number,
+): Promise<AntidetectStatus> {
+  if (!isTauri()) {
+    return {
+      adspowerOnline: false,
+      adspowerPort: adspowerPort || 50325,
+      bitbrowserOnline: false,
+      bitbrowserPort: bitbrowserPort || 54345,
+    }
+  }
+  return invoke<AntidetectStatus>('detect_antidetect_browsers', { adspowerPort, bitbrowserPort })
+}
+
+export async function pushLinesToAntidetectBrowser(params: {
+  vendor: 'adspower' | 'bitbrowser'
+  lineIds: string[]
+  apiPort?: number | null
+  apiKey?: string | null
+}): Promise<AntidetectPushResult> {
+  if (!isTauri()) {
+    const lines = previewState.config.lines.filter(
+      (l) => params.lineIds.length === 0 || params.lineIds.includes(l.id),
+    )
+    return {
+      vendor: params.vendor,
+      createdCount: lines.length,
+      failedCount: 0,
+      details: lines.map(
+        (l) =>
+          `✓ ${l.name} → ${params.vendor === 'adspower' ? 'AdsPower' : '比特浏览器'} 环境 (127.0.0.1:${l.localPort})`,
+      ),
+    }
+  }
+  return invoke<AntidetectPushResult>('push_lines_to_antidetect_browser', params)
+}
+
+export async function exportPortPoolTemplate(
+  format: string,
+  lineIds?: string[],
+): Promise<string> {
+  if (!isTauri()) {
+    const lines = previewState.config.lines.filter(
+      (l) => !lineIds || lineIds.length === 0 || lineIds.includes(l.id),
+    )
+    const verifyPort = previewState.config.localApiPort || 18199
+    if (format === 'adspower_csv') {
+      return [
+        'name,proxytype,proxy,remark,open_urls',
+        ...lines.map((l) => {
+          const cc = previewState.probes[l.id]?.countryCode ?? 'IP'
+          return `${l.name},socks5,127.0.0.1:${l.localPort},AnchorIP :${l.localPort} (${cc}),http://127.0.0.1:${verifyPort}/verify?port=${l.localPort}`
+        }),
+      ].join('\n')
+    }
+    if (format === 'bitbrowser_csv') {
+      return [
+        '名称,代理类型,代理主机,代理端口,备注,启动主页',
+        ...lines.map((l) => {
+          const cc = previewState.probes[l.id]?.countryCode ?? 'IP'
+          return `${l.name},socks5,127.0.0.1,${l.localPort},AnchorIP ${cc},http://127.0.0.1:${verifyPort}/verify?port=${l.localPort}`
+        }),
+      ].join('\n')
+    }
+    if (format === 'hubstudio') {
+      return lines
+        .map((l) => `socks5://127.0.0.1:${l.localPort}#${l.name}`)
+        .join('\n')
+    }
+    if (format === 'mapping_table') {
+      return [
+        '# 本地端口\t专线名称\t连接地址(HTTP/SOCKS5)\t实测出口国家\t纯净度',
+        ...lines.map((l) => {
+          const p = previewState.probes[l.id]
+          return `:${l.localPort}\t${l.name}\t127.0.0.1:${l.localPort}\t${p?.countryCode ?? '-'}\t${p?.grade ?? '-'}`
+        }),
+      ].join('\n')
+    }
+    return lines.map((l) => `127.0.0.1:${l.localPort}`).join('\n')
+  }
+  return invoke<string>('export_port_pool_template', { format, lineIds })
+}
+
+export async function reassignPoolPorts(startPort: number): Promise<StudioConfig> {
+  if (!isTauri()) {
+    let cur = startPort
+    const lines = previewState.config.lines.map((l) => {
+      const nextPort = cur
+      cur += 1
+      return { ...l, localPort: nextPort }
+    })
+    const snapshots = previewState.snapshots.map((s) => {
+      const found = lines.find((l) => l.id === s.lineId)
+      return found ? { ...s, localPort: found.localPort } : s
+    })
+    previewState = {
+      ...previewState,
+      config: { ...previewState.config, lines },
+      snapshots,
+    }
+    return previewState.config
+  }
+  return invoke<StudioConfig>('reassign_pool_ports', { startPort })
+}
+
+export async function diagnoseLineConnectivity(lineId: string): Promise<LineDiagnosisReport> {
+  if (!isTauri()) {
+    const line = previewState.config.lines.find((l) => l.id === lineId) ?? previewState.config.lines[0]
+    const probe = line ? previewState.probes[line.id] : undefined
+    return {
+      lineId,
+      rootCause: 'ok',
+      summary: `当前专线「${line?.name ?? ''}」连接正常（实测出口 ${probe?.exitIp ?? '203.0.113.18'}），若偶发卡顿可点击体检刷新。`,
+      suggestedChainMode: null,
+      steps: [
+        { title: '1. 检查本机前置上网通道', ok: true, detail: '本机前置上网通道在线 (:7897 · 64ms)。' },
+        { title: '2. 实测当前连接方式握手与出口', ok: true, detail: `已成功打通，返回固定出口 ${probe?.exitIp ?? '203.0.113.18'}。` },
+      ],
+    }
+  }
+  return invoke<LineDiagnosisReport>('diagnose_line_connectivity', { lineId })
+}
+
+export async function verifyTargetRoute(
+  target: string,
+  lineId?: string | null,
+): Promise<RouteVerifyResult> {
+  if (!isTauri()) {
+    const host = normalizePreviewTarget(target)
+    const defaultHeavy = [
+      'gvt1.com',
+      'update.googleapis.com',
+      'dl.google.com',
+      'windowsupdate.com',
+      'swcdn.apple.com',
+    ]
+    const bypassPool = [
+      ...((previewState.config.bypassHeavyDomains ?? true) ? defaultHeavy : []),
+      ...(previewState.config.bypassDomains ?? []),
+    ]
+    const bypassedBy =
+      bypassPool.find((d) => host === d || host.endsWith(`.${d}`)) ?? null
+    const underlyingMatched = previewState.config.pacRules.find(
+      (r) => r.enabled && (host === r.domain || host.endsWith(`.${r.domain}`)),
+    )
+    const matched = bypassedBy ? undefined : underlyingMatched
+    const line =
+      previewState.config.lines.find((l) => l.id === (lineId || underlyingMatched?.lineId)) ??
+      previewState.config.lines[0]
+    const probe = line ? previewState.probes[line.id] : undefined
+    const exitIp = probe?.exitIp ?? '203.0.113.18'
+    const pacMatched = Boolean(matched)
+    const verdict = bypassedBy
+      ? underlyingMatched
+        ? `⚠️ 直连覆盖提醒：「${host}」虽在分流名单中，但已被省流排除规则（${bypassedBy}）置顶覆盖为直连（不走固定 IP）！若需走固定出口，请前往「分流与场景」将其从省流排除移除。`
+        : `ℹ️ 「${host}」当前命中大文件省流排除规则（${bypassedBy}），日常浏览器将直连访问而不消耗住宅 IP 流量。`
+      : pacMatched
+        ? `✅ 核验通过：日常浏览器 PAC 已绑定「${host}」，实测经由 :${line?.localPort} 走出固定 IP ${exitIp}（目标站 HTTP 200）！`
+        : `⚠️ 专线实测正常（经 :${line?.localPort} 走出固定 IP ${exitIp}），但「${host}」尚未勾选进日常浏览器分流名单！建议点右侧一键绑定，或通过隔离浏览器访问。`
+    return {
+      targetHost: host || 'chatgpt.com',
+      pacMatched,
+      matchedRuleDomain: matched?.domain ?? null,
+      bypassed: Boolean(bypassedBy),
+      matchedBypassDomain: bypassedBy,
+      lineId: line?.id ?? null,
+      lineName: line?.name ?? null,
+      localPort: line?.localPort ?? null,
+      gateState: 'active',
+      expectedExitIp: exitIp,
+      observedExitIp: exitIp,
+      matchesExpectedExit: true,
+      targetReachable: true,
+      targetHttpStatus: 200,
+      latencyMs: probe?.latencyMs ?? 172,
+      verdict,
+    }
+  }
+  return invoke<RouteVerifyResult>('verify_target_route', { target, lineId })
+}
+
+export async function checkLanFirewallStatus(port: number): Promise<LanFirewallStatus> {
+  if (!isTauri()) {
+    return {
+      platform: 'windows',
+      ruleDetected: false,
+      allowCommand: `New-NetFirewallRule -DisplayName "AnchorIP Studio LAN (:${port})" -Direction Inbound -LocalPort ${port} -Protocol TCP -Profile Private -Action Allow`,
+    }
+  }
+  return invoke<LanFirewallStatus>('check_lan_firewall_status', { port })
+}
+
+let previewPartnerClicks: Record<string, number> = {}
+
+const previewCatalog: ProviderCatalog = {
+  version: '2026-12-25.3',
+  updatedAt: '2026-12-25T13:30:00+08:00',
+  ttlSecs: 300,
+  disclosure: '部分链接为推广链接。价格为套餐示例，购买前请核对地区、续费价格和支付方式。',
+  disclosureEn:
+    'Some links are partner links. Verify region, renewal pricing, and payment methods before purchase.',
+  starPrompt: {
+    enabled: true,
+    repoUrl: 'https://github.com/caseyjie-create/anchorip-studio',
+    minActiveSecs: 7200,
+    intervalDays: 10,
+  },
+  scenarios: [
+    {
+      id: 'ai-dev',
+      label: 'Claude / ChatGPT / Cursor 防封号',
+      labelEn: 'Claude / ChatGPT / Cursor Anti-Ban',
+      regions: '首选美西（俄勒冈 / 洛杉矶）或新加坡原生双 ISP 静态住宅',
+      regionsEn: 'US West (Oregon / Los Angeles) or Singapore native Dual-ISP static residential',
+      protocolTip: '购买「SOCKS5 + 带账号密码」套餐 → 直接选「常规两跳」，免买跳板 VPS',
+      protocolTipEn: 'Pick SOCKS5 with username/password -> use 2-Hop mode without buying a Jump VPS',
+      pitfall: '避开万人共用的廉价机房广播 IP，入库前先在「固定 IP 池 → 新购 IP 验货」确认 A/A+ 级且 Claude 直通 200',
+      pitfallEn: 'Avoid shared datacenter IPs; run the Pre-Test IP purity & Claude reachability check first',
+      recommendedIds: ['ipdeep', 'cliproxy'],
+    },
+    {
+      id: 'tiktok-shop',
+      label: 'TikTok 美区 / 东南亚小店与直播',
+      labelEn: 'TikTok Shop US / SEA & Live',
+      regions: '按目标站点一一对应（美区选洛杉矶/达拉斯本土运营商，东南亚选新加坡/马来/泰国原生 ISP）',
+      regionsEn: 'Match target market 1:1 (US local ISP for US Shop; SG/MY/TH native ISP for SEA)',
+      protocolTip: '一店一独立静态 IP + 开启「精确 IP 防漂移锁定」，手机养号可在详情页开「手机局域网扫码共享」',
+      protocolTipEn: '1 dedicated static IP per store + Exact IP Lock; use Mobile QR LAN Share for phones',
+      pitfall: '多店铺严禁混用同一个 /24 C 段 IP（固定 IP 池会自动标黄预警同 C 段碰撞）',
+      pitfallEn: 'Keep multiple stores on distinct /24 subnets (Pool auto-warns on /24 overlap)',
+      recommendedIds: ['ipdeep', 'ipfoxy'],
+    },
+    {
+      id: 'ecommerce-pay',
+      label: 'Amazon 卖家 / Stripe / PayPal 收款',
+      labelEn: 'Amazon Seller / Stripe / PayPal',
+      regions: '必须与注册主体/账单州一致（如美国注册选对应州或邻近静态住宅，英国选伦敦原生 ISP）',
+      regionsEn: 'Align strictly with account billing country/state (e.g. US state or London native ISP)',
+      protocolTip: '强烈建议搭配本软件「独立隔离浏览器」锁定 WebRTC 与出口时区语言，全年固定同一 IP 不跳变',
+      protocolTipEn: 'Launch via Isolated Workspace Browser with WebRTC lock & timezone alignment enabled',
+      pitfall: '切勿频繁更换登录 IP；续费前在账本设置到期日，提前 7 天提醒续期保号',
+      pitfallEn: 'Never rotate login IPs arbitrarily; set expiry date in Ledger for 7-day renewal alerts',
+      recommendedIds: ['ipdeep', 'marsproxies'],
+    },
+    {
+      id: 'matrix-antidetect',
+      label: '10+ 账号矩阵（搭配指纹浏览器）',
+      labelEn: '10+ Multi-Account Antidetect Matrix',
+      regions: '按账号分组批量采购多条不同网段静态 ISP，批量导入自动分配 :18101 ~ :18150 连续本地端口',
+      regionsEn: 'Batch-import static ISPs across distinct subnets into sequential :18101+ local ports',
+      protocolTip: '用「固定 IP 池 → 指纹浏览器中心」一键把端口池推送到 AdsPower / 比特浏览器，防漂移断网由 AnchorIP 底层统一兜底',
+      protocolTipEn: 'Push local port pool to AdsPower / BitBrowser in 1 click while AnchorIP enforces Fail-Closed drift lock',
+      pitfall: '指纹浏览器只隔离硬件指纹，不防上游代理偷偷换 IP；把 AnchorIP 放在底层才能物理阻断 IP 漂移串号',
+      pitfallEn: 'Antidetect browsers do not block silent proxy IP rotation — AnchorIP adds physical drift Kill-Switch underneath',
+      recommendedIds: ['ipdeep', 'cliproxy', 'adspower'],
+    },
+  ],
+  banners: [],
+  categories: [
+    {
+      id: 'residential',
+      title: '静态住宅 IP',
+      titleEn: 'Static Residential IP',
+      tabLabel: '静态住宅 IP',
+      tabLabelEn: 'Static IP',
+      subtitle: '作为工作空间与专线的固定出口。先选目标地区，再核对协议与续费周期。',
+      subtitleEn: 'Dedicated residential exit IPs for workspaces and port pools.',
+      badge: '合规首选',
+      badgeEn: 'Primary',
+      order: 10,
+      visibleCount: 2,
+      providers: [
+        {
+          id: 'ipdeep',
+          name: 'IPDeep',
+          order: 10,
+          highlight: 'green',
+          badge: '重点推荐',
+          badgeEn: 'Top Pick',
+          positionTag: '独享静态 ISP',
+          positionTagEn: 'Dedicated Static ISP',
+          price: '$3.20 / 月起',
+          priceEn: 'From $3.20 / mo',
+          summary:
+            '多地区独享原生静态住宅 ISP，支持 HTTP 与 SOCKS5，适配免 VPS 两跳与端口池批量管理。',
+          summaryEn:
+            'Multi-region native static residential ISP with HTTP/SOCKS5, ready for 2-hop and port pools.',
+          highlights: [
+            '支持 HTTP 和 SOCKS5 协议，多月订阅享阶梯折扣',
+            '中文后台，支持支付宝与微信支付按汇率结算',
+          ],
+          tags: ['稳定', '国内友好'],
+          payments: ['支付宝', '微信支付'],
+          ctaText: '查看 IPDeep',
+          ctaTextEn: 'Visit IPDeep',
+          url: 'https://api.anchor-ip.cc/go/ipdeep',
+          communityMetrics: {
+            uptimePct: 99.6,
+            avgLatencyMs: 168,
+            aiPassPct: 98.4,
+            sampleDays: 7,
+          },
+        },
+        {
+          id: 'cliproxy',
+          name: 'Cliproxy',
+          order: 20,
+          highlight: 'green',
+          badge: '推荐',
+          badgeEn: 'Pick',
+          positionTag: '长效静态 ISP',
+          positionTagEn: 'Long-Term Static ISP',
+          price: '$1.80 / IP 起',
+          priceEn: 'From $1.80 / IP',
+          summary: '按地区和运营商选购长期使用的静态 IP。',
+          summaryEn: 'Select long-term static ISP proxies by region and carrier.',
+          highlights: ['可选不同租期', '部分地区可细选运营商'],
+          tags: ['便宜'],
+          payments: ['支付宝', '信用卡'],
+          ctaText: '查看 Cliproxy',
+          ctaTextEn: 'Visit Cliproxy',
+          url: 'https://api.anchor-ip.cc/go/cliproxy',
+          communityMetrics: {
+            uptimePct: 99.1,
+            avgLatencyMs: 142,
+            aiPassPct: 95.8,
+            sampleDays: 7,
+          },
+        },
+        {
+          id: 'marsproxies',
+          name: 'MarsProxies',
+          order: 30,
+          highlight: 'none',
+          positionTag: '单 IP 起购',
+          price: '$2.99 / 单 IP',
+          summary: '可先买一个地址测试，再按使用量增加数量。',
+          highlights: ['支持 HTTP 和 SOCKS5'],
+          tags: ['便宜', '国内友好'],
+          payments: ['支付宝', 'PayPal', '信用卡'],
+          ctaText: '查看 MarsProxies',
+          url: 'https://api.anchor-ip.cc/go/marsproxies',
+        },
+        {
+          id: 'iproyal',
+          name: 'IPRoyal',
+          order: 40,
+          highlight: 'none',
+          positionTag: '多种租期',
+          price: '$15 / 5 IP · 30 天',
+          summary: '多个工作空间需要独立地址时，可按数量和期限选购。',
+          highlights: ['不限流量，支持 SOCKS5'],
+          tags: ['国内友好', '稳定'],
+          payments: ['支付宝', '微信支付', 'PayPal'],
+          ctaText: '查看 IPRoyal',
+          url: 'https://api.anchor-ip.cc/go/iproyal',
+        },
+        {
+          id: 'ipfoxy',
+          name: 'IPFoxy',
+          order: 50,
+          highlight: 'none',
+          positionTag: '独享静态出口',
+          price: '$7.99 / 月起',
+          summary: '可按目标国家选择独享住宅代理，支持 HTTP 和 SOCKS5。',
+          highlights: ['支持 HTTP 和 SOCKS5'],
+          tags: ['国内友好'],
+          payments: ['支付宝', '微信支付', 'USDT'],
+          ctaText: '查看 IPFoxy',
+          url: 'https://api.anchor-ip.cc/go/ipfoxy',
+        },
+      ],
+    },
+    {
+      id: 'vps',
+      title: '跳板 VPS',
+      titleEn: 'Jump VPS',
+      tabLabel: '跳板 VPS',
+      tabLabelEn: 'Jump VPS',
+      subtitle: '仅白名单三跳场景按需选购，账密型免 VPS 两跳可直接跳过。',
+      subtitleEn: 'Only needed for IP-whitelist 3-hop mode; skip for username/password 2-hop.',
+      order: 20,
+      visibleCount: 2,
+      providers: [
+        {
+          id: 'racknerd',
+          name: 'RackNerd',
+          order: 10,
+          highlight: 'blue',
+          badge: '推荐',
+          badgeEn: 'Pick',
+          positionTag: '年付 KVM',
+          price: '$21.99 / 年起',
+          summary: '年付入门套餐可作轻量跳板，购买前确认机房库存。',
+          highlights: ['1 GB 内存，20 GB SSD'],
+          tags: ['便宜', '国内友好'],
+          payments: ['支付宝', 'PayPal', 'USDT'],
+          ctaText: '查看 RackNerd',
+          url: 'https://api.anchor-ip.cc/go/racknerd',
+        },
+        {
+          id: 'bandwagonhost',
+          name: '搬瓦工 BandwagonHost',
+          nameEn: 'BandwagonHost',
+          order: 20,
+          highlight: 'blue',
+          badge: '推荐',
+          badgeEn: 'Pick',
+          positionTag: '多机房 KVM',
+          price: '$99.99 / 年 · 40 GB',
+          summary: '可用 KiwiVM 管理服务器，部分套餐支持迁移机房。',
+          highlights: ['含独立 IPv4'],
+          tags: ['稳定'],
+          payments: ['PayPal', '信用卡'],
+          ctaText: '查看搬瓦工',
+          url: 'https://api.anchor-ip.cc/go/bandwagonhost',
+        },
+      ],
+    },
+    {
+      id: 'fingerprint',
+      title: '指纹浏览器',
+      titleEn: 'Antidetect Browsers',
+      tabLabel: '指纹浏览器',
+      tabLabelEn: 'Browsers',
+      subtitle: '多账号矩阵与跨境店铺环境隔离，原生适配 AnchorIP 端口池批量导入。',
+      subtitleEn: 'Browser profile isolation with native AnchorIP local port-pool import.',
+      order: 30,
+      visibleCount: 2,
+      providers: [
+        {
+          id: 'adspower',
+          name: 'AdsPower',
+          order: 10,
+          highlight: 'blue',
+          badge: '推荐',
+          badgeEn: 'Pick',
+          positionTag: '多账号指纹浏览器',
+          price: '含免费环境 / 按环境数计费',
+          summary: '支持批量导入本地端口池代理，为跨境店铺与社媒矩阵提供独立浏览器指纹环境。',
+          highlights: ['原生适配 AnchorIP 端口池格式', '支持 Windows / macOS'],
+          tags: ['稳定', '国内友好'],
+          payments: ['支付宝', '微信支付', 'PayPal'],
+          ctaText: '查看 AdsPower',
+          url: 'https://api.anchor-ip.cc/go/adspower',
+        },
+      ],
+    },
+  ],
+}
+
+export async function clearGuardEvents(): Promise<void> {
+  if (!isTauri()) {
+    previewState = { ...previewState, events: [] }
+    return
+  }
+  return invoke<void>('clear_guard_events')
+}
+
+export async function clearConnectionRecords(): Promise<void> {
+  if (!isTauri()) {
+    previewState = {
+      ...previewState,
+      connections: previewState.connections.filter((c) => c.active),
+    }
+    return
+  }
+  return invoke<void>('clear_connection_records')
+}
+
+export async function checkWorkspaceAssociationRisk(
+  workspaceId: string,
+): Promise<AssociationRiskCheck> {
+  if (!isTauri()) {
+    const ws = previewState.config.workspaces.find((w) => w.id === workspaceId)
+    if (ws && ws.kind === 'browser') {
+      const peer = previewState.config.workspaces.find(
+        (w) => w.id !== ws.id && w.kind === 'browser' && w.lineId === ws.lineId,
+      )
+      if (peer) {
+        const exitIp = previewState.probes[ws.lineId]?.exitIp ?? '203.0.113.18'
+        const idleLine = previewState.config.lines.find((l) => l.id !== ws.lineId)
+        return {
+          hasRisk: true,
+          riskLevel: 'high',
+          conflictWorkspaceName: peer.name,
+          conflictMinutesAgo: 14,
+          conflictExitIp: exitIp,
+          message: `高危串号提醒：14 分钟前「${peer.name}」刚使用同一固定出口 ${exitIp}！为防平台关联封号，建议切换其他空闲专线或等待冷却。`,
+          suggestedLineId: idleLine?.id ?? null,
+          suggestedLineName: idleLine?.name ?? null,
+        }
+      }
+    }
+    return {
+      hasRisk: false,
+      riskLevel: 'none',
+      conflictWorkspaceName: null,
+      conflictMinutesAgo: null,
+      conflictExitIp: null,
+      message: '未检测到 24 小时内多账号同 IP / 同 C 段冲突，可放心启动。',
+      suggestedLineId: null,
+      suggestedLineName: null,
+    }
+  }
+  return invoke<AssociationRiskCheck>('check_workspace_association_risk', { workspaceId })
+}
+
+export async function exportWorkspaceBundle(
+  workspaceId: string,
+  passphrase: string,
+): Promise<string> {
+  if (!isTauri()) {
+    const ws = previewState.config.workspaces.find((w) => w.id === workspaceId)
+    return JSON.stringify(
+      {
+        format: 'anchorip-workspace-bundle',
+        version: 1,
+        preview: true,
+        workspaceName: ws?.name ?? workspaceId,
+        note: `AES-256-GCM encrypted in desktop app (passphrase length ${passphrase.length})`,
+      },
+      null,
+      2,
+    )
+  }
+  return invoke<string>('export_workspace_bundle', { workspaceId, passphrase })
+}
+
+export async function importWorkspaceBundle(
+  bundleJson: string,
+  passphrase: string,
+  targetLineId?: string | null,
+): Promise<[WorkspaceConfig, number, StudioConfig]> {
+  if (!isTauri()) {
+    const lineId = targetLineId || previewState.config.lines[0]?.id || 'demo_us'
+    const ws: WorkspaceConfig = {
+      id: `ws_imp_${Date.now().toString(36)}`,
+      name: `导入环境 (${passphrase ? '已解密' : '预览'})`,
+      kind: 'browser',
+      lineId,
+      browser: 'chrome',
+      startupUrls: ['https://anchor-ip.cc/check/'],
+      preflightCheck: true,
+      blockWebrtcLeak: true,
+      alignTimezoneLang: true,
+      createdAt: new Date().toISOString(),
+    }
+    previewState = {
+      ...previewState,
+      config: { ...previewState.config, workspaces: [...previewState.config.workspaces, ws] },
+    }
+    return [ws, 4, previewState.config]
+  }
+  return invoke<[WorkspaceConfig, number, StudioConfig]>('import_workspace_bundle', {
+    bundleJson,
+    passphrase,
+    targetLineId: targetLineId ?? null,
+  })
+}
+
+export async function exportRulePack(name: string, description: string): Promise<string> {
+  if (!isTauri()) {
+    const domains = Array.from(
+      new Set(previewState.config.pacRules.filter((r) => r.enabled).map((r) => r.domain)),
+    )
+    const apps = previewState.config.appRoutes
+      .filter((a) => a.enabled)
+      .map((a) => ({
+        appName: a.appName,
+        executableName: a.executableName,
+        includeChildren: a.includeChildren,
+      }))
+    return JSON.stringify(
+      {
+        format: 'anchorip-rule-pack',
+        version: 1,
+        name: name.trim() || 'AnchorIP Rule Pack',
+        description: description.trim(),
+        createdAt: new Date().toISOString(),
+        domains,
+        apps,
+        bypassDomains: previewState.config.bypassDomains ?? [],
+      },
+      null,
+      2,
+    )
+  }
+  return invoke<string>('export_rule_pack', { name, description })
+}
+
+export async function importRulePack(
+  packJson: string,
+  targetLineId: string,
+): Promise<[number, number, StudioConfig]> {
+  if (!isTauri()) {
+    const parsed = JSON.parse(packJson) as {
+      name?: string
+      domains?: string[]
+      bypassDomains?: string[]
+    }
+    const domains = parsed.domains ?? []
+    if (domains.length > 0) {
+      await batchUpsertPacRules({
+        domains,
+        lineId: targetLineId,
+        note: parsed.name || 'Imported Pack',
+      })
+    }
+    const existingBypass = new Set(previewState.config.bypassDomains ?? [])
+    for (const bd of parsed.bypassDomains ?? []) {
+      const clean = normalizePreviewTarget(bd)
+      if (clean) existingBypass.add(clean)
+    }
+    previewState = {
+      ...previewState,
+      config: { ...previewState.config, bypassDomains: Array.from(existingBypass) },
+    }
+    return [domains.length, 0, previewState.config]
+  }
+  return invoke<[number, number, StudioConfig]>('import_rule_pack', { packJson, targetLineId })
+}
+
+export async function addBypassDomain(domain: string): Promise<StudioConfig> {
+  if (!isTauri()) {
+    const clean = normalizePreviewTarget(domain)
+    if (!clean) throw new Error('请输入有效域名')
+    const list = previewState.config.bypassDomains ?? []
+    if (!list.includes(clean)) {
+      previewState = {
+        ...previewState,
+        config: { ...previewState.config, bypassDomains: [...list, clean] },
+      }
+    }
+    return previewState.config
+  }
+  return invoke<StudioConfig>('add_bypass_domain', { domain })
+}
+
+export async function removeBypassDomain(domain: string): Promise<StudioConfig> {
+  if (!isTauri()) {
+    const clean = normalizePreviewTarget(domain)
+    previewState = {
+      ...previewState,
+      config: {
+        ...previewState.config,
+        bypassDomains: (previewState.config.bypassDomains ?? []).filter((d) => d !== clean),
+      },
+    }
+    return previewState.config
+  }
+  return invoke<StudioConfig>('remove_bypass_domain', { domain })
+}
+
+export async function upsertPacRule(
+  domain: string,
+  lineId: string,
+  note?: string,
+): Promise<StudioConfig> {
+  if (!isTauri()) {
+    const clean = normalizePreviewTarget(domain)
+    if (!clean) throw new Error('请输入有效域名、单个 IP 或 IPv4 网段')
+    const next = [...previewState.config.pacRules]
+    const idx = next.findIndex((r) => r.domain.toLowerCase() === clean)
+    if (idx >= 0) next[idx] = { ...next[idx], lineId, enabled: true, note: note ?? next[idx].note }
+    else next.push({ id: `pac_${Date.now().toString(36)}`, domain: clean, lineId, enabled: true, note: note ?? '' })
+    previewState = { ...previewState, config: { ...previewState.config, pacRules: next } }
+    return previewState.config
+  }
+  return invoke<StudioConfig>('upsert_pac_rule', { domain, lineId, note: note ?? null })
+}
+
+export async function batchDeletePacRules(
+  domains: string[],
+): Promise<[number, StudioConfig]> {
+  if (!isTauri()) {
+    const targets = new Set(domains.map((d) => d.trim().toLowerCase()))
+    const before = previewState.config.pacRules.length
+    const next = previewState.config.pacRules.filter(
+      (r) => !targets.has(r.domain.trim().toLowerCase()),
+    )
+    previewState = { ...previewState, config: { ...previewState.config, pacRules: next } }
+    return [before - next.length, previewState.config]
+  }
+  return invoke<[number, StudioConfig]>('batch_delete_pac_rules', { domains })
+}
+
+export async function deletePacRule(ruleId: string): Promise<StudioConfig> {
+  if (!isTauri()) {
+    previewState = {
+      ...previewState,
+      config: {
+        ...previewState.config,
+        pacRules: previewState.config.pacRules.filter((r) => r.id !== ruleId),
+      },
+    }
+    return previewState.config
+  }
+  return invoke<StudioConfig>('delete_pac_rule', { ruleId })
+}
+
+export async function getPacScript(): Promise<string> {
+  if (!isTauri()) {
+    const rules = previewState.config.pacRules
+      .map((r) => {
+        const line = previewState.config.lines.find((l) => l.id === r.lineId)
+        return line
+          ? `  if (host === '${r.domain}' || dnsDomainIs(host, '.${r.domain}')) return 'PROXY 127.0.0.1:${line.localPort}';`
+          : ''
+      })
+      .filter(Boolean)
+      .join('\n')
+    return `function FindProxyForURL(url, host) {\n${rules}\n  return 'DIRECT';\n}\n`
+  }
+  return invoke<string>('get_pac_script')
+}
+
+export async function writeProjectEnv(
+  projectDir: string,
+  lineId: string,
+): Promise<string> {
+  if (!isTauri()) return `${projectDir}\\.anchor-ip.yaml`
+  return invoke<string>('write_project_env', { projectDir, lineId })
+}
+
+export async function probeAdhocProxy(
+  rawProxy: string,
+  chainMode: ChainMode,
+): Promise<ProbeReport> {
+  if (!isTauri()) return previewState.probes.demo_us
+  return invoke<ProbeReport>('probe_adhoc_proxy', { rawProxy, chainMode })
+}
+
+export async function testAlertWebhook(alertsCfg: AlertSettings): Promise<string> {
+  if (!isTauri()) return '预览模式：测试通知已发送（飞书/钉钉/企业微信 Webhook）'
+  return invoke<string>('test_alert_webhook', { alertsCfg })
+}
+
+export async function exportBackupBundle(passphrase: string): Promise<string> {
+  if (!isTauri()) {
+    return JSON.stringify({ format: 'anchorip-studio-backup', version: 1, preview: true, note: passphrase.length }, null, 2)
+  }
+  return invoke<string>('export_backup_bundle', { passphrase })
+}
+
+export async function importBackupBundle(bundleJson: string, passphrase: string): Promise<StudioConfig> {
+  if (!isTauri()) return previewState.config
+  return invoke<StudioConfig>('import_backup_bundle', { bundleJson, passphrase })
+}
+
+export async function generateDiagnosticReport(): Promise<string> {
+  if (!isTauri()) {
+    return JSON.stringify(
+      {
+        app: 'AnchorIP Studio',
+        version: '1.0.0',
+        privacyNote: 'Redacted: zero passwords, tokens, webhook URLs, or full IPs included.',
+        lines: previewState.config.lines.length,
+        workspaces: previewState.config.workspaces.length,
+      },
+      null,
+      2,
+    )
+  }
+  return invoke<string>('generate_diagnostic_report')
+}
+
+export async function upsertAppRoute(
+  route: AppRouteBinding,
+): Promise<[StudioConfig, AppRouterStatus]> {
+  if (!isTauri()) {
+    const next = { ...route, id: route.id || `app_${Date.now().toString(36)}` }
+    const routes = [...previewState.config.appRoutes]
+    const idx = routes.findIndex((r) => r.id === next.id)
+    if (idx >= 0) routes[idx] = next
+    else routes.push(next)
+    previewState = {
+      ...previewState,
+      config: { ...previewState.config, appRoutes: routes },
+      appRouterStatus: {
+        addonInstalled: false,
+        addonDir: '%APPDATA%\\AnchorIPStudio\\addons\\proxifyre',
+        configPath: '%APPDATA%\\AnchorIPStudio\\addons\\proxifyre\\app-config.json',
+        activeRules: routes.filter((r) => r.enabled).length,
+      },
+    }
+    return [previewState.config, previewState.appRouterStatus!]
+  }
+  return invoke<[StudioConfig, AppRouterStatus]>('upsert_app_route', { route })
+}
+
+export async function deleteAppRoute(
+  routeId: string,
+): Promise<[StudioConfig, AppRouterStatus]> {
+  if (!isTauri()) {
+    const routes = previewState.config.appRoutes.filter((r) => r.id !== routeId)
+    previewState = {
+      ...previewState,
+      config: { ...previewState.config, appRoutes: routes },
+    }
+    return [previewState.config, previewState.appRouterStatus!]
+  }
+  return invoke<[StudioConfig, AppRouterStatus]>('delete_app_route', { routeId })
+}
+
+function previewSiteProbesForSuite(suite: string, customUrls: string[]): SiteCheckResult[] {
+  const now = new Date().toISOString()
+  const sets: Record<string, SiteCheckResult[]> = {
+    ai: [
+      { id: 'claude', name: 'Claude', url: 'https://claude.ai/', category: 'ai', status: 'reachable', httpStatus: 200, latencyMs: 182, detail: 'HTTP 200 · 可直通', checkedAt: now },
+      { id: 'anthropic-api', name: 'Anthropic API', url: 'https://api.anthropic.com/', category: 'ai', status: 'reachable', httpStatus: 404, latencyMs: 146, detail: 'HTTP 404 · API 网关直通', checkedAt: now },
+      { id: 'chatgpt', name: 'ChatGPT', url: 'https://chatgpt.com/', category: 'ai', status: 'reachable', httpStatus: 200, latencyMs: 204, detail: 'HTTP 200 · 可直通', checkedAt: now },
+      { id: 'openai-api', name: 'OpenAI API', url: 'https://api.openai.com/', category: 'ai', status: 'reachable', httpStatus: 401, latencyMs: 162, detail: 'HTTP 401 · API 网关直通', checkedAt: now },
+      { id: 'gemini', name: 'Gemini', url: 'https://gemini.google.com/', category: 'ai', status: 'reachable', httpStatus: 200, latencyMs: 158, detail: 'HTTP 200 · 可直通', checkedAt: now },
+    ],
+    ecommerce: [
+      { id: 'amazon', name: 'Amazon Seller', url: 'https://sellercentral.amazon.com/', category: 'ecommerce', status: 'reachable', httpStatus: 200, latencyMs: 245, detail: 'HTTP 200 · 可直通', checkedAt: now },
+      { id: 'tiktok-shop', name: 'TikTok Shop', url: 'https://seller-us.tiktok.com/', category: 'ecommerce', status: 'reachable', httpStatus: 200, latencyMs: 230, detail: 'HTTP 200 · 可直通', checkedAt: now },
+      { id: 'shopify', name: 'Shopify', url: 'https://www.shopify.com/', category: 'ecommerce', status: 'reachable', httpStatus: 200, latencyMs: 194, detail: 'HTTP 200 · 可直通', checkedAt: now },
+      { id: 'ebay', name: 'eBay', url: 'https://www.ebay.com/', category: 'ecommerce', status: 'reachable', httpStatus: 200, latencyMs: 268, detail: 'HTTP 200 · 可直通', checkedAt: now },
+    ],
+    finance: [
+      { id: 'stripe', name: 'Stripe', url: 'https://stripe.com/', category: 'finance', status: 'reachable', httpStatus: 200, latencyMs: 171, detail: 'HTTP 200 · 可直通', checkedAt: now },
+      { id: 'paypal', name: 'PayPal', url: 'https://www.paypal.com/', category: 'finance', status: 'reachable', httpStatus: 200, latencyMs: 218, detail: 'HTTP 200 · 可直通', checkedAt: now },
+      { id: 'wise', name: 'Wise', url: 'https://wise.com/', category: 'finance', status: 'reachable', httpStatus: 200, latencyMs: 205, detail: 'HTTP 200 · 可直通', checkedAt: now },
+    ],
+  }
+  const base =
+    sets[suite] ?? [
+      sets.ai[0],
+      sets.ai[2],
+      sets.ai[4],
+      sets.ecommerce[0],
+      sets.ecommerce[1],
+      sets.finance[0],
+    ]
+  const extras: SiteCheckResult[] = customUrls
+    .map((u) => u.trim())
+    .filter(Boolean)
+    .map((u) => {
+      const host = u.replace(/^https?:\/\//i, '').split('/')[0]
+      return {
+        id: `custom_${host}`,
+        name: host,
+        url: /^https?:\/\//i.test(u) ? u : `https://${u}`,
+        category: 'custom',
+        status: 'reachable',
+        httpStatus: 200,
+        latencyMs: 195,
+        detail: 'HTTP 200 · 可直通',
+        checkedAt: now,
+      }
+    })
+  return [...base, ...extras]
+}
+
+let previewState: DashboardState = {
+  config: {
+    version: 1,
+    language: 'zh',
+    theme: 'light',
+    guardEnabled: true,
+    guardIntervalSecs: 300,
+    minimizeToTray: true,
+    launchAtLogin: true,
+    startMinimized: false,
+    reprobeOnWake: true,
+    telemetryEnabled: true,
+    bypassHeavyDomains: true,
+    bypassDomains: ['cdn.steamstatic.com'],
+    proxycheckApiKey: null,
+    ipqsApiKey: null,
+    upstream: {
+      autoDetect: true,
+      primary: { protocol: 'http', host: '127.0.0.1', port: 7897 },
+      backup: null,
+      alertOnRegionChange: true,
+      expectedCountryCode: 'JP',
+    },
+    alerts: {
+      enabled: false,
+      channel: 'feishu',
+      webhookUrl: '',
+      onLockPause: true,
+      onUpstreamDown: true,
+      onUpstreamDrift: true,
+      onExpirySoon: true,
+    },
+    lines: [
+      {
+        id: 'demo_us',
+        name: '美国洛杉矶住宅 01',
+        regionTag: 'US',
+        localPort: 18101,
+        enabled: true,
+        chainMode: 'upstreamChain',
+        exit: { protocol: 'socks5', host: '203.0.113.18', port: 12321, username: 'demo', password: '***' },
+        lanShare: false,
+        lanUsername: null,
+        lanPassword: null,
+        protectionMode: 'exactIpLock',
+        lockedIp: '203.0.113.18',
+        lockedCountryCode: 'US',
+        providerName: 'IPDeep',
+        expiresAt: '2027-01-15',
+        monthlyCostUsd: 3.5,
+        dailyTrafficLimitMb: 2048,
+        pauseOnTrafficLimit: true,
+        note: 'Claude Code & US Chrome',
+      },
+      {
+        id: 'demo_jp',
+        name: '日本东京住宅 02',
+        regionTag: 'JP',
+        localPort: 18102,
+        enabled: true,
+        chainMode: 'upstreamChain',
+        exit: { protocol: 'socks5', host: '198.51.100.42', port: 12322, username: 'demo', password: '***' },
+        lanShare: false,
+        lanUsername: null,
+        lanPassword: null,
+        protectionMode: 'regionLock',
+        lockedIp: '198.51.100.42',
+        lockedCountryCode: 'JP',
+        providerName: 'Cliproxy',
+        expiresAt: '2027-01-03',
+        monthlyCostUsd: 2.2,
+        note: '日本店铺工作空间',
+      },
+    ],
+    workspaces: [
+      {
+        id: 'ws_claude_web',
+        name: 'Claude 网页工作空间',
+        kind: 'browser',
+        lineId: 'demo_us',
+        presetId: 'claude-web',
+        category: 'ai',
+        browser: 'chrome',
+        startupUrls: ['https://claude.ai'],
+        preflightCheck: true,
+        blockWebrtcLeak: true,
+        alignTimezoneLang: true,
+        cdpEnabled: true,
+        cdpPort: 9222,
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: 'ws_claude',
+        name: 'Claude Code 终端',
+        kind: 'terminal',
+        lineId: 'demo_us',
+        presetId: 'claude-code',
+        category: 'ai',
+        startupUrls: [],
+        projectDir: 'D:\\Projects',
+        preflightCheck: true,
+        blockWebrtcLeak: true,
+        alignTimezoneLang: false,
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: 'ws_tiktok',
+        name: 'TikTok Shop 美区小店 01（独立防关联环境）',
+        kind: 'browser',
+        lineId: 'demo_jp',
+        presetId: 'tiktok',
+        category: 'ecommerce',
+        browser: 'chrome',
+        startupUrls: ['https://seller.tiktok.com'],
+        preflightCheck: true,
+        blockWebrtcLeak: true,
+        alignTimezoneLang: true,
+        cdpEnabled: true,
+        cdpPort: 9222,
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: 'ws_amazon',
+        name: 'Amazon 北美卖家中心主力号',
+        kind: 'browser',
+        lineId: 'demo_us',
+        presetId: 'amazon',
+        category: 'ecommerce',
+        browser: 'chrome',
+        startupUrls: ['https://sellercentral.amazon.com'],
+        preflightCheck: true,
+        blockWebrtcLeak: true,
+        alignTimezoneLang: true,
+        cdpEnabled: true,
+        cdpPort: 9222,
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: 'ws_stripe',
+        name: 'Stripe & PayPal 财务结算专用窗口',
+        kind: 'browser',
+        lineId: 'demo_us',
+        presetId: 'stripe',
+        category: 'finance',
+        browser: 'edge',
+        startupUrls: ['https://dashboard.stripe.com'],
+        preflightCheck: true,
+        blockWebrtcLeak: true,
+        alignTimezoneLang: true,
+        cdpEnabled: true,
+        cdpPort: 9222,
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: 'ws_gemini',
+        name: 'Gemini AI Studio 独立研发环境',
+        kind: 'browser',
+        lineId: 'demo_us',
+        presetId: 'gemini',
+        category: 'ai',
+        browser: 'chrome',
+        startupUrls: ['https://aistudio.google.com'],
+        preflightCheck: true,
+        blockWebrtcLeak: true,
+        alignTimezoneLang: true,
+        cdpEnabled: true,
+        cdpPort: 9222,
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: 'ws_x_ops',
+        name: 'X / Twitter 品牌运营矩阵 02',
+        kind: 'browser',
+        lineId: 'demo_jp',
+        presetId: 'x',
+        category: 'social',
+        browser: 'chrome',
+        startupUrls: ['https://x.com'],
+        preflightCheck: true,
+        blockWebrtcLeak: true,
+        alignTimezoneLang: true,
+        cdpEnabled: true,
+        cdpPort: 9222,
+        createdAt: new Date().toISOString(),
+      },
+    ],
+    pacRules: [
+      { id: 'pac_1', domain: 'chatgpt.com', lineId: 'demo_us', enabled: true, note: 'ChatGPT' },
+      { id: 'pac_2', domain: 'claude.ai', lineId: 'demo_us', enabled: true, note: 'Claude' },
+    ],
+    appRoutes: [
+      { id: 'app_1', appName: 'Telegram Desktop', executableName: 'Telegram.exe', lineId: 'demo_jp', includeChildren: true, enabled: true },
+    ],
+    localApiPort: 18199,
+    apiToken: 'ast_preview_token',
+  },
+  snapshots: [
+    {
+      lineId: 'demo_us',
+      lineName: '美国洛杉矶住宅 01',
+      localPort: 18101,
+      listening: true,
+      gateState: 'active',
+      activeConnections: 3,
+      totalConnections: 42,
+      blockedConnections: 0,
+      bytesUp: 1_240_000,
+      bytesDown: 18_500_000,
+      activeUpstream: 'primary:http://127.0.0.1:7897',
+    },
+    {
+      lineId: 'demo_jp',
+      lineName: '日本东京住宅 02',
+      localPort: 18102,
+      listening: true,
+      gateState: 'active',
+      activeConnections: 1,
+      totalConnections: 11,
+      blockedConnections: 0,
+      bytesUp: 310_000,
+      bytesDown: 4_120_000,
+      activeUpstream: 'primary:http://127.0.0.1:7897',
+    },
+  ],
+  upstreamHealth: {
+    detectedOsProxy: {
+      enabled: true,
+      endpoint: { protocol: 'http', host: '127.0.0.1', port: 7897 },
+      raw: '127.0.0.1:7897',
+      source: 'windows-registry-readonly',
+    },
+    effectivePrimary: { protocol: 'http', host: '127.0.0.1', port: 7897 },
+    activeSlot: 'primary',
+    reachable: true,
+    exitIp: '192.0.2.77',
+    country: 'Japan',
+    countryCode: 'JP',
+    city: 'Tokyo',
+    latencyMs: 64,
+    regionDrifted: false,
+    checkedAt: new Date().toISOString(),
+  },
+  probes: {
+    demo_us: {
+      lineId: 'demo_us',
+      ok: true,
+      exitIp: '203.0.113.18',
+      secondaryIp: '203.0.113.18',
+      dualSourceMatch: true,
+      latencyMs: 178,
+      country: 'United States',
+      countryCode: 'US',
+      city: 'Los Angeles',
+      timezone: 'America/Los_Angeles',
+      asn: 'AS214483',
+      asnType: 'isp',
+      org: 'FiberPower LLC',
+      companyType: 'isp',
+      isDualIsp: true,
+      isDatacenter: false,
+      isProxy: false,
+      isVpn: false,
+      isTor: false,
+      isAbuser: false,
+      degradedRiskSignals: false,
+      score: 100,
+      grade: 'A+',
+      verdict: '纯净静态住宅出口',
+      intelProvider: 'api.ipapi.is',
+      fraudScore: 4,
+      secondaryIntelSource: 'ProxyCheck.io',
+      lockTriggered: false,
+      probedAt: new Date().toISOString(),
+    },
+    demo_jp: {
+      lineId: 'demo_jp',
+      ok: true,
+      exitIp: '198.51.100.42',
+      secondaryIp: '198.51.100.42',
+      dualSourceMatch: true,
+      latencyMs: 92,
+      country: 'Japan',
+      countryCode: 'JP',
+      city: 'Tokyo',
+      timezone: 'Asia/Tokyo',
+      asn: 'AS4713',
+      asnType: 'isp',
+      org: 'NTT Communications',
+      companyType: 'isp',
+      isDualIsp: true,
+      isDatacenter: false,
+      isProxy: false,
+      isVpn: false,
+      isTor: false,
+      isAbuser: false,
+      degradedRiskSignals: false,
+      score: 100,
+      grade: 'A+',
+      verdict: '纯净静态住宅出口',
+      intelProvider: 'api.ipapi.is',
+      fraudScore: 4,
+      secondaryIntelSource: 'ProxyCheck.io',
+      lockTriggered: false,
+      probedAt: new Date().toISOString(),
+    },
+  },
+  siteProbes: {
+    demo_us: [
+      { id: 'claude', name: 'Claude', url: 'https://claude.ai/', category: 'ai', status: 'reachable', httpStatus: 200, latencyMs: 176, detail: 'HTTP 200 · 可直通', checkedAt: new Date().toISOString() },
+      { id: 'chatgpt', name: 'ChatGPT', url: 'https://chatgpt.com/', category: 'ai', status: 'reachable', httpStatus: 200, latencyMs: 198, detail: 'HTTP 200 · 可直通', checkedAt: new Date().toISOString() },
+      { id: 'gemini', name: 'Gemini', url: 'https://gemini.google.com/', category: 'ai', status: 'reachable', httpStatus: 200, latencyMs: 152, detail: 'HTTP 200 · 可直通', checkedAt: new Date().toISOString() },
+      { id: 'amazon', name: 'Amazon Seller', url: 'https://sellercentral.amazon.com/', category: 'ecommerce', status: 'reachable', httpStatus: 200, latencyMs: 238, detail: 'HTTP 200 · 可直通', checkedAt: new Date().toISOString() },
+      { id: 'tiktok-shop', name: 'TikTok Shop', url: 'https://seller-us.tiktok.com/', category: 'ecommerce', status: 'reachable', httpStatus: 200, latencyMs: 224, detail: 'HTTP 200 · 可直通', checkedAt: new Date().toISOString() },
+      { id: 'stripe', name: 'Stripe', url: 'https://stripe.com/', category: 'finance', status: 'reachable', httpStatus: 200, latencyMs: 165, detail: 'HTTP 200 · 可直通', checkedAt: new Date().toISOString() },
+    ],
+  },
+  healthSummaries: {
+    demo_us: {
+      lineId: 'demo_us',
+      h24: { sampleCount: 120, okCount: 120, uptimePct: 100, avgLatencyMs: 176, incidentCount: 0, driftCount: 0, longestOutageSecs: 0, observedSecs: 36000 },
+      d7: { sampleCount: 840, okCount: 836, uptimePct: 99.5, avgLatencyMs: 182, incidentCount: 1, driftCount: 0, longestOutageSecs: 300, observedSecs: 252000 },
+      d30: { sampleCount: 1920, okCount: 1906, uptimePct: 99.3, avgLatencyMs: 185, incidentCount: 2, driftCount: 0, longestOutageSecs: 600, observedSecs: 576000 },
+      consecutiveFailures: 0,
+      lastSampleAt: new Date().toISOString(),
+    },
+    demo_jp: {
+      lineId: 'demo_jp',
+      h24: { sampleCount: 120, okCount: 119, uptimePct: 99.2, avgLatencyMs: 91, incidentCount: 0, driftCount: 0, longestOutageSecs: 0, observedSecs: 36000 },
+      d7: { sampleCount: 840, okCount: 835, uptimePct: 99.4, avgLatencyMs: 95, incidentCount: 1, driftCount: 0, longestOutageSecs: 300, observedSecs: 252000 },
+      d30: { sampleCount: 1800, okCount: 1788, uptimePct: 99.3, avgLatencyMs: 96, incidentCount: 2, driftCount: 1, longestOutageSecs: 300, observedSecs: 540000 },
+      consecutiveFailures: 0,
+      lastSampleAt: new Date().toISOString(),
+    },
+  },
+  workspaceRuntime: {
+    ws_claude_web: {
+      workspaceId: 'ws_claude_web',
+      profileExists: true,
+      profileSizeBytes: 24_800_000,
+      profileDir: '%APPDATA%\\AnchorIPStudio\\browser-profiles\\ws_claude_web',
+      effectiveTimezone: 'America/Los_Angeles',
+      effectiveLang: 'en-US',
+    },
+    ws_claude: {
+      workspaceId: 'ws_claude',
+      profileExists: false,
+      profileSizeBytes: 0,
+      profileDir: null,
+      effectiveTimezone: null,
+      effectiveLang: null,
+    },
+    ws_tiktok: {
+      workspaceId: 'ws_tiktok',
+      profileExists: true,
+      profileSizeBytes: 18_300_000,
+      profileDir: '%APPDATA%\\AnchorIPStudio\\browser-profiles\\ws_tiktok',
+      effectiveTimezone: 'Asia/Tokyo',
+      effectiveLang: 'ja-JP',
+    },
+  },
+  appRouterStatus: {
+    addonInstalled: false,
+    addonDir: '%APPDATA%\\AnchorIPStudio\\addons\\proxifyre',
+    configPath: '%APPDATA%\\AnchorIPStudio\\addons\\proxifyre\\app-config.json',
+    activeRules: 1,
+  },
+  lanIp: '192.168.1.108',
+  runtimePaths: {
+    mcpServerPath: 'packages/anchorip-studio-mcp/bin/mcp-server.mjs',
+    cliBinPath: 'packages/anchorip-cli/bin/anchor.mjs',
+    secretStorageMode: 'windows-dpapi',
+  },
+  events: [
+    {
+      id: 'ev1',
+      ts: new Date().toISOString(),
+      lineId: 'demo_us',
+      lineName: '美国洛杉矶住宅 01',
+      kind: 'verified',
+      severity: 'ok',
+      message: '双源核验通过 · 203.0.113.18 (A+ 纯净静态住宅)',
+    },
+  ],
+  connections: [
+    {
+      id: 'c1',
+      lineId: 'demo_us',
+      lineName: '美国洛杉矶住宅 01',
+      targetHost: 'api.anthropic.com',
+      targetPort: 443,
+      inboundProtocol: 'https-connect',
+      clientPid: 14220,
+      clientProcess: 'node.exe',
+      bytesUp: 42_100,
+      bytesDown: 312_000,
+      startedAt: new Date(Date.now() - 8_000).toISOString(),
+      active: true,
+      viaUpstream: 'primary:http://127.0.0.1:7897',
+    },
+    {
+      id: 'c2',
+      lineId: 'demo_us',
+      lineName: '美国洛杉矶住宅 01',
+      targetHost: 'chatgpt.com',
+      targetPort: 443,
+      inboundProtocol: 'https-connect',
+      clientPid: 9812,
+      clientProcess: 'chrome.exe',
+      bytesUp: 18_400,
+      bytesDown: 194_200,
+      startedAt: new Date(Date.now() - 19_000).toISOString(),
+      active: true,
+      viaUpstream: 'primary:http://127.0.0.1:7897',
+    },
+    {
+      id: 'c3',
+      lineId: 'demo_jp',
+      lineName: '日本东京住宅 02',
+      targetHost: 'seller-us.tiktok.com',
+      targetPort: 443,
+      inboundProtocol: 'socks5',
+      clientPid: 18412,
+      clientProcess: 'AdsPower.exe',
+      bytesUp: 64_200,
+      bytesDown: 842_000,
+      startedAt: new Date(Date.now() - 34_000).toISOString(),
+      active: true,
+      viaUpstream: 'primary:http://127.0.0.1:7897',
+    },
+    {
+      id: 'c4',
+      lineId: 'demo_us',
+      lineName: '美国洛杉矶住宅 01',
+      targetHost: 'generativelanguage.googleapis.com',
+      targetPort: 443,
+      inboundProtocol: 'https-connect',
+      clientPid: 16204,
+      clientProcess: 'Cursor.exe',
+      bytesUp: 95_800,
+      bytesDown: 1_240_000,
+      startedAt: new Date(Date.now() - 55_000).toISOString(),
+      closedAt: new Date(Date.now() - 12_000).toISOString(),
+      active: false,
+      viaUpstream: 'primary:http://127.0.0.1:7897',
+    },
+    {
+      id: 'c5',
+      lineId: 'demo_us',
+      lineName: '美国洛杉矶住宅 01',
+      targetHost: 'sellercentral-europe.amazon.com',
+      targetPort: 443,
+      inboundProtocol: 'https-connect',
+      clientPid: 9812,
+      clientProcess: 'chrome.exe',
+      bytesUp: 31_500,
+      bytesDown: 418_600,
+      startedAt: new Date(Date.now() - 88_000).toISOString(),
+      closedAt: new Date(Date.now() - 40_000).toISOString(),
+      active: false,
+      viaUpstream: 'primary:http://127.0.0.1:7897',
+    },
+    {
+      id: 'c6',
+      lineId: 'demo_us',
+      lineName: '美国洛杉矶住宅 01',
+      targetHost: 'dashboard.stripe.com',
+      targetPort: 443,
+      inboundProtocol: 'https-connect',
+      clientPid: 11208,
+      clientProcess: 'msedge.exe',
+      bytesUp: 14_200,
+      bytesDown: 128_900,
+      startedAt: new Date(Date.now() - 125_000).toISOString(),
+      closedAt: new Date(Date.now() - 95_000).toISOString(),
+      active: false,
+      viaUpstream: 'primary:http://127.0.0.1:7897',
+    },
+    {
+      id: 'c7',
+      lineId: 'demo_jp',
+      lineName: '日本东京住宅 02',
+      targetHost: 'api.telegram.org',
+      targetPort: 443,
+      inboundProtocol: 'socks5',
+      clientPid: 7340,
+      clientProcess: 'Telegram.exe',
+      bytesUp: 9_800,
+      bytesDown: 56_400,
+      startedAt: new Date(Date.now() - 170_000).toISOString(),
+      closedAt: new Date(Date.now() - 140_000).toISOString(),
+      active: false,
+      viaUpstream: 'primary:http://127.0.0.1:7897',
+    },
+    {
+      id: 'c8',
+      lineId: 'demo_us',
+      lineName: '美国洛杉矶住宅 01',
+      targetHost: 'claude.ai',
+      targetPort: 443,
+      inboundProtocol: 'https-connect',
+      clientPid: 9812,
+      clientProcess: 'chrome.exe',
+      bytesUp: 22_400,
+      bytesDown: 389_100,
+      startedAt: new Date(Date.now() - 210_000).toISOString(),
+      closedAt: new Date(Date.now() - 180_000).toISOString(),
+      active: false,
+      viaUpstream: 'primary:http://127.0.0.1:7897',
+    },
+    {
+      id: 'c9',
+      lineId: 'demo_jp',
+      lineName: '日本东京住宅 02',
+      targetHost: 'x.com',
+      targetPort: 443,
+      inboundProtocol: 'https-connect',
+      clientPid: 18412,
+      clientProcess: 'AdsPower.exe',
+      bytesUp: 16_300,
+      bytesDown: 274_500,
+      startedAt: new Date(Date.now() - 260_000).toISOString(),
+      closedAt: new Date(Date.now() - 225_000).toISOString(),
+      active: false,
+      viaUpstream: 'primary:http://127.0.0.1:7897',
+    },
+    {
+      id: 'c10',
+      lineId: 'demo_jp',
+      lineName: '日本东京住宅 02',
+      targetHost: '(blocked-by-lock)',
+      targetPort: 0,
+      inboundProtocol: 'blocked',
+      clientPid: 9812,
+      clientProcess: 'chrome.exe',
+      bytesUp: 0,
+      bytesDown: 0,
+      startedAt: new Date(Date.now() - 320_000).toISOString(),
+      closedAt: new Date(Date.now() - 320_000).toISOString(),
+      active: false,
+      error: '历史演练：检测到 IP 跨区漂移，已物理阻断连接防漏真实 IP',
+    },
+  ],
+  browsers: [
+    { kind: 'chrome', name: 'Google Chrome', executable: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe' },
+    { kind: 'edge', name: 'Microsoft Edge', executable: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe' },
+  ],
+  starPrompt: {
+    shouldShow: true,
+    enabled: true,
+    repoUrl: 'https://github.com/caseyjie-create/anchorip-studio',
+    activeUsageSecs: 7560,
+    minActiveSecs: 7200,
+    intervalDays: 10,
+  },
+  dailyTrafficBytes: {
+    demo_us: 19_740_000,
+    demo_jp: 4_430_000,
+  },
+}

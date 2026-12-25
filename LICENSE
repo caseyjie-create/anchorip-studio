@@ -1,0 +1,26 @@
+# AnchorIP Studio Source-Available Noncommercial License
+
+Copyright (c) 2026 AnchorIP Project Contributors. All rights reserved.
+
+AnchorIP Studio is made source-available for transparency, security auditing, personal use, and internal noncommercial research under the **PolyForm Noncommercial License 1.0.0** (<https://polyformproject.org/licenses/noncommercial/1.0.0/>), subject to the additional brand, cloud-service, and partner-directory terms below.
+
+## 1. Permitted Noncommercial Use
+
+- Individuals, researchers, and developers may inspect, audit, build from source, and use official releases of AnchorIP Studio free of charge for personal or noncommercial purposes.
+- Security audits, bug reports, and pull requests back to the official repository are explicitly encouraged.
+
+## 2. Prohibited Commercial Redistribution & Affiliate Replacement
+
+Without prior written authorization from the AnchorIP copyright holders, you may **NOT**:
+
+1. **Commercially Redistribute or Resell**: Sell, lease, bundle into paid offerings, or commercially distribute compiled binaries or installers derived from this repository.
+2. **Hijack or Replace Partner Directories**: Distribute modified builds, forks, or installers that alter, replace, intercept, or inject commercial partner links, referral codes, promotional banners, or remote catalog endpoints (`resources.json` / `/go/*`) for direct or indirect commercial gain (including affiliate commissions, sponsorships, paid traffic routing, or lead generation).
+3. **Unauthorized Cloud API Usage**: Direct modified or third-party builds against `api.anchor-ip.cc` risk-intelligence, catalog, or telemetry endpoints without official build attestation.
+
+## 3. Trademark & Brand Separation
+
+This license grants **no rights** to use the names `AnchorIP`, `AnchorIP Studio`, `anchor-ip.cc`, or official product icons and visual branding. Any permitted noncommercial fork distributed outside the official repository must remove all AnchorIP names, logos, and `anchor-ip.cc` service endpoints in accordance with `TRADEMARK.md`.
+
+## 4. Disclaimer
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT.

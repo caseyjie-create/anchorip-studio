@@ -1,0 +1,15 @@
+{
+  "name": "anchorip-studio-mcp",
+  "version": "1.0.0",
+  "description": "Local read-only MCP server for AnchorIP Studio — lets Claude Code, Cursor, and Codex inspect fixed residential IP lines, verify exit purity, and diagnose PAC routing without accessing proxy credentials.",
+  "type": "module",
+  "bin": {
+    "anchorip-studio-mcp": "./bin/mcp-server.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/mcp.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
