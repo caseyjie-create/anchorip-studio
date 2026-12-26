@@ -1,3 +1,4 @@
+use crate::domain_guard::DomainGuardPolicies;
 use crate::protocol::handle_inbound_client;
 use crate::types::{
     ConnectionRecord, LineGateState, LineRuntimeSnapshot, LineSpec, UpstreamConfig,
@@ -31,11 +32,18 @@ pub struct LineRuntime {
     pub last_error: RwLock<Option<String>>,
     /// Cancelled on pause to terminate every active tunnel in microseconds.
     pub tunnel_cancel: RwLock<CancellationToken>,
+    /// Shared hot-reloaded domain guard policies (kept outside `LineSpec` so updating rules
+    /// never restarts the TCP listener or drops active tunnels).
+    pub domain_guard: Arc<RwLock<DomainGuardPolicies>>,
     connections: Arc<RwLock<VecDeque<ConnectionRecord>>>,
 }
 
 impl LineRuntime {
-    fn new(spec: &LineSpec, connections: Arc<RwLock<VecDeque<ConnectionRecord>>>) -> Self {
+    fn new(
+        spec: &LineSpec,
+        connections: Arc<RwLock<VecDeque<ConnectionRecord>>>,
+        domain_guard: Arc<RwLock<DomainGuardPolicies>>,
+    ) -> Self {
         Self {
             line_id: spec.id.clone(),
             line_name: RwLock::new(spec.name.clone()),
@@ -51,6 +59,7 @@ impl LineRuntime {
             active_upstream: RwLock::new(None),
             last_error: RwLock::new(None),
             tunnel_cancel: RwLock::new(CancellationToken::new()),
+            domain_guard,
             connections,
         }
     }
@@ -60,7 +69,7 @@ impl LineRuntime {
         spec: &LineSpec,
         connections: Arc<RwLock<VecDeque<ConnectionRecord>>>,
     ) -> Self {
-        Self::new(spec, connections)
+        Self::new(spec, connections, Arc::new(RwLock::new(DomainGuardPolicies::default())))
     }
 
     pub fn gate_state(&self) -> LineGateState {
@@ -89,6 +98,34 @@ impl LineRuntime {
             target_host: "(blocked-by-lock)".to_owned(),
             target_port: 0,
             inbound_protocol: "blocked".to_owned(),
+            client_pid,
+            client_process,
+            bytes_up: 0,
+            bytes_down: 0,
+            started_at: Utc::now(),
+            closed_at: Some(Utc::now()),
+            active: false,
+            via_upstream: None,
+            error: Some(reason),
+        });
+    }
+
+    pub fn record_guard_blocked(
+        &self,
+        spec: &LineSpec,
+        target_host: String,
+        target_port: u16,
+        client_pid: Option<u32>,
+        client_process: Option<String>,
+        reason: String,
+    ) {
+        self.push_connection(ConnectionRecord {
+            id: Uuid::new_v4().to_string(),
+            line_id: spec.id.clone(),
+            line_name: spec.name.clone(),
+            target_host,
+            target_port,
+            inbound_protocol: "guard-blocked".to_owned(),
             client_pid,
             client_process,
             bytes_up: 0,
@@ -148,6 +185,7 @@ struct RunningLine {
 
 pub struct GatewayManager {
     upstream: Arc<RwLock<UpstreamConfig>>,
+    domain_guard: Arc<RwLock<DomainGuardPolicies>>,
     lines: RwLock<HashMap<String, RunningLine>>,
     connections: Arc<RwLock<VecDeque<ConnectionRecord>>>,
     persisted_pauses: RwLock<HashMap<String, (LineGateState, String)>>,
@@ -163,6 +201,7 @@ impl GatewayManager {
     pub fn new() -> Self {
         Self {
             upstream: Arc::new(RwLock::new(UpstreamConfig::default())),
+            domain_guard: Arc::new(RwLock::new(DomainGuardPolicies::default())),
             lines: RwLock::new(HashMap::new()),
             connections: Arc::new(RwLock::new(VecDeque::with_capacity(MAX_RECENT_CONNECTIONS))),
             persisted_pauses: RwLock::new(HashMap::new()),
@@ -175,6 +214,26 @@ impl GatewayManager {
 
     pub fn upstream(&self) -> UpstreamConfig {
         self.upstream.read().clone()
+    }
+
+    /// Hot-updates per-line domain guard policies without restarting TCP listeners or dropping active tunnels.
+    pub fn set_domain_guard(&self, policies: DomainGuardPolicies) {
+        *self.domain_guard.write() = policies;
+    }
+
+    pub fn domain_guard(&self) -> DomainGuardPolicies {
+        self.domain_guard.read().clone()
+    }
+
+    pub fn has_active_domain_guard(&self, line_id: &str) -> bool {
+        self.domain_guard.read().is_active_for_line(line_id)
+    }
+
+    pub fn domain_guard_blocks(&self, line_id: &str, target_host: &str) -> bool {
+        matches!(
+            self.domain_guard.read().evaluate(line_id, target_host),
+            crate::domain_guard::DomainGuardDecision::Block { .. }
+        )
     }
 
     /// Reconciles active listeners against the desired `LineSpec` list.
@@ -231,11 +290,11 @@ impl GatewayManager {
             .await
             .with_context(|| format!("无法监听端口 {bind_host}:{}", spec.local_port))?;
 
-        let runtime = Arc::new(LineRuntime::new(&spec, Arc::clone(&self.connections)));
-        if let Some((state, reason)) = self.persisted_pauses.read().get(&spec.id).cloned() {
-            runtime.gate.store(state.as_u8(), Ordering::Release);
-            *runtime.pause_reason.write() = Some(reason);
-        }
+        let runtime = Arc::new(LineRuntime::new(
+            &spec,
+            Arc::clone(&self.connections),
+            Arc::clone(&self.domain_guard),
+        ));
         runtime.listening.store(true, Ordering::Relaxed);
 
         let listener_cancel = CancellationToken::new();
@@ -273,6 +332,14 @@ impl GatewayManager {
             rt.listening.store(false, Ordering::Relaxed);
         });
 
+        // Hold `persisted_pauses` read lock across initial gate hydration and map insertion
+        // (strictly maintaining `persisted_pauses -> lines` lock order) so concurrent `pause_line`
+        // calls can never slip into a window between reading persisted state and registering the line.
+        let persisted_guard = self.persisted_pauses.read();
+        if let Some((state, reason)) = persisted_guard.get(&spec.id).cloned() {
+            runtime.gate.store(state.as_u8(), Ordering::Release);
+            *runtime.pause_reason.write() = Some(reason);
+        }
         self.lines.write().insert(
             spec.id.clone(),
             RunningLine {
@@ -282,14 +349,14 @@ impl GatewayManager {
                 task,
             },
         );
+        drop(persisted_guard);
         Ok(())
     }
 
     /// Instant Fail-Closed Kill-Switch: flips gate atomically and cancels all active tunnels on the line.
     pub fn pause_line(&self, line_id: &str, state: LineGateState, reason: String) {
-        self.persisted_pauses
-            .write()
-            .insert(line_id.to_owned(), (state, reason.clone()));
+        let mut persisted = self.persisted_pauses.write();
+        persisted.insert(line_id.to_owned(), (state, reason.clone()));
         if let Some(running) = self.lines.read().get(line_id) {
             running.runtime.gate.store(state.as_u8(), Ordering::Release);
             *running.runtime.pause_reason.write() = Some(reason);
@@ -303,7 +370,8 @@ impl GatewayManager {
 
     /// Resumes traffic forwarding on a paused line.
     pub fn resume_line(&self, line_id: &str) {
-        self.persisted_pauses.write().remove(line_id);
+        let mut persisted = self.persisted_pauses.write();
+        persisted.remove(line_id);
         if let Some(running) = self.lines.read().get(line_id) {
             *running.runtime.tunnel_cancel.write() = CancellationToken::new();
             *running.runtime.pause_reason.write() = None;
@@ -317,58 +385,81 @@ impl GatewayManager {
     /// Places a line into Fail-Closed `Verifying` preflight state (e.g. cold boot, wake from sleep,
     /// or upstream switch) without ever weakening an existing `PausedByLock` or `PausedManual` latch.
     pub fn begin_verifying_line(&self, line_id: &str, reason: String) {
-        let existing_state = self.gate_state_of(line_id);
+        let mut persisted = self.persisted_pauses.write();
         if matches!(
-            existing_state,
-            Some(LineGateState::PausedByLock | LineGateState::PausedManual)
+            persisted.get(line_id),
+            Some((LineGateState::PausedByLock | LineGateState::PausedManual, _))
         ) {
             return;
         }
-        self.persisted_pauses
-            .write()
-            .insert(line_id.to_owned(), (LineGateState::Verifying, reason.clone()));
-        if let Some(running) = self.lines.read().get(line_id) {
-            let cur = running.runtime.gate_state();
-            if matches!(cur, LineGateState::PausedByLock | LineGateState::PausedManual) {
-                return;
+        let lines = self.lines.read();
+        if let Some(running) = lines.get(line_id) {
+            match running.runtime.gate.compare_exchange(
+                LineGateState::Active.as_u8(),
+                LineGateState::Verifying.as_u8(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    persisted.insert(line_id.to_owned(), (LineGateState::Verifying, reason.clone()));
+                    *running.runtime.pause_reason.write() = Some(reason);
+                    let old_token = {
+                        let mut guard = running.runtime.tunnel_cancel.write();
+                        std::mem::replace(&mut *guard, CancellationToken::new())
+                    };
+                    old_token.cancel();
+                }
+                Err(cur) if cur == LineGateState::Verifying.as_u8() => {
+                    persisted.insert(line_id.to_owned(), (LineGateState::Verifying, reason.clone()));
+                    *running.runtime.pause_reason.write() = Some(reason);
+                }
+                Err(_) => {}
             }
-            running
-                .runtime
-                .gate
-                .store(LineGateState::Verifying.as_u8(), Ordering::Release);
-            *running.runtime.pause_reason.write() = Some(reason);
-            let old_token = {
-                let mut guard = running.runtime.tunnel_cancel.write();
-                std::mem::replace(&mut *guard, CancellationToken::new())
-            };
-            old_token.cancel();
+        } else {
+            persisted.insert(line_id.to_owned(), (LineGateState::Verifying, reason));
         }
     }
 
     /// Releases a `Verifying` line back to `Active` after live exit verification succeeds.
     /// SECURITY INVARIANT: Never unlatches `PausedByLock` or `PausedManual`.
     pub fn complete_verifying_line(&self, line_id: &str) {
-        {
-            let mut persisted = self.persisted_pauses.write();
-            if matches!(persisted.get(line_id), Some((LineGateState::Verifying, _))) {
-                persisted.remove(line_id);
-            }
+        let mut persisted = self.persisted_pauses.write();
+        if matches!(
+            persisted.get(line_id),
+            Some((LineGateState::PausedByLock | LineGateState::PausedManual, _))
+        ) {
+            return;
         }
-        if let Some(running) = self.lines.read().get(line_id)
-            && running.runtime.gate_state() == LineGateState::Verifying
-        {
-            *running.runtime.tunnel_cancel.write() = CancellationToken::new();
-            *running.runtime.pause_reason.write() = None;
-            running
+        let lines = self.lines.read();
+        if let Some(running) = lines.get(line_id) {
+            if running
                 .runtime
                 .gate
-                .store(LineGateState::Active.as_u8(), Ordering::Release);
+                .compare_exchange(
+                    LineGateState::Verifying.as_u8(),
+                    LineGateState::Active.as_u8(),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                if matches!(persisted.get(line_id), Some((LineGateState::Verifying, _))) {
+                    persisted.remove(line_id);
+                }
+                *running.runtime.tunnel_cancel.write() = CancellationToken::new();
+                *running.runtime.pause_reason.write() = None;
+            }
+        } else if matches!(persisted.get(line_id), Some((LineGateState::Verifying, _))) {
+            persisted.remove(line_id);
         }
     }
 
     pub fn gate_state_of(&self, line_id: &str) -> Option<LineGateState> {
-        if let Some(running) = self.lines.read().get(line_id) {
-            return Some(running.runtime.gate_state());
+        {
+            let lines = self.lines.read();
+            if let Some(running) = lines.get(line_id) {
+                return Some(running.runtime.gate_state());
+            }
         }
         self.persisted_pauses.read().get(line_id).map(|(st, _)| *st)
     }
@@ -413,5 +504,11 @@ impl GatewayManager {
             running.listener_cancel.cancel();
             running.task.abort();
         }
+    }
+}
+
+impl Drop for GatewayManager {
+    fn drop(&mut self) {
+        self.shutdown_all();
     }
 }

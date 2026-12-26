@@ -1,4 +1,4 @@
-use anchor_gateway::{ChainMode, ProxyEndpoint};
+use anchor_gateway::{ChainMode, LineDomainGuard, ProxyEndpoint};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +35,8 @@ pub struct FixedLineConfig {
     #[serde(default)]
     pub manual_paused: bool,
     #[serde(default)]
+    pub quota_paused: bool,
+    #[serde(default)]
     pub protection_mode: ProtectionMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locked_ip: Option<String>,
@@ -50,6 +52,18 @@ pub struct FixedLineConfig {
     pub daily_traffic_limit_mb: Option<u64>,
     #[serde(default = "default_true")]
     pub pause_on_traffic_limit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing_cycle_limit_gb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing_cycle_reset_day: Option<u8>,
+    #[serde(default = "default_true")]
+    pub pause_on_cycle_limit: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub standby: bool,
+    #[serde(default)]
+    pub domain_guard: LineDomainGuard,
     #[serde(default)]
     pub note: String,
 }
@@ -153,10 +167,14 @@ pub enum AlertChannelKind {
     Feishu,
     Dingtalk,
     Wecom,
+    Telegram,
+    Discord,
+    Slack,
+    Bark,
     GenericWebhook,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AlertSettings {
     #[serde(default)]
@@ -165,6 +183,10 @@ pub struct AlertSettings {
     pub channel: AlertChannelKind,
     #[serde(default)]
     pub webhook_url: String,
+    #[serde(default)]
+    pub telegram_chat_id: String,
+    #[serde(default = "default_true")]
+    pub use_upstream_fallback: bool,
     #[serde(default = "default_true")]
     pub on_lock_pause: bool,
     #[serde(default = "default_true")]
@@ -173,6 +195,59 @@ pub struct AlertSettings {
     pub on_upstream_drift: bool,
     #[serde(default = "default_true")]
     pub on_expiry_soon: bool,
+    #[serde(default)]
+    pub quiet_hours_enabled: bool,
+    #[serde(default = "default_quiet_start")]
+    pub quiet_start_hour: u8,
+    #[serde(default = "default_quiet_end")]
+    pub quiet_end_hour: u8,
+    #[serde(default = "default_true")]
+    pub quiet_allow_lock_pause: bool,
+    #[serde(default)]
+    pub daily_digest_enabled: bool,
+    #[serde(default = "default_digest_hour")]
+    pub daily_digest_hour: u8,
+}
+
+impl Default for AlertSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            channel: AlertChannelKind::Feishu,
+            webhook_url: String::new(),
+            telegram_chat_id: String::new(),
+            use_upstream_fallback: true,
+            on_lock_pause: true,
+            on_upstream_down: true,
+            on_upstream_drift: true,
+            on_expiry_soon: true,
+            quiet_hours_enabled: false,
+            quiet_start_hour: default_quiet_start(),
+            quiet_end_hour: default_quiet_end(),
+            quiet_allow_lock_pause: true,
+            daily_digest_enabled: false,
+            daily_digest_hour: default_digest_hour(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncDirSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub folder_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<String>,
+    #[serde(default)]
+    pub auto_push: bool,
+    #[serde(default)]
+    pub auto_pull_on_startup: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,6 +292,14 @@ pub struct StudioConfig {
     pub bypass_heavy_domains: bool,
     #[serde(default)]
     pub bypass_domains: Vec<String>,
+    /// Global opt-in master toggle for per-line gateway Domain Guard (default OFF so v1.1 upgrades never break traffic).
+    #[serde(default)]
+    pub domain_guard_enabled: bool,
+    /// Opt-in UI toggle for displaying explicit community rule suggestion buttons in the browser extension (never auto-uploads).
+    #[serde(default = "default_true")]
+    pub rule_suggestions_enabled: bool,
+    #[serde(default)]
+    pub sync_dir: SyncDirSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxycheck_api_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -255,6 +338,9 @@ impl Default for StudioConfig {
             telemetry_enabled: true,
             bypass_heavy_domains: true,
             bypass_domains: Vec::new(),
+            domain_guard_enabled: false,
+            rule_suggestions_enabled: true,
+            sync_dir: SyncDirSettings::default(),
             proxycheck_api_key: None,
             ipqs_api_key: None,
             upstream: UpstreamSettings::default(),
@@ -341,6 +427,13 @@ pub struct ProbeReport {
     pub lock_message: Option<String>,
     pub probed_at: DateTime<Utc>,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreverifiedBatchImportItem {
+    pub raw_proxy: String,
+    pub report: ProbeReport,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -441,4 +534,83 @@ fn default_api_token() -> String {
 }
 fn default_local_api_port() -> u16 {
     18199
+}
+fn default_quiet_start() -> u8 {
+    23
+}
+fn default_quiet_end() -> u8 {
+    8
+}
+fn default_digest_hour() -> u8 {
+    9
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anchor_gateway::DomainGuardMode;
+
+    /// Regression invariant: a real v1.1.0 `config.json` without ANY v1.2 fields MUST deserialize
+    /// cleanly with all opt-in guards/sync/quotas/quiet-hours safely defaulted to OFF.
+    #[test]
+    fn v11_config_json_deserializes_with_safe_v12_defaults() {
+        let v11_json = r#"{
+            "version": 1,
+            "language": "zh",
+            "theme": "light",
+            "guardEnabled": true,
+            "guardIntervalSecs": 300,
+            "sentinelIntervalSecs": 30,
+            "minimizeToTray": true,
+            "launchAtLogin": true,
+            "startMinimized": false,
+            "reprobeOnWake": true,
+            "telemetryEnabled": true,
+            "bypassHeavyDomains": true,
+            "bypassDomains": ["cdn.example.com"],
+            "upstream": { "autoDetect": true, "alertOnRegionChange": true },
+            "alerts": { "enabled": true, "channel": "feishu", "webhookUrl": "https://open.feishu.cn/hook/abc" },
+            "lines": [{
+                "id": "line_legacy",
+                "name": "US Claude",
+                "regionTag": "US",
+                "localPort": 18101,
+                "enabled": true,
+                "chainMode": "upstreamChain",
+                "exit": { "protocol": "socks5", "host": "203.0.113.10", "port": 1080 },
+                "lanShare": false,
+                "manualPaused": false,
+                "protectionMode": "exactIpLock",
+                "dailyTrafficLimitMb": 500,
+                "pauseOnTrafficLimit": true,
+                "note": "legacy"
+            }],
+            "workspaces": [],
+            "pacRules": [],
+            "appRoutes": [],
+            "localApiPort": 18199,
+            "apiToken": "ast_legacy_token"
+        }"#;
+
+        let cfg: StudioConfig = serde_json::from_str(v11_json).expect("v1.1 config must deserialize");
+        assert!(!cfg.domain_guard_enabled, "Domain Guard master switch must default OFF");
+        assert!(cfg.rule_suggestions_enabled);
+        assert!(!cfg.sync_dir.enabled, "Sync dir must default OFF");
+        assert!(!cfg.alerts.quiet_hours_enabled);
+        assert!(cfg.alerts.quiet_allow_lock_pause);
+        assert!(!cfg.alerts.daily_digest_enabled);
+        assert!(cfg.alerts.use_upstream_fallback);
+        assert_eq!(cfg.alerts.quiet_start_hour, 23);
+        assert_eq!(cfg.alerts.quiet_end_hour, 8);
+        assert_eq!(cfg.alerts.daily_digest_hour, 9);
+
+        let line = &cfg.lines[0];
+        assert!(!line.standby);
+        assert!(!line.quota_paused);
+        assert!(line.tags.is_empty());
+        assert_eq!(line.domain_guard.mode, DomainGuardMode::Off);
+        assert!(!line.domain_guard.block_heavy_updates);
+        assert!(line.billing_cycle_limit_gb.is_none());
+        assert!(line.pause_on_cycle_limit);
+    }
 }

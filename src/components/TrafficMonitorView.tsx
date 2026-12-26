@@ -23,11 +23,134 @@ import { maskIpDisplay } from '../data/geo-places'
 import type {
   ConnectionRecord,
   DashboardState,
+  FixedLineConfig,
   ProcessBypassAudit,
   RouteVerifyResult,
+  StudioConfig,
 } from '../types'
 
 type MonitorTab = 'trace' | 'bypass' | 'hogs' | 'matrix'
+
+const DEFAULT_GATEWAY_HEAVY_UPDATE_DOMAINS = [
+  'gvt1.com',
+  'update.googleapis.com',
+  'dl.google.com',
+  'windowsupdate.com',
+  'download.windowsupdate.com',
+  'swcdn.apple.com',
+  'updates-http.cdn-apple.com',
+  'steamcontent.com',
+]
+
+function ipv4ToUint32(ip: string): number | null {
+  const parts = ip.split('.')
+  if (parts.length !== 4) return null
+  let acc = 0
+  for (const p of parts) {
+    if (!/^\d+$/.test(p)) return null
+    const n = Number(p)
+    if (n < 0 || n > 255) return null
+    acc = ((acc << 8) | n) >>> 0
+  }
+  return acc
+}
+
+function normalizeGuardHost(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  let unbracketed = trimmed
+  if (trimmed.startsWith('[')) {
+    unbracketed = trimmed.slice(1).split(']')[0] ?? ''
+  } else if (ipv4ToUint32(trimmed) !== null || (trimmed.match(/:/g)?.length ?? 0) >= 2) {
+    unbracketed = trimmed
+  } else {
+    unbracketed = trimmed.split(':')[0] ?? trimmed
+  }
+  return unbracketed.trim().replace(/\.+$/, '').toLowerCase()
+}
+
+function normalizeGuardRule(raw: string): string {
+  const trimmed = raw
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .trim()
+  if (!trimmed) return ''
+  const slashIdx = trimmed.indexOf('/')
+  if (slashIdx > 0) {
+    const ipPart = trimmed.slice(0, slashIdx).trim()
+    const prefixPart = trimmed.slice(slashIdx + 1).trim()
+    if (!prefixPart.includes('/') && ipv4ToUint32(ipPart) !== null && /^\d+$/.test(prefixPart)) {
+      const prefix = Number(prefixPart)
+      if (prefix >= 0 && prefix <= 32) {
+        return `${ipPart}/${prefix}`
+      }
+    }
+  }
+  const hostPart = trimmed.split('/')[0] ?? ''
+  return normalizeGuardHost(hostPart)
+    .replace(/^\*\./, '')
+    .replace(/^\.+/, '')
+}
+
+function guardRuleMatchesHost(host: string, rule: string): boolean {
+  if (!host || !rule) return false
+  if (rule.includes('/')) {
+    const [netStr, prefixStr] = rule.split('/')
+    const netIp = ipv4ToUint32(netStr)
+    const hostIp = ipv4ToUint32(host)
+    const prefix = Number(prefixStr)
+    if (netIp !== null && hostIp !== null && Number.isInteger(prefix) && prefix >= 0 && prefix <= 32) {
+      const mask = prefix === 0 ? 0 : (~0 << (32 - prefix)) >>> 0
+      return ((hostIp & mask) >>> 0) === ((netIp & mask) >>> 0)
+    }
+    return false
+  }
+  if (ipv4ToUint32(rule) !== null || rule.includes(':')) {
+    return host === rule
+  }
+  return host === rule || host.endsWith(`.${rule}`)
+}
+
+function isLoopbackGuardHost(host: string): boolean {
+  return (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === '::1' ||
+    host.startsWith('127.')
+  )
+}
+
+function isHostAllowedByDomainGuard(
+  config: StudioConfig,
+  line: FixedLineConfig | undefined,
+  rawTargetHost: string,
+): boolean {
+  if (!config.domainGuardEnabled) return true
+  const host = normalizeGuardHost(rawTargetHost)
+  if (!host || isLoopbackGuardHost(host)) return true
+  const guard = line?.domainGuard
+  if (!guard) return true
+
+  const cleanRules = (guard.rules ?? []).map(normalizeGuardRule).filter(Boolean)
+  const matchesHeavy = () =>
+    DEFAULT_GATEWAY_HEAVY_UPDATE_DOMAINS.some((d) => guardRuleMatchesHost(host, d))
+
+  if (guard.mode === 'off') {
+    return !(guard.blockHeavyUpdates && matchesHeavy())
+  }
+  if (guard.mode === 'blacklist') {
+    if (guard.blockHeavyUpdates && matchesHeavy()) return false
+    return !cleanRules.some((r) => guardRuleMatchesHost(host, r))
+  }
+  // strictWhitelist
+  if (cleanRules.length === 0) {
+    return !(guard.blockHeavyUpdates && matchesHeavy())
+  }
+  if (cleanRules.some((r) => guardRuleMatchesHost(host, r))) {
+    return true
+  }
+  return false
+}
 
 function formatBytes(n: number) {
   if (n < 1024) return `${n} B`
@@ -55,6 +178,9 @@ function formatHopLabel(
   if (conn.inboundProtocol === 'blocked') {
     return bi(`${portText} → 已熔断截断`, `${portText} → Blocked`)
   }
+  if (conn.inboundProtocol === 'guard-blocked') {
+    return bi(`${portText} → 域名防火墙拦截`, `${portText} → Guard Blocked`)
+  }
   if (chainMode === 'direct') {
     return bi(`${portText} → 直连固定出口`, `${portText} → Direct`)
   }
@@ -81,6 +207,7 @@ export function TrafficMonitorView({
   onClearConnections,
   onBatchUpsertPacRules,
   onAddBypassDomain,
+  onAllowDomainGuardHost,
   onProbeCoreSites,
   onCheckUpstream,
   onCopyText,
@@ -92,6 +219,7 @@ export function TrafficMonitorView({
   onClearConnections: () => void
   onBatchUpsertPacRules: (domains: string[], lineId: string, note?: string) => Promise<void>
   onAddBypassDomain: (domain: string) => Promise<void>
+  onAllowDomainGuardHost?: (lineId: string, host: string) => Promise<void>
   onProbeCoreSites: (lineId: string) => void
   onCheckUpstream: () => void
   onCopyText: (text: string, label: string) => void
@@ -160,13 +288,18 @@ export function TrafficMonitorView({
     }
   }
 
+  const activeLines = useMemo(
+    () => config.lines.filter((l) => !l.standby && l.localPort > 0),
+    [config.lines],
+  )
+
   const activeVerifyLine =
-    (lineFilter !== 'all' ? config.lines.find((l) => l.id === lineFilter) : null) ??
-    config.lines[0] ??
+    (lineFilter !== 'all' ? activeLines.find((l) => l.id === lineFilter) : null) ??
+    activeLines[0] ??
     null
   const localApiPort = config.localApiPort || 18199
   const browserVerifyUrl = `http://127.0.0.1:${localApiPort}/verify${
-    activeVerifyLine ? `?port=${activeVerifyLine.localPort}` : ''
+    activeVerifyLine && activeVerifyLine.localPort > 0 ? `?port=${activeVerifyLine.localPort}` : ''
   }`
 
   const handleRunVerify = async (domainOverride?: string) => {
@@ -189,7 +322,10 @@ export function TrafficMonitorView({
     let issues = 0
     let live = 0
     for (const c of displayedSource) {
-      const isIssue = Boolean(c.error) || c.inboundProtocol === 'blocked'
+      const isIssue =
+        Boolean(c.error) ||
+        c.inboundProtocol === 'blocked' ||
+        c.inboundProtocol === 'guard-blocked'
       if (isIssue) issues += 1
       else healthy += 1
       if (c.active && !isIssue) live += 1
@@ -200,7 +336,10 @@ export function TrafficMonitorView({
   const filteredConns = useMemo(() => {
     const q = search.trim().toLowerCase()
     return displayedSource.filter((c) => {
-      const isIssue = Boolean(c.error) || c.inboundProtocol === 'blocked'
+      const isIssue =
+        Boolean(c.error) ||
+        c.inboundProtocol === 'blocked' ||
+        c.inboundProtocol === 'guard-blocked'
       if (statusFilter === 'active' && (!c.active || isIssue)) return false
       if (statusFilter === 'ok' && isIssue) return false
       if (statusFilter === 'issue' && !isIssue) return false
@@ -231,6 +370,15 @@ export function TrafficMonitorView({
     [config.lines],
   )
 
+  const activeSnapshots = useMemo(
+    () =>
+      snapshots.filter((s) => {
+        const l = lineById.get(s.lineId)
+        return s.localPort > 0 && !l?.standby
+      }),
+    [snapshots, lineById],
+  )
+
   const bypassSet = useMemo(
     () => new Set((config.bypassDomains ?? []).map((d) => d.trim().toLowerCase())),
     [config.bypassDomains],
@@ -248,7 +396,13 @@ export function TrafficMonitorView({
       { host: string; bytes: number; count: number; topProcess: string }
     >()
     for (const c of displayedSource) {
-      if (!c.targetHost || c.targetHost.startsWith('(') || c.inboundProtocol === 'blocked') continue
+      if (
+        !c.targetHost ||
+        c.targetHost.startsWith('(') ||
+        c.inboundProtocol === 'blocked' ||
+        c.inboundProtocol === 'guard-blocked'
+      )
+        continue
       const host = c.targetHost.trim().toLowerCase()
       const total = c.bytesDown + c.bytesUp
       const cur = byHost.get(host)
@@ -385,7 +539,7 @@ export function TrafficMonitorView({
             </div>
 
             {/* 2-Col Clickable Line Traffic Mini-Cards */}
-            {snapshots.length === 0 ? (
+            {activeSnapshots.length === 0 ? (
               <div className="muted" style={{ fontSize: 12 }}>
                 {bi('尚未监听固定 IP 端口。', 'No active fixed IP listeners.')}
               </div>
@@ -399,7 +553,7 @@ export function TrafficMonitorView({
                   overflowY: 'auto',
                 }}
               >
-                {snapshots.map((s) => {
+                {activeSnapshots.map((s) => {
                   const line = lineById.get(s.lineId)
                   const p = probes[s.lineId]
                   const dailyBytes = dailyTrafficBytes?.[s.lineId] ?? s.bytesDown + s.bytesUp
@@ -811,17 +965,33 @@ export function TrafficMonitorView({
             )}
 
             {activeTab === 'matrix' && activeVerifyLine && (
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                disabled={busy !== null}
-                onClick={() => onProbeCoreSites(activeVerifyLine.id)}
-              >
-                <RefreshCw size={11} />
-                {busy === `sites:${activeVerifyLine.id}`
-                  ? bi('拨测中…', 'Probing…')
-                  : bi('复测核心 6 站', 'Re-test Core 6')}
-              </button>
+              <>
+                {activeLines.length > 1 && (
+                  <select
+                    className="select"
+                    style={{ width: 'auto', minHeight: 26, padding: '1px 8px', fontSize: 11.5 }}
+                    value={activeVerifyLine.id}
+                    onChange={(e) => setLineFilter(e.target.value)}
+                  >
+                    {activeLines.map((l) => (
+                      <option key={l.id} value={l.id}>
+                        {l.name} (:{masked ? '••••' : l.localPort})
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={busy !== null}
+                  onClick={() => onProbeCoreSites(activeVerifyLine.id)}
+                >
+                  <RefreshCw size={11} />
+                  {busy === `sites:${activeVerifyLine.id}`
+                    ? bi('拨测中…', 'Probing…')
+                    : bi('复测核心 6 站', 'Re-test Core 6')}
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -878,11 +1048,15 @@ export function TrafficMonitorView({
                 <select
                   className="select"
                   style={{ width: 'auto', minHeight: 28, padding: '2px 8px', fontSize: 12 }}
-                  value={lineFilter}
+                  value={
+                    lineFilter !== 'all' && !activeLines.some((l) => l.id === lineFilter)
+                      ? 'all'
+                      : lineFilter
+                  }
                   onChange={(e) => setLineFilter(e.target.value)}
                 >
                   <option value="all">{bi('全部固定专线', 'All Fixed Lines')}</option>
-                  {config.lines.map((l) => (
+                  {activeLines.map((l) => (
                     <option key={l.id} value={l.id}>
                       {l.name} (:{masked ? '••••' : l.localPort})
                     </option>
@@ -948,8 +1122,9 @@ export function TrafficMonitorView({
                       const line = lineById.get(c.lineId)
                       const probe = probes[c.lineId]
                       const isBlocked = c.inboundProtocol === 'blocked'
+                      const isGuardBlocked = c.inboundProtocol === 'guard-blocked'
                       const hasErr = Boolean(c.error)
-                      const dialFailed = !isBlocked && hasErr && c.bytesDown === 0
+                      const dialFailed = !isBlocked && !isGuardBlocked && hasErr && c.bytesDown === 0
                       const hasVerifiedProbe = Boolean(probe?.ok && probe?.exitIp)
                       const expanded = expandedConnId === c.id
                       const verifiedIp = maskIpDisplay(probe?.exitIp ?? line?.lockedIp, masked)
@@ -973,6 +1148,11 @@ export function TrafficMonitorView({
                                 <span className="pill pill-error">
                                   <ShieldAlert size={10} />
                                   {bi('已拦截', 'Blocked')}
+                                </span>
+                              ) : isGuardBlocked ? (
+                                <span className="pill pill-warn">
+                                  <ShieldAlert size={10} />
+                                  {bi('防火墙拦截', 'Guard')}
                                 </span>
                               ) : hasErr ? (
                                 <span className="pill pill-warn">{bi('异常', 'Error')}</span>
@@ -1051,6 +1231,34 @@ export function TrafficMonitorView({
                                 >
                                   {bi('未放行（防漏闸门拦截）', 'Cut by Fail-Closed Gate')}
                                 </span>
+                              ) : isGuardBlocked ? (
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                  <span style={{ color: 'var(--gh-warn-fg)', fontWeight: 600, fontSize: 11.5 }}>
+                                    {bi('域名防火墙拦截', 'Domain Guard Blocked')}
+                                  </span>
+                                  {c.targetHost &&
+                                    !c.targetHost.startsWith('(') &&
+                                    (isHostAllowedByDomainGuard(config, line, c.targetHost) ? (
+                                      <span className="pill pill-ok">
+                                        ✓ {bi('已放行', 'Allowed')}
+                                      </span>
+                                    ) : (
+                                      onAllowDomainGuardHost && (
+                                        <button
+                                          type="button"
+                                          className="btn btn-sm"
+                                          style={{ height: 22, padding: '0 7px', fontSize: 11 }}
+                                          disabled={busy !== null}
+                                          onClick={(e) => {
+                                            e.stopPropagation()
+                                            void onAllowDomainGuardHost(c.lineId, c.targetHost)
+                                          }}
+                                        >
+                                          {bi('一键放行', 'Allow')}
+                                        </button>
+                                      )
+                                    ))}
+                                </div>
                               ) : dialFailed ? (
                                 <span
                                   style={{

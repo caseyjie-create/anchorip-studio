@@ -153,7 +153,7 @@ function computeTabBadge(
   if (snap?.gateState === 'verifying') {
     return { text: 'CHK', color: '#d97706' }
   }
-  if (!line || !line.enabled || !snap || !snap.listening) {
+  if (!line || line.standby || !line.enabled || !snap || !snap.listening) {
     return { text: 'STOP', color: '#e11d48' }
   }
   if (snap?.gateState === 'pausedManual') {
@@ -309,6 +309,264 @@ async function syncWithStudio() {
   }
 }
 
+const MAX_SNIFF_HOSTS_PER_TAB = 80
+const DEEP_SNIFF_PERM = {
+  permissions: ['webRequest'],
+  origins: ['http://*/*', 'https://*/*'],
+}
+const tabSniffSets = new Map()
+const tabHydration = new Map()
+const tabFlushQueue = new Map()
+const tabFlushPending = new Set()
+const tabGeneration = new Map()
+const tabLastHost = new Map()
+let globalSniffEpoch = 0
+let deepSniffAttached = false
+
+function sniffSessionKey(tabId) {
+  return `sniff_tab_${tabId}`
+}
+
+function isIgnoredSniffHost(hostname) {
+  return (
+    !hostname ||
+    hostname === '127.0.0.1' ||
+    hostname === 'localhost' ||
+    hostname.endsWith('.localhost') ||
+    hostname === '::1' ||
+    hostname === '[::1]'
+  )
+}
+
+function bumpTabGen(tabId) {
+  const next = (tabGeneration.get(tabId) || 0) + 1
+  tabGeneration.set(tabId, next)
+  return next
+}
+
+function trimSniffSet(set) {
+  while (set.size > MAX_SNIFF_HOSTS_PER_TAB) {
+    const oldest = set.values().next().value
+    if (oldest === undefined) break
+    set.delete(oldest)
+  }
+}
+
+function scheduleTabSniffFlush(tabId) {
+  if (!chrome.storage?.session) return
+  if (tabFlushPending.has(tabId)) return
+  tabFlushPending.add(tabId)
+  const prev = tabFlushQueue.get(tabId) || Promise.resolve()
+  const next = prev
+    .catch(() => {})
+    .then(async () => {
+      tabFlushPending.delete(tabId)
+      const epoch = globalSniffEpoch
+      const key = sniffSessionKey(tabId)
+      const set = tabSniffSets.get(tabId)
+      if (!deepSniffAttached || epoch !== globalSniffEpoch || !set) {
+        await chrome.storage.session.remove([key])
+      } else {
+        await chrome.storage.session.set({ [key]: Array.from(set) })
+      }
+    })
+    .catch(() => {})
+  tabFlushQueue.set(tabId, next)
+}
+
+async function ensureTabSniffSet(tabId) {
+  if (tabSniffSets.has(tabId)) return tabSniffSets.get(tabId)
+  if (tabHydration.has(tabId)) return tabHydration.get(tabId)
+  const epoch = globalSniffEpoch
+  const gen = tabGeneration.get(tabId) || 0
+  const p = (async () => {
+    const hydrated = new Set()
+    if (chrome.storage?.session) {
+      try {
+        const key = sniffSessionKey(tabId)
+        const cur = await chrome.storage.session.get([key])
+        const list = Array.isArray(cur?.[key]) ? cur[key] : []
+        for (const item of list) {
+          if (typeof item === 'string' && !isIgnoredSniffHost(item)) {
+            hydrated.add(item)
+          }
+        }
+      } catch {
+        // Session storage unavailable; fall back to in-memory set
+      }
+    }
+    if (epoch !== globalSniffEpoch || (tabGeneration.get(tabId) || 0) !== gen) {
+      return tabSniffSets.get(tabId) || new Set()
+    }
+    const existing = tabSniffSets.get(tabId)
+    if (existing) {
+      for (const h of existing) hydrated.add(h)
+    }
+    trimSniffSet(hydrated)
+    tabSniffSets.set(tabId, hydrated)
+    return hydrated
+  })().finally(() => {
+    if (tabHydration.get(tabId) === p) tabHydration.delete(tabId)
+  })
+  tabHydration.set(tabId, p)
+  return p
+}
+
+function resetTabSniffSet(tabId, initialHost = '') {
+  if (!Number.isInteger(tabId) || tabId < 0) return
+  bumpTabGen(tabId)
+  tabHydration.delete(tabId)
+  const fresh = new Set()
+  if (initialHost && !isIgnoredSniffHost(initialHost)) {
+    fresh.add(initialHost)
+    tabLastHost.set(tabId, initialHost)
+  }
+  tabSniffSets.set(tabId, fresh)
+  scheduleTabSniffFlush(tabId)
+}
+
+function clearTabSniff(tabId) {
+  bumpTabGen(tabId)
+  tabHydration.delete(tabId)
+  tabSniffSets.delete(tabId)
+  tabFlushPending.delete(tabId)
+  tabFlushQueue.delete(tabId)
+  if (chrome.storage?.session) {
+    void chrome.storage.session.remove([sniffSessionKey(tabId)]).catch?.(() => {})
+  }
+}
+
+async function recordSniffHost(tabId, hostname) {
+  if (!Number.isInteger(tabId) || tabId < 0 || isIgnoredSniffHost(hostname)) return
+  if (!deepSniffAttached) return
+  if (tabSniffSets.has(tabId)) {
+    const set = tabSniffSets.get(tabId)
+    if (set.has(hostname)) return
+    set.add(hostname)
+    trimSniffSet(set)
+    scheduleTabSniffFlush(tabId)
+    return
+  }
+  const epoch = globalSniffEpoch
+  const genBefore = tabGeneration.get(tabId) || 0
+  const set = await ensureTabSniffSet(tabId)
+  if (!deepSniffAttached || epoch !== globalSniffEpoch) return
+  if ((tabGeneration.get(tabId) || 0) !== genBefore) return
+  if (set.has(hostname)) return
+  set.add(hostname)
+  trimSniffSet(set)
+  scheduleTabSniffFlush(tabId)
+}
+
+function handleBeforeRequestSniff(details) {
+  if (!details || details.tabId < 0 || !details.url) return
+  const host = extractHostname(details.url)
+  if (!host) return
+  if (details.type === 'main_frame') {
+    resetTabSniffSet(details.tabId, host)
+  } else {
+    void recordSniffHost(details.tabId, host)
+  }
+}
+
+async function hasDeepSniffPermission() {
+  if (!chrome.permissions?.contains || !chrome.webRequest?.onBeforeRequest) {
+    return false
+  }
+  try {
+    return Boolean(await chrome.permissions.contains(DEEP_SNIFF_PERM))
+  } catch {
+    return false
+  }
+}
+
+function detachDeepSniffListener() {
+  if (chrome.webRequest?.onBeforeRequest?.removeListener) {
+    try {
+      chrome.webRequest.onBeforeRequest.removeListener(handleBeforeRequestSniff)
+    } catch {
+      // Ignore if not registered
+    }
+  }
+  deepSniffAttached = false
+}
+
+async function purgeAllSniffSessionData() {
+  globalSniffEpoch += 1
+  tabSniffSets.clear()
+  tabHydration.clear()
+  tabFlushPending.clear()
+  tabFlushQueue.clear()
+  tabGeneration.clear()
+  if (!chrome.storage?.session) return
+  try {
+    const all = await chrome.storage.session.get(null)
+    const keys = Object.keys(all || {}).filter((k) => k.startsWith('sniff_tab_'))
+    if (keys.length > 0) {
+      await chrome.storage.session.remove(keys)
+    }
+  } catch {
+    // Ignore session storage errors
+  }
+}
+
+async function disableDeepSniffAndPurge() {
+  detachDeepSniffListener()
+  await purgeAllSniffSessionData()
+}
+
+async function attachDeepSniffListenerIfPermitted() {
+  const ok = await hasDeepSniffPermission()
+  if (!ok) {
+    if (deepSniffAttached || tabSniffSets.size > 0) {
+      await disableDeepSniffAndPurge()
+    } else {
+      detachDeepSniffListener()
+    }
+    return false
+  }
+  if (!deepSniffAttached && chrome.webRequest?.onBeforeRequest) {
+    try {
+      if (!chrome.webRequest.onBeforeRequest.hasListener?.(handleBeforeRequestSniff)) {
+        chrome.webRequest.onBeforeRequest.addListener(handleBeforeRequestSniff, {
+          urls: ['http://*/*', 'https://*/*'],
+        })
+      }
+      deepSniffAttached = true
+    } catch {
+      deepSniffAttached = false
+    }
+  }
+  return deepSniffAttached
+}
+
+async function handleNonDeepTabUrlUpdate(tabId, nextHost) {
+  const prevHost = tabLastHost.get(tabId)
+  if (nextHost) tabLastHost.set(tabId, nextHost)
+  else tabLastHost.delete(tabId)
+  if (deepSniffAttached) return
+  if (prevHost !== undefined) {
+    if (prevHost !== nextHost) clearTabSniff(tabId)
+    return
+  }
+  if (!nextHost) {
+    clearTabSniff(tabId)
+    return
+  }
+  if (chrome.storage?.session) {
+    try {
+      const key = sniffSessionKey(tabId)
+      const cur = await chrome.storage.session.get([key])
+      const list = Array.isArray(cur?.[key]) ? cur[key] : []
+      if (list.length > 0 && list[0] !== nextHost) {
+        clearTabSniff(tabId)
+      }
+    } catch {
+      // Ignore
+    }
+  }
+}
+
 function ensureAlarm() {
   if (!chrome.alarms) return
   chrome.alarms.create(ALARM_NAME, { periodInMinutes: 1 })
@@ -317,13 +575,34 @@ function ensureAlarm() {
 if (typeof chrome !== 'undefined' && chrome.runtime) {
   chrome.runtime.onInstalled.addListener(() => {
     ensureAlarm()
+    void attachDeepSniffListenerIfPermitted()
     void syncWithStudio()
   })
 
   chrome.runtime.onStartup.addListener(() => {
     ensureAlarm()
+    void attachDeepSniffListenerIfPermitted()
     void syncWithStudio()
   })
+
+  if (chrome.permissions?.onAdded) {
+    chrome.permissions.onAdded.addListener(() => {
+      void attachDeepSniffListenerIfPermitted()
+    })
+  }
+
+  if (chrome.permissions?.onRemoved) {
+    chrome.permissions.onRemoved.addListener(() => {
+      void (async () => {
+        const stillOk = await hasDeepSniffPermission()
+        if (!stillOk) {
+          await disableDeepSniffAndPurge()
+        }
+      })()
+    })
+  }
+
+  void attachDeepSniffListenerIfPermitted()
 
   if (chrome.alarms) {
     chrome.alarms.onAlarm.addListener((alarm) => {
@@ -341,10 +620,23 @@ if (typeof chrome !== 'undefined' && chrome.runtime) {
         }
       })
     })
-    chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+    chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+      if (changeInfo.url) {
+        const nextHost = extractHostname(changeInfo.url)
+        if (deepSniffAttached) {
+          if (nextHost) tabLastHost.set(tabId, nextHost)
+          else tabLastHost.delete(tabId)
+        } else {
+          void handleNonDeepTabUrlUpdate(tabId, nextHost)
+        }
+      }
       if (changeInfo.url || changeInfo.status === 'complete') {
         void updateBadgeForTab(tab)
       }
+    })
+    chrome.tabs.onRemoved.addListener((tabId) => {
+      tabLastHost.delete(tabId)
+      clearTabSniff(tabId)
     })
   }
 
@@ -360,6 +652,50 @@ if (typeof chrome !== 'undefined' && chrome.runtime) {
     }
     if (msg?.type === 'SET_WEBRTC_LOCK') {
       void setWebrtcLockdown(Boolean(msg.enabled)).then((result) => sendResponse(result))
+      return true
+    }
+    if (msg?.type === 'GET_TAB_SNIFF_HOSTS') {
+      const tabId = Number(msg.tabId)
+      void (async () => {
+        const permitted = await hasDeepSniffPermission()
+        if (!permitted) {
+          if (deepSniffAttached || tabSniffSets.size > 0) {
+            await disableDeepSniffAndPurge()
+          }
+          sendResponse({ hosts: [], deepActive: false })
+          return
+        }
+        if (!deepSniffAttached) {
+          await attachDeepSniffListenerIfPermitted()
+        }
+        const deepActive = Boolean(permitted && deepSniffAttached)
+        if (!Number.isInteger(tabId) || tabId < 0) {
+          sendResponse({ hosts: [], deepActive })
+          return
+        }
+        if (tabSniffSets.has(tabId)) {
+          sendResponse({ hosts: Array.from(tabSniffSets.get(tabId)), deepActive })
+          return
+        }
+        if (!chrome.storage?.session) {
+          sendResponse({ hosts: [], deepActive })
+          return
+        }
+        try {
+          const hydrated = await ensureTabSniffSet(tabId)
+          sendResponse({ hosts: Array.from(hydrated), deepActive })
+        } catch {
+          sendResponse({ hosts: [], deepActive })
+        }
+      })()
+      return true
+    }
+    if (msg?.type === 'ENABLE_DEEP_SNIFF') {
+      void attachDeepSniffListenerIfPermitted().then((ok) => sendResponse({ ok }))
+      return true
+    }
+    if (msg?.type === 'DISABLE_DEEP_SNIFF') {
+      void disableDeepSniffAndPurge().then(() => sendResponse({ ok: true, deepActive: false }))
       return true
     }
     return false

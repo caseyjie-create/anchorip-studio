@@ -71,4 +71,66 @@ button.link { border: none; background: transparent; color: #2457cb; padding: 0;
   margin-top: 10px; display: flex; justify-content: space-between;
   font-size: 11px; color: #64748b;
 }
+.mini-btn {
+  padding: 2px 7px;
+  font-size: 11px;
+  border-radius: 5px;
+  font-weight: 600;
+}
+.sniff-section {
+  margin-top: 7px;
+  padding-top: 6px;
+  border-top: 1px solid #e2e8f0;
+}
+.sniff-head {
+  font-size: 11px;
+  font-weight: 700;
+  color: #b45309;
+  margin-bottom: 4px;
+}
+.sniff-head.ok {
+  color: #059669;
+}
+.sniff-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 118px;
+  overflow-y: auto;
+}
+.sniff-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 3px 6px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  font-size: 11px;
+}
+.sniff-host {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 175px;
+}
+.suggest-box {
+  margin-top: 8px;
+  padding: 8px;
+  border-radius: 7px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  font-size: 11.5px;
+}
+.suggest-code {
+  margin: 0;
+  padding: 5px 7px;
+  background: #0f172a;
+  color: #e2e8f0;
+  border-radius: 5px;
+  font-size: 11px;
+  overflow-x: auto;
+}
 .hidden { display: none; }

@@ -186,11 +186,13 @@ pub async fn probe_line_and_enforce(
         .as_ref()
         .is_some_and(|s| s.listening && s.gate_state == LineGateState::Active);
 
-    // When the live fixed port is paused (PausedByLock / PausedManual) or not actively forwarding,
-    // probe through a short-lived loopback-only ephemeral gateway so the live port stays 100%
-    // Fail-Closed while we still measure the true real-time residential exit without self-blocking.
+    // When the live fixed port is paused (PausedByLock / PausedManual), not actively forwarding,
+    // OR has an active per-line Domain Guard (e.g. StrictWhitelist that would block `ipwho.is` /
+    // `api.ipify.org`), probe through a short-lived loopback-only ephemeral gateway so:
+    // 1. Paused ports stay 100% Fail-Closed, and
+    // 2. User StrictWhitelist rules NEVER self-block internal exit probes and trigger false lock pauses.
     let mut temp_gw_holder: Option<GatewayManager> = None;
-    let probe_port = if live_port_active {
+    let probe_port = if live_port_active && !gateway.has_active_domain_guard(&line.id) {
         line.local_port
     } else {
         let listener = match tokio::net::TcpListener::bind(("127.0.0.1", 0)).await {
@@ -933,7 +935,7 @@ pub async fn sentinel_check_line(
         .is_some_and(|s| s.listening && s.gate_state == LineGateState::Active);
 
     let mut temp_gw_holder: Option<GatewayManager> = None;
-    let probe_port = if live_port_active {
+    let probe_port = if live_port_active && !gateway.has_active_domain_guard(&line.id) {
         line.local_port
     } else {
         let Ok(listener) = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await else {
@@ -1503,6 +1505,7 @@ mod tests {
             lan_username: None,
             lan_password: None,
             manual_paused: false,
+            quota_paused: false,
             protection_mode: ProtectionMode::RegionLock,
             locked_ip: None,
             locked_country_code: Some("US".to_owned()),
@@ -1511,6 +1514,12 @@ mod tests {
             monthly_cost_usd: None,
             daily_traffic_limit_mb: None,
             pause_on_traffic_limit: true,
+            billing_cycle_limit_gb: None,
+            billing_cycle_reset_day: None,
+            pause_on_cycle_limit: true,
+            tags: Vec::new(),
+            standby: false,
+            domain_guard: anchor_gateway::LineDomainGuard::default(),
             note: String::new(),
         };
 

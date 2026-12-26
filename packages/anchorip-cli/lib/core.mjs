@@ -13,6 +13,7 @@ export function parseAnchorYaml(text) {
     localPort: null,
     verifyExit: true,
     strictMode: true,
+    nodeUseEnvProxy: true,
   }
   for (const rawLine of String(text || '').split(/\r?\n/)) {
     const line = rawLine.trim()
@@ -31,6 +32,9 @@ export function parseAnchorYaml(text) {
       if (Number.isInteger(n) && n > 0) out.localPort = n
     } else if (key === 'verify_exit' || key === 'verifyExit') out.verifyExit = val !== 'false'
     else if (key === 'strict_mode' || key === 'strictMode') out.strictMode = val !== 'false'
+    else if (key === 'node_use_env_proxy' || key === 'nodeUseEnvProxy') {
+      out.nodeUseEnvProxy = val !== 'false'
+    }
   }
   return out
 }
@@ -50,6 +54,28 @@ export function findProjectConfig(startDir = process.cwd()) {
     if (parent === cur) return null
     cur = parent
   }
+}
+
+export function parsePairingInput(rawInput) {
+  const cleaned = String(rawInput || '')
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/^(?:127\.0\.0\.1|localhost):/i, '')
+    .trim()
+  if (!cleaned) {
+    return { port: 18199, token: '' }
+  }
+  const sep = cleaned.lastIndexOf(':')
+  if (sep < 0) {
+    return { port: 18199, token: cleaned }
+  }
+  const portCandidate = Number(cleaned.slice(0, sep).trim())
+  const token = cleaned.slice(sep + 1).trim()
+  const port =
+    Number.isInteger(portCandidate) && portCandidate > 0 && portCandidate <= 65535
+      ? portCandidate
+      : 18199
+  return { port, token }
 }
 
 export function resolvePairingConfig({ env = process.env, configFilePath = defaultPairingPath() } = {}) {
@@ -83,25 +109,29 @@ export function savePairingConfig({ port, token, configFilePath = defaultPairing
   return { port: cleanPort, configFilePath }
 }
 
-export async function fetchStudioStatus({ port, token, fetchImpl = fetch }) {
+export async function fetchStudioStatus({ port, token, fetchImpl = fetch, timeoutMs = 5000 }) {
   if (!token) {
     throw new Error(
       '尚未配对 AnchorIP Studio 本地 API。请先在客户端复制配对码并运行：anchor pair 18199:ast_...',
     )
   }
-  const res = await fetchImpl(`http://127.0.0.1:${port}/api/v1/status`, {
+  const init = {
     headers: { Authorization: `Bearer ${token}` },
-  })
+  }
+  if (fetchImpl === fetch && typeof AbortSignal?.timeout === 'function' && timeoutMs > 0) {
+    init.signal = AbortSignal.timeout(timeoutMs)
+  }
+  const res = await fetchImpl(`http://127.0.0.1:${port}/api/v1/status`, init)
   if (!res.ok) {
     throw new Error(`AnchorIP Studio 本地 API 返回 HTTP ${res.status}（请核对配对令牌）`)
   }
   return await res.json()
 }
 
-export function buildProxyEnvPatch(line) {
+export function buildProxyEnvPatch(line, { nodeUseEnvProxy = true } = {}) {
   const httpProxy = `http://127.0.0.1:${line.localPort}`
   const socksProxy = `socks5h://127.0.0.1:${line.localPort}`
-  return {
+  const patch = {
     HTTP_PROXY: httpProxy,
     HTTPS_PROXY: httpProxy,
     ALL_PROXY: socksProxy,
@@ -112,11 +142,28 @@ export function buildProxyEnvPatch(line) {
     ANCHOR_IP_LINE: line.name,
     ANCHOR_IP_PORT: String(line.localPort),
   }
+  if (nodeUseEnvProxy) {
+    // Enables native Node.js 22/24 `fetch()` / undici to honor HTTP_PROXY/HTTPS_PROXY
+    patch.NODE_USE_ENV_PROXY = '1'
+  }
+  return patch
+}
+
+export function buildChildProcessEnv(
+  baseEnv = process.env,
+  envPatch = {},
+  { nodeUseEnvProxy = true } = {},
+) {
+  const env = { ...baseEnv, ...envPatch }
+  if (!nodeUseEnvProxy) {
+    delete env.NODE_USE_ENV_PROXY
+  }
+  return env
 }
 
 /**
- * Fail-Closed Pre-Flight Verification: resolves target line, rejects disabled or Kill-Switch paused lines,
- * and returns the exact proxy environment variables to inject into the wrapped developer command.
+ * Fail-Closed Pre-Flight Verification: resolves target line, rejects disabled, standby, non-listening,
+ * or Kill-Switch paused lines, and returns the exact proxy environment variables to inject.
  */
 export async function verifyLineForRun({
   port,
@@ -124,12 +171,16 @@ export async function verifyLineForRun({
   targetLineId = null,
   targetLocalPort = null,
   targetLineName = null,
+  nodeUseEnvProxy = true,
+  verifyExit = true,
+  strictMode = true,
   fetchImpl = fetch,
   retryDelayMs = 750,
   maxVerifyingRetries = 4,
 }) {
   let status = await fetchStudioStatus({ port, token, fetchImpl })
   const lines = status.lines || []
+  const nonStandbyLines = lines.filter((l) => !l.standby)
   if (lines.length === 0) {
     const err = new Error('AnchorIP Studio 当前未配置任何固定专线')
     err.exitCode = 2
@@ -141,23 +192,41 @@ export async function verifyLineForRun({
     matched = lines.find((l) => l.id === targetLineId) || null
   }
   if (!matched && targetLocalPort) {
-    matched = lines.find((l) => Number(l.localPort) === Number(targetLocalPort)) || null
+    matched =
+      nonStandbyLines.find((l) => Number(l.localPort) === Number(targetLocalPort)) ||
+      lines.find((l) => Number(l.localPort) === Number(targetLocalPort)) ||
+      null
   }
   if (!matched && targetLineName) {
     const q = String(targetLineName).trim().toLowerCase()
     matched =
+      nonStandbyLines.find((l) => l.name.toLowerCase() === q) ||
+      nonStandbyLines.find((l) => String(l.localPort) === q) ||
+      nonStandbyLines.find((l) => l.name.toLowerCase().includes(q)) ||
       lines.find((l) => l.name.toLowerCase() === q) ||
-      lines.find((l) => String(l.localPort) === q) ||
       lines.find((l) => l.name.toLowerCase().includes(q)) ||
       null
   }
   if (!matched && !targetLineId && !targetLocalPort && !targetLineName) {
-    matched = lines.find((l) => l.enabled) || lines[0]
+    matched =
+      nonStandbyLines.find((l) => l.enabled && Number(l.localPort) > 0) ||
+      nonStandbyLines[0] ||
+      null
   }
 
   if (!matched) {
     const err = new Error(
-      `未在 AnchorIP Studio 中找到目标专线 (${targetLineName || targetLineId || `:${targetLocalPort}`})`,
+      targetLineName || targetLineId || targetLocalPort
+        ? `未在 AnchorIP Studio 中找到目标专线 (${targetLineName || targetLineId || `:${targetLocalPort}`})`
+        : 'AnchorIP Studio 当前无可用非备用固定专线',
+    )
+    err.exitCode = 2
+    throw err
+  }
+
+  if (matched.standby || !matched.localPort || Number(matched.localPort) <= 0) {
+    const err = new Error(
+      `固定专线「${matched.name}」为备用待命线路或未分配本地端口，已阻止运行`,
     )
     err.exitCode = 2
     throw err
@@ -171,14 +240,22 @@ export async function verifyLineForRun({
 
   let snap = (status.snapshots || []).find((s) => s.lineId === matched.id) || null
   let attempts = 0
-  while (snap?.gateState === 'verifying' && attempts < maxVerifyingRetries) {
+  while (snap?.listening && snap?.gateState === 'verifying' && attempts < maxVerifyingRetries) {
     attempts += 1
     await new Promise((resolve) => setTimeout(resolve, retryDelayMs))
     status = await fetchStudioStatus({ port, token, fetchImpl })
     snap = (status.snapshots || []).find((s) => s.lineId === matched.id) || null
   }
 
-  if (snap && snap.gateState === 'verifying') {
+  if (!snap || !snap.listening) {
+    const err = new Error(
+      `[Fail-Closed 阻断] 专线「${matched.name}」(:${matched.localPort}) 本地网关未在监听状态，已拒绝执行命令以防暴露真实 IP`,
+    )
+    err.exitCode = 2
+    throw err
+  }
+
+  if (snap.gateState === 'verifying') {
     const err = new Error(
       `[零真空复核中] 专线「${matched.name}」(:${matched.localPort}) 正在执行固定出口一致性复核（${snap.pauseReason || '核验通过前暂不放行'}），请稍候 1~2 秒重试`,
     )
@@ -186,7 +263,7 @@ export async function verifyLineForRun({
     throw err
   }
 
-  if (snap && snap.gateState !== 'active') {
+  if (snap.gateState !== 'active') {
     const err = new Error(
       `[Fail-Closed 阻断] 专线「${matched.name}」(:${matched.localPort}) 当前处于 ${snap.gateState} 状态：${snap.pauseReason || '已触发防漂移熔断'}，已拒绝执行命令以防暴露真实 IP`,
     )
@@ -195,11 +272,116 @@ export async function verifyLineForRun({
   }
 
   const probe = status.probes?.[matched.id] || null
+  if (verifyExit && probe) {
+    if (probe.lockTriggered) {
+      const err = new Error(
+        `[Fail-Closed 阻断] 专线「${matched.name}」(:${matched.localPort}) 出口漂移锁定已触发，已拒绝执行命令`,
+      )
+      err.exitCode = 2
+      throw err
+    }
+    if (probe.rotationDetected) {
+      const err = new Error(
+        `[Fail-Closed 阻断] 专线「${matched.name}」(:${matched.localPort}) 检测到疑似伪静态/轮换出口 IP，已拒绝执行命令`,
+      )
+      err.exitCode = 2
+      throw err
+    }
+    if (strictMode && matched.protectionMode !== 'alertOnly' && probe.ok === false) {
+      const err = new Error(
+        `[Fail-Closed 阻断] 专线「${matched.name}」(:${matched.localPort}) 最近一次出口体检未通过（strict_mode=true），已拒绝执行命令`,
+      )
+      err.exitCode = 2
+      throw err
+    }
+  }
+
   return {
     line: matched,
     snapshot: snap,
     probe,
-    envPatch: buildProxyEnvPatch(matched),
+    envPatch: buildProxyEnvPatch(matched, { nodeUseEnvProxy }),
+  }
+}
+
+/**
+ * Safely launches an isolated browser workspace via AnchorIP Studio's local API,
+ * enforcing Fail-Closed line state and the backend's 24h anti-association cooldown lock.
+ */
+export async function launchWorkspaceViaApi({
+  port,
+  token,
+  workspaceQuery,
+  fetchImpl = fetch,
+}) {
+  const q = String(workspaceQuery || '').trim().toLowerCase()
+  if (!q) {
+    const err = new Error('请指定要启动的隔离工作空间名称或 ID')
+    err.exitCode = 1
+    throw err
+  }
+  const status = await fetchStudioStatus({ port, token, fetchImpl })
+  const workspaces = Array.isArray(status.workspaces) ? status.workspaces : []
+  const ws =
+    workspaces.find((w) => String(w.id || '').toLowerCase() === q) ||
+    workspaces.find((w) => String(w.name || '').toLowerCase() === q) ||
+    workspaces.find((w) => String(w.name || '').toLowerCase().includes(q)) ||
+    null
+  if (!ws) {
+    const err = new Error(`未找到匹配的工作空间：${workspaceQuery}`)
+    err.exitCode = 2
+    throw err
+  }
+  if (ws.kind && ws.kind !== 'browser') {
+    const err = new Error(
+      `工作空间「${ws.name}」类型为 ${ws.kind}（anchor browser start 仅支持启动隔离浏览器空间）`,
+    )
+    err.exitCode = 2
+    throw err
+  }
+  if (!ws.lineId) {
+    const err = new Error(`工作空间「${ws.name}」未绑定任何固定专线，已按 Fail-Closed 策略拒绝启动`)
+    err.exitCode = 2
+    throw err
+  }
+
+  const lines = Array.isArray(status.lines) ? status.lines : []
+  const matched = lines.find((l) => l.id === ws.lineId) || null
+  const snap = (status.snapshots || []).find((s) => s.lineId === ws.lineId) || null
+  if (
+    !matched ||
+    !matched.enabled ||
+    matched.standby ||
+    !matched.localPort ||
+    !snap ||
+    snap.listening === false ||
+    (snap.gateState !== 'active' && snap.gateState !== 'verifying')
+  ) {
+    const err = new Error(
+      `[Fail-Closed 阻断] 工作空间「${ws.name}」绑定的固定专线不可用或处于 ${snap?.gateState || 'stopped'} 状态，已拒绝启动浏览器`,
+    )
+    err.exitCode = 2
+    throw err
+  }
+
+  const res = await fetchImpl(`http://127.0.0.1:${port}/api/v1/workspaces/launch`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ workspaceId: ws.id }),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    const err = new Error(data.error || `启动工作空间失败（HTTP ${res.status}）`)
+    err.exitCode = 2
+    throw err
+  }
+  return {
+    workspace: ws,
+    cdpEndpoint: ws.cdpEnabled && ws.cdpPort ? `http://127.0.0.1:${ws.cdpPort}` : null,
+    message: data.message || `已启动工作空间 ${ws.name}`,
   }
 }
 

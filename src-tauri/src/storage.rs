@@ -123,8 +123,13 @@ pub fn parse_batch_proxy_lines(
     input: &str,
     existing: &[FixedLineConfig],
     default_chain_mode: ChainMode,
-) -> Vec<FixedLineConfig> {
-    let mut used: HashSet<u16> = existing.iter().map(|l| l.local_port).collect();
+    standby: bool,
+) -> Vec<(String, FixedLineConfig)> {
+    let mut used: HashSet<u16> = existing
+        .iter()
+        .filter(|l| !l.standby && l.local_port > 0)
+        .map(|l| l.local_port)
+        .collect();
     let mut result = Vec::new();
 
     for (idx, raw_line) in input.lines().enumerate() {
@@ -135,35 +140,50 @@ pub fn parse_batch_proxy_lines(
         let Some((endpoint, label)) = parse_single_proxy(trimmed) else {
             continue;
         };
-        let port = (18101..=18999)
-            .find(|p| !used.contains(p))
-            .unwrap_or(18101);
-        used.insert(port);
+        let port = if standby {
+            0
+        } else {
+            let p = (18101..=18999)
+                .find(|p| !used.contains(p))
+                .unwrap_or(18101);
+            used.insert(p);
+            p
+        };
 
         let name = label.unwrap_or_else(|| format!("专线 #{:02}", existing.len() + idx + 1));
-        result.push(FixedLineConfig {
-            id: format!("line_{}", &Uuid::new_v4().simple().to_string()[..10]),
-            name,
-            region_tag: String::new(),
-            local_port: port,
-            enabled: true,
-            chain_mode: default_chain_mode,
-            jump: None,
-            exit: endpoint,
-            lan_share: false,
-            lan_username: None,
-            lan_password: None,
-            manual_paused: false,
-            protection_mode: ProtectionMode::AlertOnly,
-            locked_ip: None,
-            locked_country_code: None,
-            provider_name: None,
-            expires_at: None,
-            monthly_cost_usd: None,
-            daily_traffic_limit_mb: None,
-            pause_on_traffic_limit: true,
-            note: String::new(),
-        });
+        result.push((
+            trimmed.to_owned(),
+            FixedLineConfig {
+                id: format!("line_{}", &Uuid::new_v4().simple().to_string()[..10]),
+                name,
+                region_tag: String::new(),
+                local_port: port,
+                enabled: true,
+                chain_mode: default_chain_mode,
+                jump: None,
+                exit: endpoint,
+                lan_share: false,
+                lan_username: None,
+                lan_password: None,
+                manual_paused: false,
+                quota_paused: false,
+                protection_mode: ProtectionMode::AlertOnly,
+                locked_ip: None,
+                locked_country_code: None,
+                provider_name: None,
+                expires_at: None,
+                monthly_cost_usd: None,
+                daily_traffic_limit_mb: None,
+                pause_on_traffic_limit: true,
+                billing_cycle_limit_gb: None,
+                billing_cycle_reset_day: None,
+                pause_on_cycle_limit: true,
+                tags: Vec::new(),
+                standby,
+                domain_guard: anchor_gateway::LineDomainGuard::default(),
+                note: String::new(),
+            },
+        ));
     }
 
     result
@@ -369,5 +389,23 @@ mod tests {
         assert_eq!(ep4.host, "2001:db8::1");
         assert_eq!(ep4.port, 1080);
         assert_eq!(lbl4.as_deref(), Some("IPv6"));
+
+        let sb = parse_batch_proxy_lines(
+            "socks5://203.0.113.10:1080#SB1\nsocks5://203.0.113.11:1080#SB2",
+            &[],
+            ChainMode::Direct,
+            true,
+        );
+        assert_eq!(sb.len(), 2);
+        assert!(sb[0].1.standby && sb[0].1.local_port == 0);
+        assert!(sb[1].1.standby && sb[1].1.local_port == 0);
+
+        let live = parse_batch_proxy_lines(
+            "socks5://203.0.113.12:1080#L1",
+            &[sb[0].1.clone()],
+            ChainMode::Direct,
+            false,
+        );
+        assert_eq!(live[0].1.local_port, 18101);
     }
 }

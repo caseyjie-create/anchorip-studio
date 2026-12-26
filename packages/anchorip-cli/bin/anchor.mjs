@@ -1,37 +1,57 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process'
+import fs from 'node:fs'
 import {
+  buildChildProcessEnv,
   buildSpawnSpec,
   fetchStudioStatus,
   findProjectConfig,
+  launchWorkspaceViaApi,
+  parsePairingInput,
   resolvePairingConfig,
   savePairingConfig,
   verifyLineForRun,
 } from '../lib/core.mjs'
 
+function readCliVersion() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+    return String(pkg.version || '1.2.0')
+  } catch {
+    return '1.2.0'
+  }
+}
+
 function printHelp() {
-  console.log(`AnchorIP Studio CLI (zero-dep Fail-Closed developer companion)
+  console.log(`AnchorIP Studio CLI v${readCliVersion()} (zero-dep Fail-Closed developer companion)
 
 Usage:
   anchor pair <port:token>                Save local API pairing token (~/.anchorip-cli.json)
   anchor status                           Show Studio upstream, lines, and verified exits
+  anchor doctor                           Diagnose pairing, .anchor-ip.yaml, Node proxy env & line health
   anchor check [--line <name|port>]       Fail-Closed pre-flight check for .anchor-ip.yaml or line
-  anchor run [--line <name|port>] -- <cmd> [args...]
-                                          Verify fixed IP line then run command with proxy env injected
+  anchor run [--line <name|port>] [--no-node-proxy] -- <cmd> [args...]
+                                          Verify fixed IP line then run command with proxy env + NODE_USE_ENV_PROXY=1
+  anchor browser start <workspace>        Fail-Closed launch of an isolated workspace (prints loopback CDP URL if enabled)
+  anchor -v, --version                    Print CLI version
 
 Examples:
   anchor pair 18199:ast_xxxxxxxx
+  anchor doctor
   anchor run -- claude
-  anchor run --line 18101 -- codex`)
+  anchor browser start "Claude Web"`)
 }
 
 function parseLineOption(args) {
   let lineOpt = null
+  let noNodeProxy = false
   const rest = []
   for (let i = 0; i < args.length; i += 1) {
     if (args[i] === '--line' && i + 1 < args.length) {
       lineOpt = args[i + 1]
       i += 1
+    } else if (args[i] === '--no-node-proxy') {
+      noNodeProxy = true
     } else if (args[i] === '--') {
       rest.push(...args.slice(i + 1))
       break
@@ -39,7 +59,7 @@ function parseLineOption(args) {
       rest.push(args[i])
     }
   }
-  return { lineOpt, rest }
+  return { lineOpt, noNodeProxy, rest }
 }
 
 async function main() {
@@ -51,14 +71,19 @@ async function main() {
     process.exit(0)
   }
 
+  if (cmd === '-v' || cmd === '--version') {
+    console.log(readCliVersion())
+    process.exit(0)
+  }
+
   if (cmd === 'pair') {
     const raw = (argv[1] || '').trim()
-    if (!raw) {
+    const { port, token } = parsePairingInput(raw)
+    if (!raw || !token) {
       console.error('用法：anchor pair 18199:ast_...')
       process.exit(1)
     }
-    const [portStr, token] = raw.includes(':') ? raw.split(':') : ['18199', raw]
-    const saved = savePairingConfig({ port: Number(portStr) || 18199, token })
+    const saved = savePairingConfig({ port, token })
     console.log(`[AnchorIP] 已保存配对信息至 ${saved.configFilePath} (本地 API :${saved.port})`)
     process.exit(0)
   }
@@ -72,7 +97,7 @@ async function main() {
     console.log(
       `Upstream: ${up?.reachable ? `OK (${up.countryCode || '-'}, ${up.latencyMs ?? 0}ms)` : 'Offline / Direct'}`,
     )
-    for (const line of status.lines || []) {
+    for (const line of (status.lines || []).filter((l) => !l.standby)) {
       const snap = (status.snapshots || []).find((s) => s.lineId === line.id)
       const probe = status.probes?.[line.id]
       console.log(
@@ -82,14 +107,92 @@ async function main() {
     process.exit(0)
   }
 
-  if (cmd === 'check' || cmd === 'run') {
-    const { lineOpt, rest } = parseLineOption(argv.slice(1))
+  if (cmd === 'doctor') {
+    console.log(`[AnchorIP Doctor] Node ${process.version} (${process.platform}/${process.arch})`)
+    console.log(
+      `  Pairing   : ${pairing.token ? `Configured (127.0.0.1:${pairing.port})` : 'MISSING — run: anchor pair 18199:ast_...'}`,
+    )
     const proj = findProjectConfig(process.cwd())
+    console.log(
+      `  Project   : ${proj ? `${proj.filePath} (line=${proj.line || proj.lineId || proj.localPort || 'auto'}, nodeUseEnvProxy=${proj.nodeUseEnvProxy})` : 'No .anchor-ip.yaml in parent dirs'}`,
+    )
+    const nodeMajor = Number(String(process.versions.node || '0').split('.')[0]) || 0
+    console.log(
+      `  NodeFetch : ${nodeMajor >= 22 ? 'Node >=22 detected — anchor run injects NODE_USE_ENV_PROXY=1 automatically' : 'Node <22 — HTTP_PROXY/HTTPS_PROXY injected (upgrade to Node 22+ for native fetch proxy)'}`,
+    )
+    if (!pairing.token) process.exit(1)
+
+    let status
+    try {
+      status = await fetchStudioStatus(pairing)
+    } catch (err) {
+      console.log(`  Studio API: OFFLINE (${err.message || err})`)
+      process.exit(1)
+    }
+
+    const enabledActiveLines = (status.lines || []).filter((l) => !l.standby && l.enabled)
+    const enabledIds = new Set(enabledActiveLines.map((l) => l.id))
+    const snaps = (status.snapshots || []).filter((s) => enabledIds.has(s.lineId))
+    const paused = snaps.filter((s) => !s.listening || s.gateState !== 'active')
+    console.log(
+      `  Studio API: OK (v${status.version}) · ${enabledActiveLines.length} active lines · ${paused.length} paused/verifying · DomainGuard=${status.domainGuardEnabled ? 'ON' : 'OFF'}`,
+    )
+
+    if (proj) {
+      try {
+        const verified = await verifyLineForRun({
+          ...pairing,
+          targetLineId: proj.lineId || null,
+          targetLocalPort: proj.localPort || null,
+          targetLineName: proj.line || null,
+          nodeUseEnvProxy: proj.nodeUseEnvProxy !== false,
+          verifyExit: proj.verifyExit !== false,
+          strictMode: proj.strictMode !== false,
+        })
+        const exitInfo = verified.probe?.exitIp
+          ? `${verified.probe.exitIp} (${verified.probe.grade || '-'})`
+          : 'active'
+        console.log(
+          `  TargetLine: HEALTHY — ${verified.line.name} (127.0.0.1:${verified.line.localPort}) · ${exitInfo}`,
+        )
+      } catch (err) {
+        console.log(`  TargetLine: UNHEALTHY — ${err.message || err}`)
+        process.exit(err.exitCode || 2)
+      }
+    }
+    process.exit(0)
+  }
+
+  if (cmd === 'browser') {
+    const sub = argv[1]
+    const wsQuery = argv.slice(2).filter((a) => !a.startsWith('--')).join(' ').trim()
+    if (sub !== 'start' || !wsQuery) {
+      console.error('用法：anchor browser start <工作空间名称或ID>')
+      process.exit(1)
+    }
+    const launched = await launchWorkspaceViaApi({
+      ...pairing,
+      workspaceQuery: wsQuery,
+    })
+    console.log(`[AnchorIP] ✓ ${launched.message}`)
+    if (launched.cdpEndpoint) {
+      console.log(`[AnchorIP] CDP Endpoint (loopback only): ${launched.cdpEndpoint}`)
+    }
+    process.exit(0)
+  }
+
+  if (cmd === 'check' || cmd === 'run') {
+    const { lineOpt, noNodeProxy, rest } = parseLineOption(argv.slice(1))
+    const proj = findProjectConfig(process.cwd())
+    const useNodeProxy = !noNodeProxy && (proj ? proj.nodeUseEnvProxy !== false : true)
     const result = await verifyLineForRun({
       ...pairing,
       targetLineId: lineOpt ? null : proj?.lineId || null,
       targetLocalPort: lineOpt && /^\d+$/.test(lineOpt) ? Number(lineOpt) : lineOpt ? null : proj?.localPort || null,
       targetLineName: lineOpt && !/^\d+$/.test(lineOpt) ? lineOpt : lineOpt ? null : proj?.line || null,
+      nodeUseEnvProxy: useNodeProxy,
+      verifyExit: proj ? proj.verifyExit !== false : true,
+      strictMode: proj ? proj.strictMode !== false : true,
     })
 
     const exitSummary = result.probe?.exitIp
@@ -108,11 +211,18 @@ async function main() {
       process.exit(1)
     }
 
+    const childEnv = buildChildProcessEnv(process.env, result.envPatch, {
+      nodeUseEnvProxy: useNodeProxy,
+    })
     const spec = buildSpawnSpec(rest, process.platform, process.env)
     const child = spawn(spec.command, spec.args, {
       ...spec.options,
       stdio: 'inherit',
-      env: { ...process.env, ...result.envPatch },
+      env: childEnv,
+    })
+    child.on('error', (err) => {
+      console.error(`[AnchorIP] 无法启动命令 ${spec.command}: ${err.message}`)
+      process.exit(127)
     })
     child.on('exit', (code, signal) => {
       if (signal) process.exit(1)

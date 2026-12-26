@@ -110,7 +110,25 @@ export function DashboardView({
 }) {
   const { config, snapshots, upstreamHealth, probes, events, dailyTrafficBytes } = state
   const isEn = config.language === 'en'
-  const [selectedLineId, setSelectedLineId] = useState<string>(config.lines[0]?.id ?? '')
+  const activePoolLines = useMemo(
+    () => config.lines.filter((l) => !l.standby && l.localPort > 0),
+    [config.lines],
+  )
+  const standbyCount = useMemo(
+    () => config.lines.filter((l) => l.standby || l.localPort <= 0).length,
+    [config.lines],
+  )
+  const activeLineIds = useMemo(
+    () => new Set(activePoolLines.map((l) => l.id)),
+    [activePoolLines],
+  )
+  const activeSnapshots = useMemo(
+    () => snapshots.filter((s) => activeLineIds.has(s.lineId)),
+    [snapshots, activeLineIds],
+  )
+  const [selectedLineId, setSelectedLineId] = useState<string>(
+    () => config.lines.find((l) => !l.standby && l.localPort > 0)?.id ?? '',
+  )
 
   // Live traffic throughput tracker
   const totalBytesUp = useMemo(() => snapshots.reduce((s, x) => s + x.bytesUp, 0), [snapshots])
@@ -138,18 +156,21 @@ export function DashboardView({
     prevTrafficRef.current = { ts: now, up: totalBytesUp, down: totalBytesDown }
   }, [totalBytesUp, totalBytesDown])
 
-  const activeLine = config.lines.find((l) => l.id === selectedLineId) ?? config.lines[0]
+  const activeLine =
+    activePoolLines.find((l) => l.id === selectedLineId) ?? activePoolLines[0]
   const activeProbe = activeLine ? probes[activeLine.id] : undefined
-  const activeSnap = activeLine ? snapshots.find((s) => s.lineId === activeLine.id) : undefined
+  const activeSnap = activeLine
+    ? activeSnapshots.find((s) => s.lineId === activeLine.id)
+    : undefined
   const localApiPort = config.localApiPort || 18199
   const browserVerifyUrl = `http://127.0.0.1:${localApiPort}/verify${
-    activeLine ? `?port=${activeLine.localPort}` : ''
+    activeLine && activeLine.localPort > 0 ? `?port=${activeLine.localPort}` : ''
   }`
 
   const mapRoutes: MapArcItem[] = useMemo(() => {
-    return config.lines.map((line) => {
+    return activePoolLines.map((line) => {
       const probe = probes[line.id]
-      const snap = snapshots.find((s) => s.lineId === line.id)
+      const snap = activeSnapshots.find((s) => s.lineId === line.id)
       const geo = resolveRouteGeo(line, probe, upstreamHealth)
       const status: MapArcItem['status'] =
         snap?.gateState === 'pausedByLock' ||
@@ -174,13 +195,13 @@ export function DashboardView({
         selected: activeLine?.id === line.id,
       }
     })
-  }, [config.lines, probes, snapshots, upstreamHealth, activeLine?.id])
+  }, [activePoolLines, probes, activeSnapshots, upstreamHealth, activeLine?.id])
 
-  const pausedLines = snapshots.filter((s) => s.gateState === 'pausedByLock')
-  const verifyingLines = snapshots.filter((s) => s.gateState === 'verifying')
+  const pausedLines = activeSnapshots.filter((s) => s.gateState === 'pausedByLock')
+  const verifyingLines = activeSnapshots.filter((s) => s.gateState === 'verifying')
   const bypassLeaks = (state.bypassAudits ?? []).filter((a) => a.directBypassCount > 0)
-  const listeningCount = snapshots.filter((s) => s.listening).length
-  const exactLockCount = config.lines.filter((l) => l.protectionMode === 'exactIpLock').length
+  const listeningCount = activeSnapshots.filter((s) => s.listening).length
+  const exactLockCount = activePoolLines.filter((l) => l.protectionMode === 'exactIpLock').length
   const todayStart = new Date()
   todayStart.setHours(0, 0, 0, 0)
   const todayAnomalies = events.filter(
@@ -249,7 +270,7 @@ export function DashboardView({
   const displayedExitIp = maskIpDisplay(activeProbe?.exitIp ?? activeLine?.exit.host, masked)
   const localProxyAddr = activeLine
     ? `127.0.0.1:${masked ? '••••' : activeLine.localPort}`
-    : '127.0.0.1:18081'
+    : '127.0.0.1:18101'
 
   const activeDailyBytes = activeLine
     ? (dailyTrafficBytes?.[activeLine.id] ?? (activeSnap ? activeSnap.bytesDown + activeSnap.bytesUp : 0))
@@ -410,7 +431,10 @@ export function DashboardView({
           <div className="kpi-tile-num mono">
             {listeningCount}{' '}
             <span className="muted" style={{ fontSize: 13, fontWeight: 500 }}>
-              / {config.lines.length}
+              / {activePoolLines.length}
+              {standbyCount > 0
+                ? bi(` (+${standbyCount} 热备)`, ` (+${standbyCount} standby)`)
+                : ''}
             </span>
           </div>
           <div className="muted" style={{ fontSize: 11.5 }}>
@@ -884,8 +908,10 @@ export function DashboardView({
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {config.workspaces.map((ws) => {
-                  const line = config.lines.find((l) => l.id === ws.lineId)
-                  const snap = line ? snapshots.find((s) => s.lineId === line.id) : undefined
+                  const rawLine = config.lines.find((l) => l.id === ws.lineId)
+                  const line =
+                    rawLine && !rawLine.standby && rawLine.localPort > 0 ? rawLine : undefined
+                  const snap = line ? activeSnapshots.find((s) => s.lineId === line.id) : undefined
                   const paused =
                     snap?.gateState === 'pausedByLock' || snap?.gateState === 'pausedManual'
                   const engineLabel =
@@ -954,11 +980,19 @@ export function DashboardView({
                               whiteSpace: 'nowrap',
                               marginTop: 1,
                             }}
-                            title={line ? `${line.name} (:${line.localPort})` : undefined}
+                            title={
+                              line
+                                ? `${line.name} (:${line.localPort})`
+                                : rawLine?.standby
+                                  ? `${rawLine.name} (${bi('热备池', 'Standby')})`
+                                  : undefined
+                            }
                           >
                             {line
                               ? `${line.name} · :${masked ? '••••' : line.localPort}`
-                              : bi('专线缺失', 'No line')}
+                              : rawLine?.standby
+                                ? bi(`${rawLine.name} · 热备池`, `${rawLine.name} · Standby`)
+                                : bi('专线缺失', 'No line')}
                           </div>
                         </div>
                       </div>

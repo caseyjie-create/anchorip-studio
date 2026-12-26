@@ -1,7 +1,28 @@
 import { Download, ExternalLink, RefreshCw, Rocket, ShieldCheck, X } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { downloadAndInstallUpdate, openExternal } from '../api'
 import type { LatestReleaseInfo } from '../types'
+
+function detectInitialIntelMac(isMac: boolean): boolean {
+  if (!isMac || typeof window === 'undefined') return false
+  try {
+    const canvas = document.createElement('canvas')
+    const gl =
+      (canvas.getContext('webgl') as WebGLRenderingContext | null) ||
+      (canvas.getContext('experimental-webgl') as WebGLRenderingContext | null)
+    if (gl) {
+      const dbg = gl.getExtension('WEBGL_debug_renderer_info')
+      if (dbg) {
+        const renderer = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '')
+        if (/Apple M\d|Apple GPU/i.test(renderer)) return false
+        if (/Intel|AMD|Radeon/i.test(renderer)) return true
+      }
+    }
+  } catch {
+    // Fall back to default Apple Silicon macOS build
+  }
+  return false
+}
 
 export function UpdatePromptModal({
   currentVersion,
@@ -25,9 +46,48 @@ export function UpdatePromptModal({
 
   const isMac =
     typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)
+  const [useIntelMac, setUseIntelMac] = useState<boolean>(() => detectInitialIntelMac(isMac))
+
+  useEffect(() => {
+    if (!isMac || typeof navigator === 'undefined') return
+    const uaData = (
+      navigator as Navigator & {
+        userAgentData?: {
+          getHighEntropyValues?: (hints: string[]) => Promise<{ architecture?: string }>
+        }
+      }
+    ).userAgentData
+    if (!uaData?.getHighEntropyValues) return
+    let active = true
+    void uaData
+      .getHighEntropyValues(['architecture'])
+      .then((vals) => {
+        if (!active || !vals.architecture) return
+        if (vals.architecture.toLowerCase().includes('x86')) setUseIntelMac(true)
+        else if (vals.architecture.toLowerCase().includes('arm')) setUseIntelMac(false)
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [isMac])
+
+  const hasMacArmAsset = Boolean(release.macosDownloadUrl?.trim())
+  const hasMacIntelAsset = Boolean(release.macosIntelDownloadUrl?.trim())
+  const effectiveIntelMac = isMac && ((useIntelMac && hasMacIntelAsset) || (!hasMacArmAsset && hasMacIntelAsset))
+
   const directInstallerUrl = isMac
-    ? release.macosDownloadUrl || null
-    : release.downloadUrl || null
+    ? effectiveIntelMac
+      ? release.macosIntelDownloadUrl?.trim() || null
+      : release.macosDownloadUrl?.trim() || null
+    : release.downloadUrl?.trim() || null
+
+  // Strictly select platform-appropriate SHA-256; never pass Windows `.exe` `release.sha256` on macOS!
+  const activeSha256 = isMac
+    ? effectiveIntelMac
+      ? release.macosIntelSha256?.trim() || null
+      : release.macosSha256?.trim() || null
+    : release.sha256?.trim() || null
 
   const rawNotes =
     (lang === 'en' ? release.notesEn || release.notes : release.notes || release.notesEn) || ''
@@ -48,7 +108,7 @@ export function UpdatePromptModal({
       const msg = await downloadAndInstallUpdate({
         version: release.version,
         downloadUrl: directInstallerUrl,
-        expectedSha256: release.sha256 ?? null,
+        expectedSha256: activeSha256,
       })
       setInstalling(false)
       onNotify('ok', msg)
@@ -129,11 +189,33 @@ export function UpdatePromptModal({
                 {bi('无损覆盖升级 · 保留全部专线、空间与分流配置', 'Keeps all lines, workspaces & PAC rules intact')}
               </span>
             )}
-            {release.sha256 && (
-              <span className="pill pill-info mono" title={`SHA-256: ${release.sha256}`}>
+            {activeSha256 && (
+              <span className="pill pill-info mono" title={`SHA-256: ${activeSha256}`}>
                 <ShieldCheck size={11} />
                 {bi('SHA-256 完整性校验', 'SHA-256 Verified')}
               </span>
+            )}
+            {isMac && hasMacArmAsset && hasMacIntelAsset && (
+              <div className="segmented" style={{ marginLeft: 'auto' }}>
+                <button
+                  type="button"
+                  disabled={installing}
+                  aria-pressed={!effectiveIntelMac}
+                  onClick={() => setUseIntelMac(false)}
+                  style={{ fontSize: 11, padding: '1px 7px', minHeight: 22 }}
+                >
+                  Apple Silicon
+                </button>
+                <button
+                  type="button"
+                  disabled={installing}
+                  aria-pressed={effectiveIntelMac}
+                  onClick={() => setUseIntelMac(true)}
+                  style={{ fontSize: 11, padding: '1px 7px', minHeight: 22 }}
+                >
+                  Intel x64
+                </button>
+              </div>
             )}
           </div>
 

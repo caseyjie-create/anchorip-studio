@@ -40,15 +40,19 @@ import type {
   AntidetectStatus,
   ChainMode,
   DashboardState,
+  DomainGuardMode,
   FixedLineConfig,
   LanFirewallStatus,
   LineDiagnosisReport,
+  PreverifiedBatchImportItem,
   ProbeReport,
   ProtectionMode,
   ProxyProtocol,
   SiteCheckResult,
 } from '../types'
 import { encodeQrMatrix } from '../utils/qrcode'
+import { AntidetectAuditPanel } from './AntidetectAuditPanel'
+import { BatchVerifyModal } from './BatchVerifyModal'
 import { ChainModePicker, parseQuickProxy, recommendChainMode } from './ChainModePicker'
 import { PurityScorecard } from './PurityScorecard'
 
@@ -70,6 +74,7 @@ export function LinesPoolView({
   onUpsertLine,
   onCreateAndProbeLine,
   onReplaceLineExit,
+  onPromoteStandby,
   onBatchImport,
   onDeleteLine,
   onProbeLine,
@@ -102,7 +107,12 @@ export function LinesPoolView({
     expiresAt?: string | null
     monthlyCostUsd?: number | null
   }) => Promise<void>
-  onBatchImport: (raw: string, chainMode: ChainMode) => Promise<void>
+  onBatchImport: (
+    raw: string,
+    chainMode: ChainMode,
+    options?: { standby?: boolean; preverified?: PreverifiedBatchImportItem[] },
+  ) => Promise<void>
+  onPromoteStandby?: (targetLineId: string, standbyLineId: string) => Promise<void>
   onDeleteLine: (lineId: string) => Promise<void>
   onProbeLine: (lineId: string) => void
   onProbeAll: () => void
@@ -135,6 +145,8 @@ export function LinesPoolView({
   const [lineModalOpen, setLineModalOpen] = useState(false)
   const [editingLine, setEditingLine] = useState<FixedLineConfig | null>(null)
   const [batchOpen, setBatchOpen] = useState(false)
+  const [batchVerifyOpen, setBatchVerifyOpen] = useState(false)
+  const [selectedTag, setSelectedTag] = useState<string>('all')
   const [expandedLineId, setExpandedLineId] = useState<string | null>(config.lines[0]?.id ?? null)
   const [detailTab, setDetailTab] = useState<'purity' | 'health' | 'connect'>('purity')
   const [batchText, setBatchText] = useState('')
@@ -189,22 +201,32 @@ export function LinesPoolView({
     void checkLanFirewallStatus(lanTarget.localPort).then(setLanFirewall)
   }, [lanTarget?.id, lanTarget?.lanShare, lanTarget?.localPort])
 
+  const activePortLines = useMemo(
+    () => config.lines.filter((l) => !l.standby && l.localPort > 0),
+    [config.lines],
+  )
+  const enabledActivePortLines = useMemo(
+    () => activePortLines.filter((l) => l.enabled),
+    [activePortLines],
+  )
+
   const openAntidetectHub = () => {
-    const minPort = config.lines.length
-      ? Math.min(...config.lines.map((l) => l.localPort))
+    const minPort = activePortLines.length
+      ? Math.min(...activePortLines.map((l) => l.localPort))
       : 18101
-    setPoolStartPort(String(minPort))
+    setPoolStartPort(String(minPort > 0 ? minPort : 18101))
     setHubLogs([])
     setAntidetectOpen(true)
     void detectAntidetectBrowsers().then(setAntidetectStatus)
   }
 
   const handlePushToAntidetect = async (vendor: 'adspower' | 'bitbrowser') => {
+    if (enabledActivePortLines.length === 0) return
     setHubBusy(vendor)
     try {
       const res = await pushLinesToAntidetectBrowser({
         vendor,
-        lineIds: config.lines.filter((l) => l.enabled).map((l) => l.id),
+        lineIds: enabledActivePortLines.map((l) => l.id),
         apiKey: adsApiKey.trim() || null,
       })
       setHubLogs(res.details)
@@ -227,7 +249,14 @@ export function LinesPoolView({
   }
 
   const handleDownloadPoolTemplate = async (format: string, ext: string) => {
-    const content = await exportPortPoolTemplate(format)
+    if (enabledActivePortLines.length === 0) {
+      onNotify('error', bi('当前暂无已启用的在网端口专线可导出（热备池不分配本地端口）', 'No enabled port-bound lines to export'))
+      return
+    }
+    const content = await exportPortPoolTemplate(
+      format,
+      enabledActivePortLines.map((l) => l.id),
+    )
     const blob = new Blob(['\uFEFF' + content], { type: 'text/plain;charset=utf-8' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
@@ -244,14 +273,19 @@ export function LinesPoolView({
       onNotify('error', bi('起始端口请输入 1024 ~ 60000 之间的数字', 'Port must be 1024..60000'))
       return
     }
+    if (activePortLines.length === 0) return
     setHubBusy('reassign')
     try {
       await reassignPoolPorts(p)
       onNotify(
         'ok',
         bi(
-          `端口池已按 :${p} ~ :${p + Math.max(0, config.lines.length - 1)} 连续重排并无缝生效`,
-          `Reassigned sequential ports starting from :${p}`,
+          `端口池已按 :${p} ~ :${p + Math.max(0, activePortLines.length - 1)} 连续重排并无缝生效${
+            config.lines.length > activePortLines.length
+              ? `（${config.lines.length - activePortLines.length} 条热备池保持不占端口）`
+              : ''
+          }`,
+          `Reassigned ${activePortLines.length} sequential port(s) starting from :${p}`,
         ),
       )
     } catch (err) {
@@ -363,6 +397,14 @@ export function LinesPoolView({
   const [monthlyCost, setMonthlyCost] = useState('')
   const [dailyLimitMb, setDailyLimitMb] = useState('')
   const [pauseOnLimit, setPauseOnLimit] = useState(true)
+  const [cycleLimitGb, setCycleLimitGb] = useState('')
+  const [cycleResetDay, setCycleResetDay] = useState('1')
+  const [pauseOnCycleLimit, setPauseOnCycleLimit] = useState(true)
+  const [tagsInput, setTagsInput] = useState('')
+  const [standby, setStandby] = useState(false)
+  const [domainGuardMode, setDomainGuardMode] = useState<DomainGuardMode>('off')
+  const [domainGuardRulesText, setDomainGuardRulesText] = useState('')
+  const [domainGuardBlockHeavy, setDomainGuardBlockHeavy] = useState(false)
   const [note, setNote] = useState('')
 
   const poolStats = useMemo(() => {
@@ -432,10 +474,28 @@ export function LinesPoolView({
     return map
   }, [config.lines, config.workspaces, config.pacRules, config.appRoutes])
 
+  const allTags = useMemo(() => {
+    const set = new Set<string>()
+    for (const l of config.lines) {
+      for (const t of l.tags ?? []) {
+        if (t.trim()) set.add(t.trim())
+      }
+    }
+    return Array.from(set).sort()
+  }, [config.lines])
+
+  const standbyLines = useMemo(() => config.lines.filter((l) => l.standby), [config.lines])
+
   const filteredLines = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
-    if (!q) return config.lines
     return config.lines.filter((line) => {
+      if (selectedTag === '__standby__' && !line.standby) return false
+      if (selectedTag !== 'all' && selectedTag !== '__standby__') {
+        if (!(line.tags ?? []).some((t) => t.toLowerCase() === selectedTag.toLowerCase())) {
+          return false
+        }
+      }
+      if (!q) return true
       const p = probes[line.id]
       const hay = [
         line.name,
@@ -443,6 +503,7 @@ export function LinesPoolView({
         line.exit.host,
         line.providerName ?? '',
         line.note ?? '',
+        ...(line.tags ?? []),
         p?.exitIp ?? '',
         p?.country ?? '',
         p?.countryCode ?? '',
@@ -453,7 +514,7 @@ export function LinesPoolView({
         .toLowerCase()
       return hay.includes(q)
     })
-  }, [config.lines, probes, searchQuery])
+  }, [config.lines, probes, searchQuery, selectedTag])
 
   const upstreamOk = Boolean(state.upstreamHealth?.reachable)
 
@@ -481,6 +542,14 @@ export function LinesPoolView({
     setMonthlyCost('')
     setDailyLimitMb('')
     setPauseOnLimit(true)
+    setCycleLimitGb('')
+    setCycleResetDay('1')
+    setPauseOnCycleLimit(true)
+    setTagsInput('')
+    setStandby(false)
+    setDomainGuardMode('off')
+    setDomainGuardRulesText('')
+    setDomainGuardBlockHeavy(false)
     setNote('')
     setLineModalOpen(true)
   }
@@ -490,7 +559,7 @@ export function LinesPoolView({
     setQuickPaste('')
     setShowAdvancedFields(true)
     setName(line.name)
-    setLocalPort(String(line.localPort))
+    setLocalPort(line.localPort > 0 ? String(line.localPort) : '')
     setEnabled(line.enabled)
     setProtocol(line.exit.protocol)
     setHost(line.exit.host)
@@ -508,6 +577,14 @@ export function LinesPoolView({
     setMonthlyCost(line.monthlyCostUsd != null ? String(line.monthlyCostUsd) : '')
     setDailyLimitMb(line.dailyTrafficLimitMb != null ? String(line.dailyTrafficLimitMb) : '')
     setPauseOnLimit(line.pauseOnTrafficLimit ?? true)
+    setCycleLimitGb(line.billingCycleLimitGb != null ? String(line.billingCycleLimitGb) : '')
+    setCycleResetDay(String(line.billingCycleResetDay ?? 1))
+    setPauseOnCycleLimit(line.pauseOnCycleLimit ?? true)
+    setTagsInput((line.tags ?? []).join(', '))
+    setStandby(Boolean(line.standby))
+    setDomainGuardMode(line.domainGuard?.mode ?? 'off')
+    setDomainGuardRulesText((line.domainGuard?.rules ?? []).join('\n'))
+    setDomainGuardBlockHeavy(Boolean(line.domainGuard?.blockHeavyUpdates))
     setNote(line.note ?? '')
     setLineModalOpen(true)
   }
@@ -633,12 +710,56 @@ export function LinesPoolView({
   const handleSaveLine = async () => {
     const parsedPort = Number(port)
     if (!host.trim() || !parsedPort || !jumpValid) return
-    const parsedLocal = Number(localPort)
+    const parsedGuardRules = domainGuardRulesText
+      .split(/[\r\n,，]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    if (domainGuardMode === 'strictWhitelist' && parsedGuardRules.length === 0) {
+      onNotify(
+        'error',
+        bi(
+          '开启「严格白名单」模式时，请至少填写 1 条允许访问的域名或 IPv4 网段',
+          'Strict Whitelist mode requires at least 1 allowed domain or IPv4 CIDR rule',
+        ),
+      )
+      return
+    }
+
+    const parsedDailyLimitMb = (() => {
+      const t = dailyLimitMb.trim()
+      if (!t) return null
+      const n = Number(t)
+      if (!Number.isFinite(n) || n <= 0) return null
+      return Math.max(1, Math.round(n))
+    })()
+
+    const parsedCycleLimitGb = (() => {
+      const t = cycleLimitGb.trim()
+      if (!t) return null
+      const n = Number(t)
+      if (!Number.isFinite(n) || n <= 0) return null
+      return Math.round(n * 100) / 100
+    })()
+
+    const parsedMonthlyCost = (() => {
+      const t = monthlyCost.trim()
+      if (!t) return null
+      const n = Number(t)
+      return Number.isFinite(n) && n >= 0 ? n : null
+    })()
+
+    const parsedLocal = standby ? 0 : Number(localPort)
     const payload: FixedLineConfig = {
       id: editingLine?.id ?? '',
       name: name.trim() || `${host.trim()}:${parsedPort}`,
       regionTag: editingLine?.regionTag ?? '',
-      localPort: parsedLocal > 0 ? parsedLocal : editingLine?.localPort ?? 0,
+      localPort: standby
+        ? 0
+        : parsedLocal > 0
+          ? parsedLocal
+          : editingLine && !editingLine.standby
+            ? editingLine.localPort
+            : 0,
       enabled,
       chainMode,
       jump:
@@ -658,10 +779,11 @@ export function LinesPoolView({
         username: username.trim() || null,
         password: password.trim() || null,
       },
-      lanShare: editingLine?.lanShare ?? false,
+      lanShare: standby ? false : editingLine?.lanShare ?? false,
       lanUsername: editingLine?.lanUsername ?? null,
       lanPassword: editingLine?.lanPassword ?? null,
       manualPaused: editingLine?.manualPaused ?? false,
+      quotaPaused: editingLine?.quotaPaused ?? false,
       protectionMode: editingLine
         ? editingLine.protectionMode
         : autoLockOnAdd
@@ -671,17 +793,40 @@ export function LinesPoolView({
       lockedCountryCode: editingLine?.lockedCountryCode ?? null,
       providerName: providerName.trim() || null,
       expiresAt: expiresAt.trim() || null,
-      monthlyCostUsd: monthlyCost.trim() ? Number(monthlyCost) || null : null,
-      dailyTrafficLimitMb: dailyLimitMb.trim() ? Math.max(1, Math.round(Number(dailyLimitMb) || 0)) || null : null,
+      monthlyCostUsd: parsedMonthlyCost,
+      dailyTrafficLimitMb: parsedDailyLimitMb,
       pauseOnTrafficLimit: pauseOnLimit,
+      billingCycleLimitGb: parsedCycleLimitGb,
+      billingCycleResetDay:
+        parsedCycleLimitGb != null
+          ? Math.max(1, Math.min(31, Math.round(Number(cycleResetDay) || 1)))
+          : null,
+      pauseOnCycleLimit,
+      tags: tagsInput
+        .split(/[,，\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+      standby,
+      domainGuard: {
+        mode: domainGuardMode,
+        rules: parsedGuardRules,
+        blockHeavyUpdates: domainGuardBlockHeavy,
+      },
       note: note.trim(),
     }
-    setLineModalOpen(false)
-    if (editingLine) {
-      await onUpsertLine(payload)
-    } else {
-      const res = await onCreateAndProbeLine(payload)
-      if (res?.line) setExpandedLineId(res.line.id)
+    try {
+      if (editingLine) {
+        await onUpsertLine(payload)
+        setLineModalOpen(false)
+      } else {
+        const res = await onCreateAndProbeLine(payload)
+        if (res?.line) {
+          setExpandedLineId(res.line.id)
+          setLineModalOpen(false)
+        }
+      }
+    } catch {
+      // Keep modal open when save fails so user can adjust fields without re-entering
     }
   }
 
@@ -699,13 +844,27 @@ export function LinesPoolView({
 
   const handleBatchSubmit = async () => {
     if (!batchText.trim()) return
-    await onBatchImport(batchText, batchChainMode)
-    setBatchText('')
-    setBatchOpen(false)
+    try {
+      await onBatchImport(batchText, batchChainMode)
+      setBatchText('')
+      setBatchOpen(false)
+    } catch {
+      // Keep modal open on parse/import error
+    }
   }
 
   const handleExportLocalPorts = (fmt: 'adspower' | 'bitbrowser' | 'plain') => {
-    const active = config.lines.filter((l) => l.enabled)
+    const active = config.lines.filter((l) => l.enabled && !l.standby && l.localPort > 0)
+    if (active.length === 0) {
+      onNotify(
+        'error',
+        bi(
+          '当前没有已启用的在网端口专线可复制（热备池 IP 不占用本地监听端口）',
+          'No enabled port-bound lines available to copy',
+        ),
+      )
+      return
+    }
     let text = ''
     let label = ''
     if (fmt === 'adspower') {
@@ -820,6 +979,17 @@ export function LinesPoolView({
             className="action-menu-item"
             onClick={() => {
               setPoolToolsMenu(null)
+              setBatchVerifyOpen(true)
+            }}
+          >
+            <FlaskConical size={13} />
+            <span>{bi('批量购前验货对比台（最多 50 条）', 'Batch Pre-Verify Workbench (Up to 50)')}</span>
+          </button>
+          <button
+            type="button"
+            className="action-menu-item"
+            onClick={() => {
+              setPoolToolsMenu(null)
               setBatchOpen(true)
             }}
           >
@@ -854,7 +1024,7 @@ export function LinesPoolView({
           <button
             type="button"
             className="action-menu-item"
-            disabled={config.lines.length === 0}
+            disabled={enabledActivePortLines.length === 0}
             onClick={() => {
               setPoolToolsMenu(null)
               handleExportLocalPorts('adspower')
@@ -866,7 +1036,7 @@ export function LinesPoolView({
           <button
             type="button"
             className="action-menu-item"
-            disabled={config.lines.length === 0}
+            disabled={enabledActivePortLines.length === 0}
             onClick={() => {
               setPoolToolsMenu(null)
               handleExportLocalPorts('bitbrowser')
@@ -878,7 +1048,7 @@ export function LinesPoolView({
           <button
             type="button"
             className="action-menu-item"
-            disabled={config.lines.length === 0}
+            disabled={enabledActivePortLines.length === 0}
             onClick={() => {
               setPoolToolsMenu(null)
               handleExportLocalPorts('plain')
@@ -1074,6 +1244,49 @@ export function LinesPoolView({
               </span>
             </div>
 
+            {(allTags.length > 0 || standbyLines.length > 0) && (
+              <div
+                style={{
+                  padding: '7px 14px',
+                  display: 'flex',
+                  gap: 6,
+                  flexWrap: 'wrap',
+                  borderBottom: '1px solid var(--gh-border-muted)',
+                  background: 'var(--gh-subtle)',
+                }}
+              >
+                <button
+                  type="button"
+                  className={`btn btn-sm ${selectedTag === 'all' ? 'btn-primary' : ''}`}
+                  style={{ height: 24, fontSize: 11, padding: '0 8px' }}
+                  onClick={() => setSelectedTag('all')}
+                >
+                  {bi(`全部 (${config.lines.length})`, `All (${config.lines.length})`)}
+                </button>
+                {allTags.map((tag) => (
+                  <button
+                    key={tag}
+                    type="button"
+                    className={`btn btn-sm ${selectedTag === tag ? 'btn-primary' : ''}`}
+                    style={{ height: 24, fontSize: 11, padding: '0 8px' }}
+                    onClick={() => setSelectedTag(tag)}
+                  >
+                    #{tag}
+                  </button>
+                ))}
+                {standbyLines.length > 0 && (
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${selectedTag === '__standby__' ? 'btn-primary' : ''}`}
+                    style={{ height: 24, fontSize: 11, padding: '0 8px' }}
+                    onClick={() => setSelectedTag('__standby__')}
+                  >
+                    {bi(`热备池 (${standbyLines.length})`, `Standby (${standbyLines.length})`)}
+                  </button>
+                )}
+              </div>
+            )}
+
             {(poolStats.duplicateGroupCount > 0 || poolStats.sameSubnetGroupCount > 0) && (
               <div
                 style={{
@@ -1176,22 +1389,26 @@ export function LinesPoolView({
                           }`}
                         />
                         <strong style={{ fontSize: 13.5, color: 'var(--gh-fg)' }}>{line.name}</strong>
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          style={{ height: 22, padding: '0 6px', fontSize: 11 }}
-                          title={bi('复制本地混合端口地址', 'Copy local mixed port')}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            onCopyText(
-                              `http://127.0.0.1:${line.localPort}`,
-                              bi(`已复制本地端口 127.0.0.1:${line.localPort}`, `Copied 127.0.0.1:${line.localPort}`),
-                            )
-                          }}
-                        >
-                          <Copy size={10} />
-                          <span className="mono">:{masked ? '••••' : line.localPort}</span>
-                        </button>
+                        {line.standby || line.localPort <= 0 ? (
+                          <span className="pill pill-info">{bi('热备池', 'Standby')}</span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            style={{ height: 22, padding: '0 6px', fontSize: 11 }}
+                            title={bi('复制本地混合端口地址', 'Copy local mixed port')}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              onCopyText(
+                                `http://127.0.0.1:${line.localPort}`,
+                                bi(`已复制本地端口 127.0.0.1:${line.localPort}`, `Copied 127.0.0.1:${line.localPort}`),
+                              )
+                            }}
+                          >
+                            <Copy size={10} />
+                            <span className="mono">:{masked ? '••••' : line.localPort}</span>
+                          </button>
+                        )}
                         {probe?.ok && (
                           <span
                             className={`pill mono ${
@@ -1206,11 +1423,56 @@ export function LinesPoolView({
                             {bi('分', 'pt')}
                           </span>
                         )}
-                        {line.lanShare && <span className="pill pill-info">LAN</span>}
+                        {config.domainGuardEnabled &&
+                          (line.domainGuard?.mode === 'strictWhitelist' ||
+                            line.domainGuard?.mode === 'blacklist' ||
+                            line.domainGuard?.blockHeavyUpdates) && (
+                            <span className="pill pill-info">
+                              {line.domainGuard.mode === 'strictWhitelist'
+                                ? bi('白名单墙', 'Whitelist')
+                                : line.domainGuard.mode === 'blacklist'
+                                  ? bi('黑名单墙', 'Blacklist')
+                                  : bi('省流墙', 'SaveGuard')}
+                            </span>
+                          )}
+                        {state.cycleTrafficByLine?.[line.id]?.limitBytes ? (
+                          <span className="pill mono" title={bi('计费周期流量与耗尽预测', 'Billing cycle quota & forecast')}>
+                            {(
+                              (state.cycleTrafficByLine[line.id].accumulatedBytes || 0) /
+                              (1024 * 1024 * 1024)
+                            ).toFixed(2)}
+                            /{(line.billingCycleLimitGb ?? 0).toFixed(1)}G
+                            {state.cycleTrafficByLine[line.id].estimatedDaysRemaining != null
+                              ? ` · ~${state.cycleTrafficByLine[line.id].estimatedDaysRemaining}d`
+                              : ''}
+                          </span>
+                        ) : null}
+                        {(line.tags ?? []).map((t) => (
+                          <span key={t} className="gh-label" style={{ fontSize: 10.5 }}>
+                            #{t}
+                          </span>
+                        ))}
+                        {line.lanShare && !line.standby && line.localPort > 0 && (
+                          <span className="pill pill-info">LAN</span>
+                        )}
                         {verifying && (
                           <span className="pill pill-warn">{bi('零真空复核中', 'Verifying')}</span>
                         )}
-                        {pausedManual && <span className="pill pill-warn">{bi('已暂停', 'Paused')}</span>}
+                        {line.quotaPaused ? (
+                          <span
+                            className="pill pill-error"
+                            title={bi(
+                              '已达流量限额上限（每日或计费周期 100%），已自动暂停转发防超额偷跑',
+                              'Auto-paused upon reaching 100% traffic quota limit',
+                            )}
+                          >
+                            {bi('配额熔断', 'Quota Paused')}
+                          </span>
+                        ) : (
+                          pausedManual && (
+                            <span className="pill pill-warn">{bi('已暂停', 'Paused')}</span>
+                          )
+                        )}
                         {!line.enabled && <span className="pill">{bi('已禁用', 'Disabled')}</span>}
                       </div>
 
@@ -1382,7 +1644,9 @@ export function LinesPoolView({
           </section>
 
           {/* RIGHT LIVE INSPECTOR DRAWER */}
-          {expandedLine && (
+          {expandedLine && (() => {
+            const isExpandedStandby = Boolean(expandedLine.standby || expandedLine.localPort <= 0)
+            return (
             <section className="gh-box" style={{ position: 'sticky', top: 0 }}>
               <div className="gh-box-header">
                 <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0, flexWrap: 'wrap' }}>
@@ -1392,19 +1656,72 @@ export function LinesPoolView({
                       {expandedLine.name}
                     </span>
                   </h3>
-                  <span className="gh-label gh-label-info mono">
-                    :{masked ? '••••' : expandedLine.localPort}
-                  </span>
+                  {isExpandedStandby ? (
+                    <span className="pill pill-info">
+                      {bi('热备池 · Standby', 'Standby Pool')}
+                    </span>
+                  ) : (
+                    <span className="gh-label gh-label-info mono">
+                      :{masked ? '••••' : expandedLine.localPort}
+                    </span>
+                  )}
+                  {expandedLine.quotaPaused && (
+                    <span className="pill pill-error">
+                      {bi('配额自动暂停', 'Quota Auto-Paused')}
+                    </span>
+                  )}
                 </div>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => openSwapModal(expandedLine)}
-                >
-                  <ArrowLeftRight size={12} />
-                  {bi('保端口换 IP', 'Swap IP')}
-                </button>
+                {isExpandedStandby ? (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => openEditModal(expandedLine)}
+                  >
+                    <Pencil size={12} />
+                    {bi('编辑热备', 'Edit Standby')}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => openSwapModal(expandedLine)}
+                  >
+                    <ArrowLeftRight size={12} />
+                    {bi('保端口换 IP', 'Swap IP')}
+                  </button>
+                )}
               </div>
+
+              {expandedLine.quotaPaused && (
+                <div
+                  className="gh-callout gh-callout-warn"
+                  style={{
+                    margin: '10px 14px 0',
+                    fontSize: 12,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <span>
+                    <AlertTriangle size={13} style={{ verticalAlign: -2, marginRight: 5 }} />
+                    {bi(
+                      '流量配额熔断：该专线已达到设定的每日或计费周期 100% 流量上限，已自动暂停转发防超额计费。可调高/清空配额或在更多菜单中手动恢复。',
+                      'Traffic Quota Paused: This line reached 100% of its configured daily or billing-cycle traffic quota and was auto-paused. Raise/clear quota in Edit or manually resume.',
+                    )}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => openEditModal(expandedLine)}
+                  >
+                    <Pencil size={11} />
+                    {bi('调整配额', 'Adjust Quota')}
+                  </button>
+                </div>
+              )}
 
               <div
                 className="gh-underline-tabs"
@@ -1444,45 +1761,59 @@ export function LinesPoolView({
               </div>
 
               <div className="gh-box-body">
-                {detailTab === 'purity' &&
-                  (expandedProbe && expandedProbe.ok ? (
-                    <PurityScorecard
-                      report={expandedProbe}
-                      lineName={expandedLine.name}
-                      providerName={expandedLine.providerName}
-                      healthSummary={state.healthSummaries?.[expandedLine.id]}
-                      bi={bi}
-                      masked={masked}
-                      embedded
-                      onNotify={onNotify}
-                      siteResults={state.siteProbes?.[expandedLine.id]}
-                      siteChecking={busy === `sites:${expandedLine.id}`}
-                      onRunSiteCheck={(suite, customUrl) =>
-                        onProbeLineSites(expandedLine.id, suite, customUrl)
-                      }
-                    />
-                  ) : (
-                    <div
-                      className="empty-state"
-                      style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}
-                    >
-                      <div>
+                {detailTab === 'purity' && (
+                  <>
+                    {isExpandedStandby && (
+                      <div className="gh-callout gh-callout-info" style={{ fontSize: 12, marginBottom: 10 }}>
                         {bi(
-                          '该专线尚未完成体检或上次体检未连通。',
-                          'This line has not passed a purity check yet.',
+                          '热备池说明：热备 IP 在顶替上线前不监听本地端口（0 端口占用），因此暂不执行基于本地端口的目标站直通拨测。需要换 IP 时，在任意在用专线上点「保端口换 IP」即可用此热备先隔离复核再原子顶替。',
+                          'Standby Pool Note: Standby IPs do not listen on a local port until promoted onto an active line via "Swap IP", so port-bound site reachability checks are hidden while in standby.',
                         )}
                       </div>
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        disabled={busy !== null || !expandedLine.enabled}
-                        onClick={() => onProbeLine(expandedLine.id)}
+                    )}
+                    {expandedProbe && expandedProbe.ok ? (
+                      <PurityScorecard
+                        report={expandedProbe}
+                        lineName={expandedLine.name}
+                        providerName={expandedLine.providerName}
+                        healthSummary={state.healthSummaries?.[expandedLine.id]}
+                        bi={bi}
+                        masked={masked}
+                        embedded
+                        onNotify={onNotify}
+                        siteResults={isExpandedStandby ? undefined : state.siteProbes?.[expandedLine.id]}
+                        siteChecking={!isExpandedStandby && busy === `sites:${expandedLine.id}`}
+                        onRunSiteCheck={
+                          isExpandedStandby
+                            ? undefined
+                            : (suite, customUrl) =>
+                                onProbeLineSites(expandedLine.id, suite, customUrl)
+                        }
+                      />
+                    ) : (
+                      <div
+                        className="empty-state"
+                        style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}
                       >
-                        <RefreshCw size={12} />
-                        {bi('立即执行五项体检', 'Run 5-Point Check')}
-                      </button>
-                    </div>
-                  ))}
+                        <div>
+                          {bi(
+                            '该专线尚未完成体检或上次体检未连通。',
+                            'This line has not passed a purity check yet.',
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          disabled={busy !== null || !expandedLine.enabled}
+                          onClick={() => onProbeLine(expandedLine.id)}
+                        >
+                          <RefreshCw size={12} />
+                          {bi('立即执行五项体检', 'Run 5-Point Check')}
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
 
                 {detailTab === 'health' &&
                   (state.healthSummaries?.[expandedLine.id] ? (
@@ -1549,7 +1880,42 @@ export function LinesPoolView({
                     </div>
                   ))}
 
-                {detailTab === 'connect' && (
+                {detailTab === 'connect' &&
+                  (isExpandedStandby ? (
+                    <div
+                      className="gh-callout gh-callout-info"
+                      style={{ fontSize: 12, display: 'flex', flexDirection: 'column', gap: 9 }}
+                    >
+                      <strong>
+                        {bi(
+                          '热备池状态 · 当前未监听本地端口',
+                          'Standby Pool Entry · No Local Listener Port',
+                        )}
+                      </strong>
+                      <div>
+                        {bi(
+                          '热备池中的静态住宅 IP 在被顶替激活前不会绑定 127.0.0.1 本地端口，也不开放局域网手机扫码共享。',
+                          'Standby IPs do not listen on a local port or expose Mobile/LAN sharing until promoted onto an active line.',
+                        )}
+                      </div>
+                      <div>
+                        {bi(
+                          '如需使用：可在任意正式专线的「保端口换 IP」窗口一键用此热备顶替，或点击下方「编辑配置」取消热备池勾选以自动分配 :18101+ 正式端口。',
+                          'To use: promote it onto an active line via "Swap IP", or click Edit below and uncheck Standby Pool to allocate a live :18101+ port.',
+                        )}
+                      </div>
+                      <div>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => openEditModal(expandedLine)}
+                        >
+                          <Pencil size={12} />
+                          {bi('编辑配置 / 转为正式监听专线', 'Edit / Promote to Active Port')}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                     <div
                       style={{
@@ -1646,10 +2012,11 @@ export function LinesPoolView({
                       </div>
                     </div>
                   </div>
-                )}
+                  ))}
               </div>
             </section>
-          )}
+            )
+          })()}
         </div>
       )}
 
@@ -1789,7 +2156,17 @@ export function LinesPoolView({
                   <div className="field-row">
                     <div className="field">
                       <label>{bi('本地固定通道端口（建议保持不变）', 'Local Channel Port')}</label>
-                      <input className="input mono" value={localPort} onChange={(e) => setLocalPort(e.target.value)} />
+                      <input
+                        className="input mono"
+                        disabled={standby}
+                        value={standby ? '' : localPort}
+                        placeholder={
+                          standby
+                            ? bi('热备池不占端口（取消热备后自动分配 :18101+）', 'No port in Standby Pool (auto-allocated when active)')
+                            : '18101'
+                        }
+                        onChange={(e) => setLocalPort(e.target.value)}
+                      />
                     </div>
                     <div className="field" style={{ justifyContent: 'flex-end' }}>
                       <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', marginTop: 22 }}>
@@ -1866,6 +2243,173 @@ export function LinesPoolView({
                     </label>
                   </div>
                 </div>
+                <div className="field-row">
+                  <div className="field">
+                    <label>{bi('计费周期流量配额 GB（可选，按月自动重置）', 'Billing Cycle Quota GB (Monthly)')}</label>
+                    <input
+                      className="input mono"
+                      type="number"
+                      step="0.5"
+                      min={0}
+                      value={cycleLimitGb}
+                      onChange={(e) => setCycleLimitGb(e.target.value)}
+                      placeholder={bi('留空不限，例如 10 (10GB/周期)', 'Leave empty for unlimited, e.g. 10')}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>{bi('每月账单重置日 (1-31)', 'Monthly Reset Day (1-31)')}</label>
+                    <input
+                      className="input mono"
+                      type="number"
+                      min={1}
+                      max={31}
+                      value={cycleResetDay}
+                      onChange={(e) => setCycleResetDay(e.target.value)}
+                    />
+                  </div>
+                </div>
+                {cycleLimitGb.trim() && (
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 12 }}>
+                    <input
+                      type="checkbox"
+                      checked={pauseOnCycleLimit}
+                      onChange={(e) => setPauseOnCycleLimit(e.target.checked)}
+                    />
+                    <span>{bi('本计费周期达 100% 配额时自动暂停转发（80% 先预警）', 'Auto-pause at 100% billing cycle quota (warn at 80%)')}</span>
+                  </label>
+                )}
+
+                <div className="field-row">
+                  <div className="field">
+                    <label>{bi('分组标签（可选，逗号分隔，如 AI主力, 美区店铺）', 'Group Tags (comma separated)')}</label>
+                    <input
+                      className="input"
+                      value={tagsInput}
+                      onChange={(e) => setTagsInput(e.target.value)}
+                      placeholder={bi('例如：AI主力, 跨境美区', 'e.g. AI, US-Shop')}
+                    />
+                  </div>
+                  <div className="field" style={{ justifyContent: 'flex-end' }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', marginTop: 22, fontSize: 12 }}>
+                      <input
+                        type="checkbox"
+                        checked={standby}
+                        onChange={(e) => setStandby(e.target.checked)}
+                      />
+                      <span>{bi('放入热备池（不占端口，熔断时一键保端口顶替）', 'Mark as Standby Pool (no live port until promoted)')}</span>
+                    </label>
+                  </div>
+                </div>
+
+                {/* Per-Line Gateway Domain Guard (independent opt-in switch) */}
+                <div
+                  style={{
+                    border: '1px solid var(--gh-border)',
+                    borderRadius: 8,
+                    padding: '10px 12px',
+                    background: 'var(--gh-subtle)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
+                  <div className="row-between" style={{ gap: 8, flexWrap: 'wrap' }}>
+                    <strong style={{ fontSize: 12 }}>
+                      {bi('专线域名防火墙（网关层独立开关 · 零断连热生效）', 'Per-Line Gateway Domain Guard (Hot-Reload)')}
+                    </strong>
+                    {!config.domainGuardEnabled && (
+                      <span className="pill pill-warn" style={{ fontSize: 10.5 }}>
+                        {bi('全局总开关当前关闭（前往「设置」开启后生效）', 'Global switch OFF in Settings')}
+                      </span>
+                    )}
+                  </div>
+                  <div className="field-row">
+                    <div className="field">
+                      <label>{bi('防火墙拦截模式', 'Guard Mode')}</label>
+                      <select
+                        className="select"
+                        value={domainGuardMode}
+                        onChange={(e) => setDomainGuardMode(e.target.value as DomainGuardMode)}
+                      >
+                        <option value="off">{bi('关闭（全部放行）', 'Off (Allow All)')}</option>
+                        <option value="blacklist">{bi('黑名单护栏（拦截串号平台/黑名单域）', 'Blacklist Guard (Block Listed)')}</option>
+                        <option value="strictWhitelist">{bi('严格白名单（仅放行列表内域名/IP段）', 'Strict Whitelist (Allow Listed Only)')}</option>
+                      </select>
+                    </div>
+                    <div className="field" style={{ justifyContent: 'flex-end' }}>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', marginTop: 22, fontSize: 12 }}>
+                        <input
+                          type="checkbox"
+                          checked={domainGuardBlockHeavy}
+                          onChange={(e) => setDomainGuardBlockHeavy(e.target.checked)}
+                        />
+                        <span>{bi('网关层拦系统/浏览器更新域（AdsPower 同样省流）', 'Block OS/browser updates at gateway')}</span>
+                      </label>
+                    </div>
+                  </div>
+                  {domainGuardMode !== 'off' && (
+                    <div className="field">
+                      <div className="row-between" style={{ marginBottom: 4 }}>
+                        <label style={{ margin: 0 }}>
+                          {domainGuardMode === 'strictWhitelist'
+                            ? bi('允许访问的域名或 IPv4 CIDR（每行一条，必填）', 'Allowed domains / IPv4 CIDRs (required, one per line)')
+                            : bi('禁止访问的防串号域名或 IPv4 CIDR（每行一条）', 'Blocked domains / IPv4 CIDRs (one per line)')}
+                        </label>
+                        {editingLine && domainGuardMode === 'strictWhitelist' && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            style={{ height: 22, fontSize: 11, padding: '0 7px' }}
+                            onClick={() => {
+                              const boundPac = config.pacRules
+                                .filter((r) => r.enabled && r.lineId === editingLine.id)
+                                .map((r) => r.domain)
+                              if (boundPac.length === 0) {
+                                onNotify(
+                                  'error',
+                                  bi(
+                                    '此专线当前尚未绑定任何启用的 PAC 分流域名，请手动输入允许域名或先在「分流与场景」勾选网站',
+                                    'No enabled PAC domains are bound to this line yet — enter domains manually or bind sites in Routing first',
+                                  ),
+                                )
+                                return
+                              }
+                              const existing = new Set(
+                                domainGuardRulesText
+                                  .split(/[\r\n,，]+/)
+                                  .map((s) => s.trim())
+                                  .filter(Boolean),
+                              )
+                              for (const d of boundPac) existing.add(d)
+                              setDomainGuardRulesText(Array.from(existing).join('\n'))
+                              onNotify(
+                                'ok',
+                                bi(
+                                  `已导入此专线已绑定的 ${boundPac.length} 条 PAC 域名`,
+                                  `Imported ${boundPac.length} bound PAC domain(s)`,
+                                ),
+                              )
+                            }}
+                          >
+                            {bi('一键导入此专线已绑 PAC 域名', 'Import Bound PAC Domains')}
+                          </button>
+                        )}
+                      </div>
+                      <textarea
+                        className="input mono"
+                        rows={3}
+                        value={domainGuardRulesText}
+                        onChange={(e) => setDomainGuardRulesText(e.target.value)}
+                        placeholder={
+                          domainGuardMode === 'strictWhitelist'
+                            ? 'claude.ai\nanthropic.com\n160.79.104.0/23'
+                            : 'tiktok.com\namazon.com'
+                        }
+                      />
+                    </div>
+                  )}
+                </div>
+
                 <div className="field">
                   <label>{bi('备注（可选）', 'Note (optional)')}</label>
                   <input className="input" value={note} onChange={(e) => setNote(e.target.value)} placeholder={bi('例如：主力 Claude Code / 美区小店', 'e.g. Primary Claude / US Store')} />
@@ -1912,6 +2456,40 @@ export function LinesPoolView({
                 `Local port 127.0.0.1:${swapTarget.localPort} and all attached Workspaces, PAC rules & AdsPower profiles remain untouched. The candidate proxy is verified on an isolated port first before atomic cutover.`,
               )}
             </div>
+            {standbyLines.length > 0 && onPromoteStandby && (
+              <div
+                style={{
+                  border: '1px solid var(--gh-success-border)',
+                  background: 'var(--gh-success-bg)',
+                  borderRadius: 8,
+                  padding: '9px 11px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                }}
+              >
+                <strong style={{ fontSize: 12 }}>
+                  {bi('热备池一键顶替（先隔离复核再保端口原子切换）', 'Promote from Standby Pool (Verify First & Atomic Swap)')}
+                </strong>
+                <div className="row-actions" style={{ gap: 6, flexWrap: 'wrap' }}>
+                  {standbyLines.map((sb) => (
+                    <button
+                      key={sb.id}
+                      type="button"
+                      className="btn btn-sm btn-emerald"
+                      disabled={busy !== null}
+                      onClick={() => {
+                        const tid = swapTarget.id
+                        setSwapTarget(null)
+                        void onPromoteStandby(tid, sb.id)
+                      }}
+                    >
+                      {bi(`用「${sb.name}」顶替`, `Use "${sb.name}"`)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
             <div className="field">
               <label>{bi('新住宅代理地址', 'New Residential Proxy')}</label>
               <input
@@ -1955,23 +2533,27 @@ export function LinesPoolView({
       )}
 
       {/* Floating More Action Menu for Line Rows (clear Chinese labels, zero icon guessing) */}
-      {lineMenu && menuLine && (
+      {lineMenu && menuLine && (() => {
+        const isMenuStandby = Boolean(menuLine.standby || menuLine.localPort <= 0)
+        return (
         <div
           className="action-menu"
           style={{ top: lineMenu.top, left: lineMenu.left }}
           onClick={(e) => e.stopPropagation()}
         >
-          <button
-            type="button"
-            className="action-menu-item"
-            onClick={() => {
-              setLineMenu(null)
-              openSwapModal(menuLine)
-            }}
-          >
-            <ArrowLeftRight size={13} />
-            <span>{bi('保端口平滑换 IP', 'Smooth Exit Swap')}</span>
-          </button>
+          {!isMenuStandby && (
+            <button
+              type="button"
+              className="action-menu-item"
+              onClick={() => {
+                setLineMenu(null)
+                openSwapModal(menuLine)
+              }}
+            >
+              <ArrowLeftRight size={13} />
+              <span>{bi('保端口平滑换 IP', 'Smooth Exit Swap')}</span>
+            </button>
+          )}
           <button
             type="button"
             className="action-menu-item"
@@ -1992,46 +2574,56 @@ export function LinesPoolView({
             }}
           >
             <Pencil size={13} />
-            <span>{bi('编辑配置 / 三跳跳板', 'Edit Config & Jump VPS')}</span>
-          </button>
-          <button
-            type="button"
-            className="action-menu-item"
-            disabled={!menuLine.enabled}
-            onClick={() => {
-              setLineMenu(null)
-              setShowLanPass(false)
-              setLanTargetId(menuLine.id)
-            }}
-          >
-            <Wifi size={13} />
-            <span style={{ flex: 1 }}>{bi('手机 / 局域网共享', 'Mobile / LAN Share')}</span>
-            {menuLine.lanShare && (
-              <span className="pill pill-ok" style={{ fontSize: 10, padding: '0 5px' }}>
-                {bi('已开', 'ON')}
-              </span>
-            )}
-          </button>
-          <button
-            type="button"
-            className="action-menu-item"
-            disabled={!menuLine.enabled || menuLineSnap?.gateState === 'pausedByLock'}
-            onClick={() => {
-              setLineMenu(null)
-              onTogglePause(menuLine.id, menuLineSnap?.gateState !== 'pausedManual')
-            }}
-          >
-            {menuLineSnap?.gateState === 'pausedManual' ? <Play size={13} /> : <Pause size={13} />}
             <span>
-              {menuLineSnap?.gateState === 'pausedByLock'
-                ? bi('已防漂移熔断（请点确认恢复）', 'Drift-Locked (Confirm First)')
-                : menuLineSnap?.gateState === 'pausedManual'
-                  ? bi('恢复此通道转发', 'Resume Forwarding')
-                  : menuLineSnap?.gateState === 'verifying'
-                    ? bi('复核中 · 点击改为手动暂停', 'Verifying · Pause Forwarding')
-                    : bi('手动暂停此通道', 'Pause Forwarding')}
+              {isMenuStandby
+                ? bi('编辑热备 / 转为正式专线', 'Edit Standby / Promote')
+                : bi('编辑配置 / 三跳跳板', 'Edit Config & Jump VPS')}
             </span>
           </button>
+          {!isMenuStandby && (
+            <>
+              <button
+                type="button"
+                className="action-menu-item"
+                disabled={!menuLine.enabled}
+                onClick={() => {
+                  setLineMenu(null)
+                  setShowLanPass(false)
+                  setLanTargetId(menuLine.id)
+                }}
+              >
+                <Wifi size={13} />
+                <span style={{ flex: 1 }}>{bi('手机 / 局域网共享', 'Mobile / LAN Share')}</span>
+                {menuLine.lanShare && (
+                  <span className="pill pill-ok" style={{ fontSize: 10, padding: '0 5px' }}>
+                    {bi('已开', 'ON')}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                className="action-menu-item"
+                disabled={!menuLine.enabled || menuLineSnap?.gateState === 'pausedByLock'}
+                onClick={() => {
+                  setLineMenu(null)
+                  onTogglePause(menuLine.id, menuLineSnap?.gateState !== 'pausedManual')
+                }}
+              >
+                {menuLineSnap?.gateState === 'pausedManual' ? <Play size={13} /> : <Pause size={13} />}
+                <span>
+                  {menuLineSnap?.gateState === 'pausedByLock'
+                    ? bi('已防漂移熔断（请点确认恢复）', 'Drift-Locked (Confirm First)')
+                    : menuLineSnap?.gateState === 'pausedManual'
+                      ? menuLine.quotaPaused
+                        ? bi('解除流量配额暂停并恢复', 'Resume from Quota Pause')
+                        : bi('恢复此通道转发', 'Resume Forwarding')
+                      : menuLineSnap?.gateState === 'verifying'
+                        ? bi('复核中 · 点击改为手动暂停', 'Verifying · Pause Forwarding')
+                        : bi('手动暂停此通道', 'Pause Forwarding')}
+                </span>
+              </button>
+            </>
+          )}
           <div className="action-menu-sep" />
           <button
             type="button"
@@ -2042,10 +2634,15 @@ export function LinesPoolView({
             }}
           >
             <Trash2 size={13} />
-            <span>{bi('删除此固定专线', 'Delete Fixed Line')}</span>
+            <span>
+              {isMenuStandby
+                ? bi('删除此热备池代理', 'Delete Standby IP')
+                : bi('删除此固定专线', 'Delete Fixed Line')}
+            </span>
           </button>
         </div>
-      )}
+        )
+      })()}
 
       {/* Authenticated Mobile / LAN Sharing Modal */}
       {lanTarget && (
@@ -2359,6 +2956,14 @@ export function LinesPoolView({
                       {bi('比特浏览器 API (:54345)', 'BitBrowser (:54345)')}{' '}
                       {antidetectStatus?.bitbrowserOnline ? bi('在线', 'Online') : bi('未检测到运行', 'Offline')}
                     </span>
+                    <span className={`gh-label ${antidetectStatus?.hubstudioOnline ? 'gh-label-ok' : ''}`}>
+                      <span className={`dot ${antidetectStatus?.hubstudioOnline ? 'dot-ok' : 'dot-warn'}`} />
+                      HubStudio (:6873) {antidetectStatus?.hubstudioOnline ? bi('在线', 'Online') : bi('离线', 'Offline')}
+                    </span>
+                    <span className={`gh-label ${antidetectStatus?.moreloginOnline ? 'gh-label-ok' : ''}`}>
+                      <span className={`dot ${antidetectStatus?.moreloginOnline ? 'dot-ok' : 'dot-warn'}`} />
+                      MoreLogin (:40000) {antidetectStatus?.moreloginOnline ? bi('在线', 'Online') : bi('离线', 'Offline')}
+                    </span>
                   </div>
 
                   <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto auto', gap: 8 }}>
@@ -2371,7 +2976,7 @@ export function LinesPoolView({
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
-                      disabled={hubBusy !== null || config.lines.length === 0}
+                      disabled={hubBusy !== null || enabledActivePortLines.length === 0}
                       onClick={() => void handlePushToAntidetect('adspower')}
                     >
                       {hubBusy === 'adspower'
@@ -2381,7 +2986,7 @@ export function LinesPoolView({
                     <button
                       type="button"
                       className="btn btn-sm"
-                      disabled={hubBusy !== null || config.lines.length === 0}
+                      disabled={hubBusy !== null || enabledActivePortLines.length === 0}
                       onClick={() => void handlePushToAntidetect('bitbrowser')}
                     >
                       {hubBusy === 'bitbrowser'
@@ -2397,6 +3002,8 @@ export function LinesPoolView({
                   )}
                 </div>
               </div>
+
+              <AntidetectAuditPanel lines={config.lines} apiKey={adsApiKey} bi={bi} />
 
               {/* 2. Sequential Port Range Planner */}
               <div className="gh-box">
@@ -2420,14 +3027,26 @@ export function LinesPoolView({
                       onChange={(e) => setPoolStartPort(e.target.value)}
                     />
                     <span className="muted mono" style={{ fontSize: 11.5 }}>
-                      → :{Number(poolStartPort) || 18101} ~ :
-                      {(Number(poolStartPort) || 18101) + Math.max(0, config.lines.length - 1)}
+                      {activePortLines.length > 0 ? (
+                        <>
+                          → :{Number(poolStartPort) || 18101} ~ :
+                          {(Number(poolStartPort) || 18101) + Math.max(0, activePortLines.length - 1)}
+                          {standbyLines.length > 0
+                            ? bi(
+                                `（共 ${activePortLines.length} 条在网专线，${standbyLines.length} 条热备不占端口）`,
+                                ` (${activePortLines.length} active, ${standbyLines.length} standby excluded)`,
+                              )
+                            : ''}
+                        </>
+                      ) : (
+                        bi('当前暂无在网端口专线（热备池不占端口）', 'No active port-bound lines')
+                      )}
                     </span>
                   </div>
                   <button
                     type="button"
                     className="btn btn-sm"
-                    disabled={hubBusy !== null || config.lines.length === 0}
+                    disabled={hubBusy !== null || activePortLines.length === 0}
                     onClick={() => void handleReassignPorts()}
                   >
                     {bi('一键连续重排端口池', 'Reassign Sequential Ports')}
@@ -2447,6 +3066,7 @@ export function LinesPoolView({
                     <button
                       type="button"
                       className="btn btn-sm"
+                      disabled={enabledActivePortLines.length === 0}
                       onClick={() => void handleDownloadPoolTemplate('adspower_csv', 'csv')}
                     >
                       <Download size={12} />
@@ -2455,6 +3075,7 @@ export function LinesPoolView({
                     <button
                       type="button"
                       className="btn btn-sm"
+                      disabled={enabledActivePortLines.length === 0}
                       onClick={() => void handleDownloadPoolTemplate('bitbrowser_csv', 'csv')}
                     >
                       <Download size={12} />
@@ -2463,8 +3084,12 @@ export function LinesPoolView({
                     <button
                       type="button"
                       className="btn btn-sm"
+                      disabled={enabledActivePortLines.length === 0}
                       onClick={() =>
-                        void exportPortPoolTemplate('hubstudio').then((txt) =>
+                        void exportPortPoolTemplate(
+                          'hubstudio',
+                          enabledActivePortLines.map((l) => l.id),
+                        ).then((txt) =>
                           onCopyText(txt, bi('已复制 HubStudio / MoreLogin 批量代理列表', 'Copied HubStudio list')),
                         )
                       }
@@ -2475,6 +3100,7 @@ export function LinesPoolView({
                     <button
                       type="button"
                       className="btn btn-sm"
+                      disabled={enabledActivePortLines.length === 0}
                       onClick={() => void handleDownloadPoolTemplate('mapping_table', 'tsv')}
                     >
                       <Download size={12} />
@@ -2591,9 +3217,9 @@ export function LinesPoolView({
                     const nextMode = doctorReport.suggestedChainMode!
                     setDoctorReport(null)
                     if (target) {
-                      void onUpsertLine({ ...target, chainMode: nextMode }).then(() =>
-                        onProbeLine(target.id),
-                      )
+                      void onUpsertLine({ ...target, chainMode: nextMode })
+                        .then(() => onProbeLine(target.id))
+                        .catch(() => {})
                     }
                   }}
                 >
@@ -2624,10 +3250,15 @@ export function LinesPoolView({
               {bi(`确认删除固定专线 · ${deleteTarget.name}`, `Confirm Delete Line · ${deleteTarget.name}`)}
             </h3>
             <div className="muted">
-              {bi(
-                `该专线（:${deleteTarget.localPort}）当前仍被以下资产绑定，删除后它们将失去固定出口；如果只是更换住宅 IP，建议使用「换IP」保留原端口！`,
-                `Line :${deleteTarget.localPort} is still referenced by active bindings below. Use "Swap" instead if you only want to replace the residential IP.`,
-              )}
+              {deleteTarget.standby || deleteTarget.localPort <= 0
+                ? bi(
+                    '该热备代理当前仍被以下资产引用，删除后它们将失去绑定关系：',
+                    'This standby entry is still referenced by active bindings below:',
+                  )
+                : bi(
+                    `该专线（:${deleteTarget.localPort}）当前仍被以下资产绑定，删除后它们将失去固定出口；如果只是更换住宅 IP，建议使用「换IP」保留原端口！`,
+                    `Line :${deleteTarget.localPort} is still referenced by active bindings below. Use "Swap" instead if you only want to replace the residential IP.`,
+                  )}
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12.5 }}>
               {(lineBindings.get(deleteTarget.id)?.workspaces.length ?? 0) > 0 && (
@@ -2650,18 +3281,20 @@ export function LinesPoolView({
               )}
             </div>
             <div className="row-actions" style={{ justifyContent: 'flex-end' }}>
-              <button
-                type="button"
-                className="btn btn-emerald btn-sm"
-                onClick={() => {
-                  const t = deleteTarget
-                  setDeleteTarget(null)
-                  openSwapModal(t)
-                }}
-              >
-                <ArrowLeftRight size={12} />
-                {bi('改为保端口换 IP', 'Swap Exit Instead')}
-              </button>
+              {!deleteTarget.standby && deleteTarget.localPort > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-emerald btn-sm"
+                  onClick={() => {
+                    const t = deleteTarget
+                    setDeleteTarget(null)
+                    openSwapModal(t)
+                  }}
+                >
+                  <ArrowLeftRight size={12} />
+                  {bi('改为保端口换 IP', 'Swap Exit Instead')}
+                </button>
+              )}
               <button type="button" className="btn btn-sm" onClick={() => setDeleteTarget(null)}>
                 {bi('取消', 'Cancel')}
               </button>
@@ -2713,6 +3346,16 @@ export function LinesPoolView({
           </div>
         </div>
       )}
+      <BatchVerifyModal
+        open={batchVerifyOpen}
+        defaultChainMode={upstreamOk ? 'upstreamChain' : 'direct'}
+        privacyMasked={masked}
+        bi={bi}
+        onClose={() => setBatchVerifyOpen(false)}
+        onImportSelected={async (raw, cm, opts) => {
+          await onBatchImport(raw, cm, opts)
+        }}
+      />
     </div>
   )
 }

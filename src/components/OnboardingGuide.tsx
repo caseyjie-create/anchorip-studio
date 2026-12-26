@@ -78,7 +78,14 @@ export function OnboardingGuide({
   const { upstreamHealth, config, probes, browsers } = state
   const upstreamOk = Boolean(upstreamHealth?.reachable)
 
-  const [step, setStep] = useState<1 | 2 | 3>(() => (config.lines.length > 0 ? 3 : 1))
+  const activePoolLines = useMemo(
+    () => config.lines.filter((l) => !l.standby && l.localPort > 0),
+    [config.lines],
+  )
+
+  const [step, setStep] = useState<1 | 2 | 3>(() =>
+    config.lines.some((l) => !l.standby && l.localPort > 0) ? 3 : 1,
+  )
   const [step3Mode, setStep3Mode] = useState<'sites' | 'browser'>('sites')
   const [rawProxy, setRawProxy] = useState('')
   const [lineName, setLineName] = useState('')
@@ -90,7 +97,9 @@ export function OnboardingGuide({
   const [jumpPort, setJumpPort] = useState('1080')
   const [jumpUser, setJumpUser] = useState('')
   const [jumpPass, setJumpPass] = useState('')
-  const [createdLineId, setCreatedLineId] = useState<string | null>(config.lines[0]?.id ?? null)
+  const [createdLineId, setCreatedLineId] = useState<string | null>(
+    () => config.lines.find((l) => !l.standby && l.localPort > 0)?.id ?? null,
+  )
   const [createdWsId, setCreatedWsId] = useState<string | null>(config.workspaces[0]?.id ?? null)
   const [step2Issue, setStep2Issue] = useState<string | null>(null)
 
@@ -168,7 +177,7 @@ export function OnboardingGuide({
   }, [recommended, chainTouched])
 
   const activeLine =
-    config.lines.find((l) => l.id === createdLineId) ?? config.lines[0] ?? null
+    activePoolLines.find((l) => l.id === createdLineId) ?? activePoolLines[0] ?? null
   const activeProbe = activeLine ? probes[activeLine.id] : undefined
   const activeWs =
     config.workspaces.find((w) => w.id === createdWsId) ?? config.workspaces[0] ?? null

@@ -1,9 +1,35 @@
 export type ProxyProtocol = 'http' | 'socks5'
 export type ChainMode = 'direct' | 'upstreamChain' | 'jumpChain'
 export type ProtectionMode = 'alertOnly' | 'regionLock' | 'exactIpLock'
+export type DomainGuardMode = 'off' | 'blacklist' | 'strictWhitelist'
 export type LineGateState = 'active' | 'pausedByLock' | 'pausedManual' | 'stopped' | 'verifying'
 export type WorkspaceKind = 'browser' | 'terminal' | 'app'
 export type BrowserKind = 'chrome' | 'edge' | 'brave' | 'firefox' | 'camoufox' | 'custom'
+
+export interface LineDomainGuard {
+  mode: DomainGuardMode
+  rules: string[]
+  blockHeavyUpdates: boolean
+}
+
+export interface CycleTrafficSummary {
+  cycleKey: string
+  cycleStartDate: string
+  accumulatedBytes: number
+  limitBytes?: number | null
+  daysElapsed: number
+  estimatedDaysRemaining?: number | null
+}
+
+export interface SyncDirSettings {
+  enabled: boolean
+  folderPath: string
+  passphrase?: string | null
+  autoPush: boolean
+  autoPullOnStartup: boolean
+  lastSyncedHash?: string | null
+  lastSyncedAt?: string | null
+}
 
 export interface ProxyEndpoint {
   protocol: ProxyProtocol
@@ -26,6 +52,7 @@ export interface FixedLineConfig {
   lanUsername?: string | null
   lanPassword?: string | null
   manualPaused?: boolean
+  quotaPaused?: boolean
   protectionMode: ProtectionMode
   lockedIp?: string | null
   lockedCountryCode?: string | null
@@ -34,6 +61,12 @@ export interface FixedLineConfig {
   monthlyCostUsd?: number | null
   dailyTrafficLimitMb?: number | null
   pauseOnTrafficLimit?: boolean
+  billingCycleLimitGb?: number | null
+  billingCycleResetDay?: number | null
+  pauseOnCycleLimit?: boolean
+  tags?: string[]
+  standby?: boolean
+  domainGuard?: LineDomainGuard
   note: string
 }
 
@@ -116,16 +149,32 @@ export interface PacRule {
   note: string
 }
 
-export type AlertChannelKind = 'feishu' | 'dingtalk' | 'wecom' | 'genericWebhook'
+export type AlertChannelKind =
+  | 'feishu'
+  | 'dingtalk'
+  | 'wecom'
+  | 'telegram'
+  | 'discord'
+  | 'slack'
+  | 'bark'
+  | 'genericWebhook'
 
 export interface AlertSettings {
   enabled: boolean
   channel: AlertChannelKind
   webhookUrl: string
+  telegramChatId?: string
+  useUpstreamFallback?: boolean
   onLockPause: boolean
   onUpstreamDown: boolean
   onUpstreamDrift: boolean
   onExpirySoon: boolean
+  quietHoursEnabled?: boolean
+  quietStartHour?: number
+  quietEndHour?: number
+  quietAllowLockPause?: boolean
+  dailyDigestEnabled?: boolean
+  dailyDigestHour?: number
 }
 
 export interface AppRouteBinding {
@@ -178,6 +227,9 @@ export interface StudioConfig {
   telemetryEnabled?: boolean
   bypassHeavyDomains?: boolean
   bypassDomains?: string[]
+  domainGuardEnabled?: boolean
+  ruleSuggestionsEnabled?: boolean
+  syncDir?: SyncDirSettings
   proxycheckApiKey?: string | null
   ipqsApiKey?: string | null
   upstream: UpstreamSettings
@@ -392,6 +444,7 @@ export interface DashboardState {
   browsers: InstalledBrowser[]
   starPrompt?: StarPromptStatus | null
   dailyTrafficBytes?: Record<string, number>
+  cycleTrafficByLine?: Record<string, CycleTrafficSummary>
   bypassAudits?: ProcessBypassAudit[]
 }
 
@@ -481,7 +534,10 @@ export interface LatestReleaseInfo {
   url: string
   downloadUrl?: string | null
   macosDownloadUrl?: string | null
+  macosIntelDownloadUrl?: string | null
   sha256?: string | null
+  macosSha256?: string | null
+  macosIntelSha256?: string | null
   mandatory?: boolean
   notes?: string | null
   notesEn?: string | null
@@ -506,6 +562,96 @@ export interface AntidetectStatus {
   adspowerPort: number
   bitbrowserOnline: boolean
   bitbrowserPort: number
+  hubstudioOnline?: boolean
+  hubstudioPort?: number
+  moreloginOnline?: boolean
+  moreloginPort?: number
+}
+
+export interface AntidetectAuditedProfile {
+  vendor: string
+  profileId: string
+  profileName: string
+  proxyType: string
+  proxyHost: string
+  proxyPort: number
+  boundAnchorLineId?: string | null
+  boundAnchorLineName?: string | null
+  effectiveExitIp?: string | null
+  riskFlags: string[]
+  rawProxyLabel: string
+}
+
+export interface AntidetectAuditReport {
+  vendor: string
+  totalProfiles: number
+  protectedCount: number
+  unprotectedCount: number
+  collisionCount: number
+  profiles: AntidetectAuditedProfile[]
+  warnings: string[]
+}
+
+export interface AntidetectProfileBinding {
+  profileId: string
+  profileName: string
+  lineId: string
+  prevProxyType?: string | null
+  prevProxyHost?: string | null
+  prevProxyPort?: number | null
+  prevRawProxyLabel?: string | null
+}
+
+export interface AntidetectUpdateResult {
+  vendor: string
+  updatedCount: number
+  failedCount: number
+  backupPath?: string | null
+  details: string[]
+}
+
+export interface BatchVerifyCandidateResult {
+  index: number
+  rawProxy: string
+  label: string
+  redactedEndpoint: string
+  report: ProbeReport
+  subnet24?: string | null
+  duplicateInBatch: boolean
+  collidesWithPoolIp: boolean
+  collidesWithPoolSubnet: boolean
+  recommendedImport: boolean
+}
+
+export interface BatchVerifySummary {
+  total: number
+  passedCount: number
+  recommendedCount: number
+  failedCount: number
+  collisionCount: number
+  results: BatchVerifyCandidateResult[]
+}
+
+export interface PreverifiedBatchImportItem {
+  rawProxy: string
+  report: ProbeReport
+}
+
+export interface SyncActionResult {
+  status: 'pushed' | 'pulled' | 'up_to_date' | 'conflict' | 'empty' | string
+  contentHash?: string | null
+  updatedAt?: string | null
+  lineCount: number
+  pacRuleCount: number
+  message: string
+  conflictBackupPath?: string | null
+}
+
+export interface McpInstallResult {
+  target: string
+  configPath: string
+  backupPath?: string | null
+  message: string
 }
 
 export interface AntidetectPushResult {

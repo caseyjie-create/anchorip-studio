@@ -1,0 +1,46 @@
+name: Weekly Routing Presets Audit (Review Only)
+
+on:
+  schedule:
+    # Every Sunday at 02:00 UTC (10:00 +08:00)
+    - cron: '0 2 * * 0'
+  workflow_dispatch:
+    inputs:
+      min_votes:
+        description: 'Minimum community suggestion votes to surface'
+        required: false
+        default: '3'
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Verify preset audit parser unit tests
+        run: node --test scripts/audit-routing-presets.test.mjs
+
+      - name: Run static + Track 1 community preset audit (review-only, never auto-publishes)
+        env:
+          ANCHORIP_SUGGESTIONS_URL: ${{ vars.ANCHORIP_SUGGESTIONS_URL }}
+          ANCHORIP_TELEMETRY_URL: ${{ vars.ANCHORIP_TELEMETRY_URL }}
+          ANCHORIP_ADMIN_TOKEN: ${{ secrets.ANCHORIP_ADMIN_TOKEN }}
+        run: |
+          MIN_VOTES="${{ inputs.min_votes || '3' }}"
+          node scripts/audit-routing-presets.mjs --min-votes="$MIN_VOTES" --out=preset-audit-report.md
+
+      - name: Upload review artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: preset-audit-report
+          path: preset-audit-report.md
+          retention-days: 30

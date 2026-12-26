@@ -238,6 +238,9 @@ pub fn seal_config_for_disk(cfg: &StudioConfig) -> StudioConfig {
     if let Ok(s) = seal_secret(&out.alerts.webhook_url) {
         out.alerts.webhook_url = s;
     }
+    if let Ok(s) = seal_secret(&out.alerts.telegram_chat_id) {
+        out.alerts.telegram_chat_id = s;
+    }
     if let Some(p) = out.upstream.primary.as_mut() {
         seal_endpoint(p);
     }
@@ -253,6 +256,7 @@ pub fn seal_config_for_disk(cfg: &StudioConfig) -> StudioConfig {
     }
     seal_opt(&mut out.proxycheck_api_key);
     seal_opt(&mut out.ipqs_api_key);
+    seal_opt(&mut out.sync_dir.passphrase);
     out
 }
 
@@ -265,8 +269,10 @@ pub fn unseal_config_from_disk(mut cfg: StudioConfig) -> StudioConfig {
         cfg.api_token = format!("ast_{}", uuid::Uuid::new_v4().simple());
     }
     cfg.alerts.webhook_url = unseal_secret(&cfg.alerts.webhook_url);
+    cfg.alerts.telegram_chat_id = unseal_secret(&cfg.alerts.telegram_chat_id);
     unseal_opt(&mut cfg.proxycheck_api_key);
     unseal_opt(&mut cfg.ipqs_api_key);
+    unseal_opt(&mut cfg.sync_dir.passphrase);
     if let Some(p) = cfg.upstream.primary.as_mut() {
         unseal_endpoint(p);
     }
@@ -307,6 +313,7 @@ mod tests {
             ..StudioConfig::default()
         };
         cfg.alerts.webhook_url = "https://open.feishu.cn/open-apis/bot/v2/hook/secret123".to_owned();
+        cfg.alerts.telegram_chat_id = "-100987654321".to_owned();
         cfg.lines.push(FixedLineConfig {
             id: "l1".to_owned(),
             name: "US".to_owned(),
@@ -326,6 +333,7 @@ mod tests {
             lan_username: Some("anchor".to_owned()),
             lan_password: Some("lan_pass_xyz".to_owned()),
             manual_paused: false,
+            quota_paused: false,
             protection_mode: ProtectionMode::ExactIpLock,
             locked_ip: None,
             locked_country_code: None,
@@ -334,6 +342,12 @@ mod tests {
             monthly_cost_usd: None,
             daily_traffic_limit_mb: None,
             pause_on_traffic_limit: true,
+            billing_cycle_limit_gb: None,
+            billing_cycle_reset_day: None,
+            pause_on_cycle_limit: true,
+            tags: Vec::new(),
+            standby: false,
+            domain_guard: anchor_gateway::LineDomainGuard::default(),
             note: String::new(),
         });
 
@@ -344,6 +358,7 @@ mod tests {
         assert!(!serialized.contains("proxypass_999"));
         assert!(!serialized.contains("lan_pass_xyz"));
         assert!(!serialized.contains("hook/secret123"));
+        assert!(!serialized.contains("-100987654321"));
         assert!(serialized.contains("enc:"));
 
         let restored = unseal_config_from_disk(sealed);
@@ -352,6 +367,7 @@ mod tests {
             restored.alerts.webhook_url,
             "https://open.feishu.cn/open-apis/bot/v2/hook/secret123"
         );
+        assert_eq!(restored.alerts.telegram_chat_id, "-100987654321");
         assert_eq!(
             restored.lines[0].exit.password.as_deref(),
             Some("proxypass_999")

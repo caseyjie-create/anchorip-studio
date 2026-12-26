@@ -33,7 +33,7 @@ pub fn sync_app_router_config(
     let mut proxies_json = Vec::new();
     let mut active_rules = 0usize;
 
-    for line in lines.iter().filter(|l| l.enabled) {
+    for line in lines.iter().filter(|l| l.enabled && !l.standby && l.local_port > 0) {
         let apps: Vec<String> = bindings
             .iter()
             .filter(|b| b.enabled && b.line_id == line.id && !b.executable_name.trim().is_empty())

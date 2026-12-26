@@ -18,6 +18,7 @@ import {
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   addBypassDomain,
+  allowDomainGuardHost,
   batchDeletePacRules,
   batchImportLines,
   batchSetLinesLock,
@@ -53,6 +54,7 @@ import {
   probeAllLines,
   probeLine,
   probeLineSites,
+  promoteStandbyToLine,
   removeBypassDomain,
   replaceLineExit,
   saveLocalRoutingPresets,
@@ -93,6 +95,7 @@ import type {
   DashboardState,
   FixedLineConfig,
   LocalRoutingPresetsResponse,
+  PreverifiedBatchImportItem,
   ProbeReport,
   ProtectionMode,
   ProviderCatalog,
@@ -103,7 +106,7 @@ import type {
 
 type NavTab = 'dashboard' | 'monitor' | 'workspaces' | 'pool' | 'providers' | 'settings'
 
-const FALLBACK_APP_VERSION = '1.1.0'
+const FALLBACK_APP_VERSION = '1.2.0'
 const UPDATE_SKIP_STORAGE_KEY = 'anchorip_skipped_release_ver'
 const UPDATE_SNOOZE_STORAGE_KEY = 'anchorip_snoozed_release_until'
 
@@ -318,10 +321,10 @@ export function App() {
   )
 
   const portRangeText = useMemo(() => {
-    const lines = state?.config.lines ?? []
-    if (lines.length === 0) return '127.0.0.1:18081+'
+    const activeLines = (state?.config.lines ?? []).filter((l) => !l.standby && l.localPort > 0)
+    if (activeLines.length === 0) return '127.0.0.1:18101+'
     if (privacyMasked) return '127.0.0.1:••••'
-    const ports = lines.map((l) => l.localPort).sort((a, b) => a - b)
+    const ports = activeLines.map((l) => l.localPort).sort((a, b) => a - b)
     if (ports.length === 1) return `127.0.0.1:${ports[0]}`
     return `127.0.0.1:${ports[0]}–${ports[ports.length - 1]}`
   }, [state?.config.lines, privacyMasked])
@@ -365,23 +368,29 @@ export function App() {
         try {
           const report = await probeLine(saved.id)
           await reload()
-          const shownPort = privacyMasked ? '••••' : String(saved.localPort)
+          const isStandby = Boolean(saved.standby || saved.localPort <= 0)
+          const portLabelZh = isStandby
+            ? '热备池 / Standby'
+            : `:${privacyMasked ? '••••' : String(saved.localPort)}`
+          const portLabelEn = isStandby
+            ? 'Standby'
+            : `:${privacyMasked ? '••••' : String(saved.localPort)}`
           const shownIp = maskIpDisplay(report.exitIp, privacyMasked)
           if (report.ok && (report.lockTriggered || report.rotationDetected)) {
             notify(
               'error',
               report.lockMessage ??
                 bi(
-                  `已保存「${saved.name}」(:${shownPort})，但检出多源/双建连出口跳变（疑似动态轮换代理），已触发防漏拦截！`,
-                  `Saved "${saved.name}" (:${shownPort}), but rotating exit IPs detected — blocked by Drift Lock!`,
+                  `已保存「${saved.name}」(${portLabelZh})，但检出多源/双建连出口跳变（疑似动态轮换代理），已触发防漏拦截！`,
+                  `Saved "${saved.name}" (${portLabelEn}), but rotating exit IPs detected — blocked by Drift Lock!`,
                 ),
             )
           } else if (report.ok) {
             notify(
               'ok',
               bi(
-                `已添加「${saved.name}」(:${shownPort}) · 实测出口 ${shownIp} (${report.grade} · ${report.score}分)`,
-                `Added "${saved.name}" (:${shownPort}) · Verified ${shownIp} (${report.grade})`,
+                `已添加「${saved.name}」(${portLabelZh}) · 实测出口 ${shownIp} (${report.grade} · ${report.score}分)`,
+                `Added "${saved.name}" (${portLabelEn}) · Verified ${shownIp} (${report.grade})`,
               ),
             )
           } else {
@@ -1026,6 +1035,12 @@ export function App() {
                   return bi(`已将 ${domain} 加入大文件省流排除列表（直连不走住宅 IP）`, `Added ${domain} to data-saver bypass`)
                 })
               }}
+              onAllowDomainGuardHost={async (lineId, host) => {
+                await runAction('allowGuardHost', async () => {
+                  await allowDomainGuardHost(lineId, host)
+                  return bi(`已热更新专线域名防火墙，放行 ${host}`, `Hot-allowed ${host} in per-line Domain Guard`)
+                })
+              }}
               onProbeCoreSites={(lineId) =>
                 void runAction(`sites:${lineId}`, async () => {
                   const res = await probeLineSites({ lineId, suite: 'core', customUrls: null })
@@ -1060,13 +1075,27 @@ export function App() {
               focusLineId={focusLineId}
               onConsumeFocusLine={() => setFocusLineId(null)}
               onUpsertLine={async (line: FixedLineConfig) => {
-                await runAction('upsertLine', async () => {
+                setBusy('upsertLine')
+                try {
                   const isEdit = Boolean(line.id)
                   await upsertLine(line)
-                  return isEdit
-                    ? bi(`专线「${line.name}」配置已更新并生效`, `Line "${line.name}" updated`)
-                    : bi('专线已保存并开始监听本地端口', 'Line saved and listening')
-                })
+                  await reload()
+                  notify(
+                    'ok',
+                    isEdit
+                      ? line.standby
+                        ? bi(`热备池代理「${line.name}」配置已更新`, `Standby IP "${line.name}" updated`)
+                        : bi(`专线「${line.name}」配置已更新并生效`, `Line "${line.name}" updated`)
+                      : line.standby
+                        ? bi(`已存入热备池「${line.name}」（不占本地端口）`, `Saved "${line.name}" to Standby Pool`)
+                        : bi('专线已保存并开始监听本地端口', 'Line saved and listening'),
+                  )
+                } catch (err) {
+                  notify('error', String(err))
+                  throw err
+                } finally {
+                  setBusy(null)
+                }
               }}
               onCreateAndProbeLine={handleCreateAndProbeLine}
               onReplaceLineExit={async (params) => {
@@ -1078,11 +1107,39 @@ export function App() {
                   )
                 })
               }}
-              onBatchImport={async (raw: string, cm: ChainMode) => {
-                await runAction('batch', async () => {
-                  const [count] = await batchImportLines(raw, cm)
-                  return bi(`成功导入 ${count} 条专线并分配本地端口`, `Imported ${count} line(s)`)
+              onPromoteStandby={async (targetLineId, standbyLineId) => {
+                await runAction(`promote:${targetLineId}`, async () => {
+                  const [, report] = await promoteStandbyToLine(targetLineId, standbyLineId)
+                  return bi(
+                    `热备池顶替成功！新出口 ${report.exitIp} (${report.grade})，原本地端口与所有绑定零改动`,
+                    `Promoted standby IP ${report.exitIp} (${report.grade}) while preserving local port & bindings`,
+                  )
                 })
+              }}
+              onBatchImport={async (
+                raw: string,
+                cm: ChainMode,
+                opts?: { standby?: boolean; preverified?: PreverifiedBatchImportItem[] },
+              ) => {
+                setBusy('batch')
+                try {
+                  const [count] = await batchImportLines(raw, cm, opts)
+                  await reload()
+                  notify(
+                    'ok',
+                    opts?.standby
+                      ? bi(
+                          `成功导入 ${count} 条代理至热备池（零端口占用，可随时一键保端口顶替）`,
+                          `Imported ${count} proxy(ies) to Standby Pool`,
+                        )
+                      : bi(`成功导入 ${count} 条专线并分配本地端口`, `Imported ${count} line(s)`),
+                  )
+                } catch (err) {
+                  notify('error', String(err))
+                  throw err
+                } finally {
+                  setBusy(null)
+                }
               }}
               onDeleteLine={async (lineId: string) => {
                 await runAction('delLine', async () => {
@@ -1228,6 +1285,8 @@ export function App() {
                 reprobeOnWake?: boolean
                 telemetryEnabled?: boolean
                 bypassHeavyDomains?: boolean
+                domainGuardEnabled?: boolean
+                ruleSuggestionsEnabled?: boolean
                 bypassDomains?: string[]
                 proxycheckApiKey?: string | null
                 ipqsApiKey?: string | null
@@ -1261,6 +1320,10 @@ export function App() {
                   await importBackupBundle(bundleJson, passphrase)
                   return bi('已解密恢复全部专线、工作空间与 PAC 规则', 'Decrypted and restored backup')
                 })
+              }}
+              onConfigSynced={(nextCfg) => {
+                setState((prev) => (prev ? { ...prev, config: nextCfg } : prev))
+                void reload()
               }}
               onCopyDiagnostic={() =>
                 void runAction('diag', async () => {

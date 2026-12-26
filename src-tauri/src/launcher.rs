@@ -798,6 +798,7 @@ mod tests {
             lan_username: None,
             lan_password: None,
             manual_paused: false,
+            quota_paused: false,
             protection_mode: ProtectionMode::ExactIpLock,
             locked_ip: Some("203.0.113.10".to_owned()),
             locked_country_code: Some("US".to_owned()),
@@ -806,6 +807,12 @@ mod tests {
             monthly_cost_usd: None,
             daily_traffic_limit_mb: None,
             pause_on_traffic_limit: true,
+            billing_cycle_limit_gb: None,
+            billing_cycle_reset_day: None,
+            pause_on_cycle_limit: true,
+            tags: Vec::new(),
+            standby: false,
+            domain_guard: anchor_gateway::LineDomainGuard::default(),
             note: String::new(),
         }
     }

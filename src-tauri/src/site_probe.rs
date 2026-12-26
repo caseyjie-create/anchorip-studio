@@ -262,6 +262,27 @@ async fn probe_single_target(client: &reqwest::Client, target: SiteTarget) -> Si
                 .get("cf-mitigated")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
+            let anchor_block = resp
+                .headers()
+                .get("x-anchorip-block")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            if anchor_block
+                .as_deref()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("domain-guard"))
+            {
+                return SiteCheckResult {
+                    id: target.id,
+                    name: target.name,
+                    url: target.url,
+                    category: target.category,
+                    status: "blocked".to_owned(),
+                    http_status: Some(status),
+                    latency_ms: Some(latency_ms),
+                    detail: format!("HTTP {status} · 本机专线域名防火墙已拦截"),
+                    checked_at,
+                };
+            }
 
             // Read only a small prefix (up to 8 KiB) so probes stay fast and lightweight
             let mut snippet_bytes = Vec::with_capacity(4096);

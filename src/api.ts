@@ -3,11 +3,15 @@ import { listen } from '@tauri-apps/api/event'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import type {
   AlertSettings,
+  AntidetectAuditReport,
+  AntidetectProfileBinding,
   AntidetectPushResult,
   AntidetectStatus,
+  AntidetectUpdateResult,
   AppRouteBinding,
   AppRouterStatus,
   AssociationRiskCheck,
+  BatchVerifySummary,
   ChainMode,
   DashboardState,
   FixedLineConfig,
@@ -16,6 +20,7 @@ import type {
   LineDiagnosisReport,
   LineRuntimeSnapshot,
   LocalRoutingPresetsResponse,
+  McpInstallResult,
   ProbeReport,
   ProcessBypassAudit,
   ProtectionMode,
@@ -26,6 +31,8 @@ import type {
   SiteCheckResult,
   StarPromptStatus,
   StudioConfig,
+  SyncActionResult,
+  SyncDirSettings,
   UpstreamHealth,
   UpstreamSettings,
   WorkspaceConfig,
@@ -60,6 +67,8 @@ export async function saveStudioSettings(patch: {
   telemetryEnabled?: boolean
   bypassHeavyDomains?: boolean
   bypassDomains?: string[]
+  domainGuardEnabled?: boolean
+  ruleSuggestionsEnabled?: boolean
   proxycheckApiKey?: string | null
   ipqsApiKey?: string | null
   upstream?: UpstreamSettings
@@ -96,9 +105,13 @@ export async function checkUpstreamHealth(): Promise<UpstreamHealth> {
 export async function upsertLine(line: FixedLineConfig): Promise<StudioConfig> {
   if (!isTauri()) {
     const idx = previewState.config.lines.findIndex((l) => l.id === line.id)
-    const used = new Set(previewState.config.lines.map((l) => l.localPort))
-    let localPort = line.localPort
-    if (!localPort) {
+    let localPort = line.standby ? 0 : line.localPort
+    if (!line.standby && !localPort) {
+      const used = new Set(
+        previewState.config.lines
+          .filter((l) => !l.standby && l.id !== line.id)
+          .map((l) => l.localPort),
+      )
       localPort = 18101
       while (used.has(localPort)) localPort += 1
     }
@@ -154,9 +167,66 @@ export async function openWorkspaceProfileDir(workspaceId: string): Promise<stri
 export async function batchImportLines(
   rawText: string,
   chainMode: ChainMode,
+  options?: {
+    standby?: boolean
+    preverified?: import('./types').PreverifiedBatchImportItem[]
+  },
 ): Promise<[number, StudioConfig]> {
-  if (!isTauri()) return [0, previewState.config]
-  return invoke<[number, StudioConfig]>('batch_import_lines', { rawText, chainMode })
+  if (!isTauri()) {
+    const entries = rawText
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter((s) => s && !s.startsWith('#'))
+    if (entries.length === 0) return [0, previewState.config]
+    const standby = Boolean(options?.standby)
+    const used = new Set(
+      previewState.config.lines.filter((l) => !l.standby).map((l) => l.localPort),
+    )
+    let nextPort = 18101
+    const addedLines: FixedLineConfig[] = []
+    const nextProbes = { ...previewState.probes }
+    entries.forEach((entry, idx) => {
+      let port = 0
+      if (!standby) {
+        while (used.has(nextPort)) nextPort += 1
+        port = nextPort
+        used.add(port)
+      }
+      const id = `line_batch_${Date.now().toString(36)}_${idx}`
+      const pv = options?.preverified?.find((p) => p.rawProxy.trim() === entry)
+      const rep = pv?.report
+      addedLines.push({
+        id,
+        name: `导入专线 #${previewState.config.lines.length + idx + 1}`,
+        regionTag: rep?.countryCode || 'US',
+        localPort: port,
+        enabled: true,
+        standby,
+        chainMode,
+        exit: { protocol: 'socks5', host: '203.0.113.50', port: 1080 },
+        lanShare: false,
+        protectionMode: rep?.ok && rep.dualSourceMatch && !rep.rotationDetected ? 'exactIpLock' : 'alertOnly',
+        lockedIp: rep?.exitIp ?? null,
+        lockedCountryCode: rep?.countryCode ?? null,
+        note: '',
+      })
+      if (rep) {
+        nextProbes[id] = { ...rep, lineId: id }
+      }
+    })
+    previewState = {
+      ...previewState,
+      probes: nextProbes,
+      config: { ...previewState.config, lines: [...previewState.config.lines, ...addedLines] },
+    }
+    return [addedLines.length, previewState.config]
+  }
+  return invoke<[number, StudioConfig]>('batch_import_lines', {
+    rawText,
+    chainMode,
+    standby: options?.standby ?? null,
+    preverified: options?.preverified ?? null,
+  })
 }
 
 export async function deleteLine(lineId: string): Promise<StudioConfig> {
@@ -289,7 +359,7 @@ export async function setLineLockBaseline(params: {
 }
 
 export async function confirmExitSwapAndResume(lineId: string): Promise<ProbeReport> {
-  if (!isTauri()) return previewState.probes[lineId]
+  if (!isTauri()) return previewState.probes[lineId] ?? previewState.probes.demo_us
   return invoke<ProbeReport>('confirm_exit_swap_and_resume', { lineId })
 }
 
@@ -507,7 +577,7 @@ export async function previewTelemetryPayload(): Promise<L2TelemetryPayload> {
       schemaVersion: 2,
       deviceHash: '9f84c2a17e0d5b31a6c8e412',
       installCohortDate: '2026-12-25',
-      appVersion: '1.1.0',
+      appVersion: '1.2.0',
       buildChannel: 'official',
       os: 'windows',
       arch: 'x86_64',
@@ -686,12 +756,13 @@ export async function reassignPoolPorts(startPort: number): Promise<StudioConfig
   if (!isTauri()) {
     let cur = startPort
     const lines = previewState.config.lines.map((l) => {
+      if (l.standby) return { ...l, localPort: 0 }
       const nextPort = cur
       cur += 1
       return { ...l, localPort: nextPort }
     })
     const snapshots = previewState.snapshots.map((s) => {
-      const found = lines.find((l) => l.id === s.lineId)
+      const found = lines.find((l) => l.id === s.lineId && !l.standby)
       return found ? { ...s, localPort: found.localPort } : s
     })
     previewState = {
@@ -1482,6 +1553,17 @@ let previewState: DashboardState = {
     telemetryEnabled: true,
     bypassHeavyDomains: true,
     bypassDomains: ['cdn.steamstatic.com'],
+    domainGuardEnabled: false,
+    ruleSuggestionsEnabled: true,
+    syncDir: {
+      enabled: false,
+      folderPath: '',
+      passphrase: null,
+      autoPush: false,
+      autoPullOnStartup: false,
+      lastSyncedHash: null,
+      lastSyncedAt: null,
+    },
     proxycheckApiKey: null,
     ipqsApiKey: null,
     upstream: {
@@ -1495,10 +1577,18 @@ let previewState: DashboardState = {
       enabled: false,
       channel: 'feishu',
       webhookUrl: '',
+      telegramChatId: '',
+      useUpstreamFallback: true,
       onLockPause: true,
       onUpstreamDown: true,
       onUpstreamDrift: true,
       onExpirySoon: true,
+      quietHoursEnabled: false,
+      quietStartHour: 23,
+      quietEndHour: 8,
+      quietAllowLockPause: true,
+      dailyDigestEnabled: false,
+      dailyDigestHour: 9,
     },
     lines: [
       {
@@ -2026,4 +2116,196 @@ let previewState: DashboardState = {
     demo_us: 19_740_000,
     demo_jp: 4_430_000,
   },
+  cycleTrafficByLine: {
+    demo_us: {
+      cycleKey: '2026-12-01',
+      cycleStartDate: '2026-12-01',
+      accumulatedBytes: 1_850_000_000,
+      limitBytes: 10_737_418_240,
+      daysElapsed: 26,
+      estimatedDaysRemaining: 124.8,
+    },
+  },
+}
+
+export async function allowDomainGuardHost(
+  lineId: string,
+  host: string,
+): Promise<StudioConfig> {
+  if (!isTauri()) return previewState.config
+  return invoke<StudioConfig>('allow_domain_guard_host', { lineId, host })
+}
+
+export async function panicPauseAllLines(): Promise<StudioConfig> {
+  if (!isTauri()) {
+    previewState = {
+      ...previewState,
+      config: {
+        ...previewState.config,
+        lines: previewState.config.lines.map((l) =>
+          l.enabled && !l.standby ? { ...l, manualPaused: true } : l,
+        ),
+      },
+    }
+    return previewState.config
+  }
+  return invoke<StudioConfig>('panic_pause_all_lines')
+}
+
+export async function batchVerifyProxies(
+  rawText: string,
+  chainMode: ChainMode,
+): Promise<BatchVerifySummary> {
+  if (!isTauri()) {
+    const entries = rawText
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter((s) => s && !s.startsWith('#'))
+      .slice(0, 50)
+    const results = entries.map((rawProxy, index) => {
+      const ip = `198.51.100.${10 + index}`
+      const report: ProbeReport = {
+        ...previewState.probes.demo_us,
+        lineId: `batch_${index}`,
+        exitIp: ip,
+        secondaryIp: ip,
+        probedAt: new Date().toISOString(),
+      }
+      return {
+        index,
+        rawProxy,
+        label: `候选 #${String(index + 1).padStart(2, '0')}`,
+        redactedEndpoint: `socks5://198.51.100.${10 + index}:1080`,
+        report,
+        subnet24: '198.51.100.0/24',
+        duplicateInBatch: false,
+        collidesWithPoolIp: false,
+        collidesWithPoolSubnet: index > 0,
+        recommendedImport: index === 0,
+      }
+    })
+    return {
+      total: results.length,
+      passedCount: results.length,
+      recommendedCount: results.filter((r) => r.recommendedImport).length,
+      failedCount: 0,
+      collisionCount: results.filter((r) => r.collidesWithPoolSubnet).length,
+      results,
+    }
+  }
+  return invoke<BatchVerifySummary>('batch_verify_proxies', { rawText, chainMode })
+}
+
+export async function promoteStandbyToLine(
+  targetLineId: string,
+  standbyLineId: string,
+): Promise<[StudioConfig, ProbeReport]> {
+  if (!isTauri()) return [previewState.config, previewState.probes.demo_us]
+  return invoke<[StudioConfig, ProbeReport]>('promote_standby_to_line', {
+    targetLineId,
+    standbyLineId,
+  })
+}
+
+export async function auditAntidetectBrowserProfiles(params: {
+  vendor: string
+  apiPort?: number | null
+  apiKey?: string | null
+}): Promise<AntidetectAuditReport> {
+  if (!isTauri()) {
+    return {
+      vendor: params.vendor,
+      totalProfiles: 0,
+      protectedCount: 0,
+      unprotectedCount: 0,
+      collisionCount: 0,
+      profiles: [],
+      warnings: ['浏览器预览模式不支持连接本机指纹浏览器 API'],
+    }
+  }
+  return invoke<AntidetectAuditReport>('audit_antidetect_browser_profiles', params)
+}
+
+export async function updateAntidetectBrowserProxies(params: {
+  vendor: string
+  apiPort?: number | null
+  apiKey?: string | null
+  bindings: AntidetectProfileBinding[]
+}): Promise<AntidetectUpdateResult> {
+  if (!isTauri()) {
+    return {
+      vendor: params.vendor,
+      updatedCount: 0,
+      failedCount: 0,
+      backupPath: null,
+      details: [],
+    }
+  }
+  return invoke<AntidetectUpdateResult>('update_antidetect_browser_proxies', params)
+}
+
+export async function saveSyncDirSettings(syncDir: SyncDirSettings): Promise<StudioConfig> {
+  if (!isTauri()) {
+    previewState = {
+      ...previewState,
+      config: { ...previewState.config, syncDir },
+    }
+    return previewState.config
+  }
+  return invoke<StudioConfig>('save_sync_dir_settings', { syncDir })
+}
+
+export async function pushConfigToSyncDir(
+  passphraseOverride?: string | null,
+): Promise<SyncActionResult> {
+  if (!isTauri()) {
+    return {
+      status: 'pushed',
+      contentHash: 'demo',
+      updatedAt: new Date().toISOString(),
+      lineCount: previewState.config.lines.length,
+      pacRuleCount: previewState.config.pacRules.length,
+      message: '预览模式已模拟加密写入同步目录',
+      conflictBackupPath: null,
+    }
+  }
+  return invoke<SyncActionResult>('push_config_to_sync_dir', {
+    passphraseOverride: passphraseOverride ?? null,
+  })
+}
+
+export async function pullConfigFromSyncDir(params: {
+  passphraseOverride?: string | null
+  forceOverwrite?: boolean
+}): Promise<[StudioConfig, SyncActionResult]> {
+  if (!isTauri()) {
+    return [
+      previewState.config,
+      {
+        status: 'up_to_date',
+        contentHash: 'demo',
+        updatedAt: new Date().toISOString(),
+        lineCount: previewState.config.lines.length,
+        pacRuleCount: previewState.config.pacRules.length,
+        message: '预览模式配置已最新',
+        conflictBackupPath: null,
+      },
+    ]
+  }
+  return invoke<[StudioConfig, SyncActionResult]>('pull_config_from_sync_dir', {
+    passphraseOverride: params.passphraseOverride ?? null,
+    forceOverwrite: Boolean(params.forceOverwrite),
+  })
+}
+
+export async function installIdeMcpConfig(target: 'claude' | 'cursor'): Promise<McpInstallResult> {
+  if (!isTauri()) {
+    return {
+      target,
+      configPath: target === 'claude' ? '~/.claude.json' : '~/.cursor/mcp.json',
+      backupPath: null,
+      message: `预览模式已模拟写入 ${target} MCP 配置`,
+    }
+  }
+  return invoke<McpInstallResult>('install_ide_mcp_config', { target })
 }

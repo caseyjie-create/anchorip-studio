@@ -1,9 +1,14 @@
 pub mod dial;
+pub mod domain_guard;
 pub mod manager;
 pub mod process;
 pub mod protocol;
 pub mod types;
 
+pub use domain_guard::{
+    DEFAULT_GATEWAY_HEAVY_UPDATE_DOMAINS, DomainGuardDecision, DomainGuardMode,
+    DomainGuardPolicies, LineDomainGuard,
+};
 pub use manager::GatewayManager;
 pub use process::{audit_processes_for_bypasses, is_pid_alive};
 pub use types::{
@@ -468,5 +473,216 @@ mod tests {
         );
 
         gw.shutdown_all();
+    }
+
+    #[tokio::test]
+    async fn domain_guard_hot_reloads_without_dropping_active_tunnels_and_blocks_disallowed_hosts() {
+        let echo_port = spawn_echo_server(b"GUARD_OK:").await;
+        let exit_proxy_port = spawn_mock_http_proxy(None).await;
+        let probe = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let local_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let gw = GatewayManager::new();
+        gw.sync_lines(vec![LineSpec {
+            id: "dg-01".to_owned(),
+            name: "Domain Guard Test".to_owned(),
+            local_port,
+            enabled: true,
+            chain_mode: ChainMode::Direct,
+            jump: None,
+            exit: ProxyEndpoint {
+                protocol: ProxyProtocol::Http,
+                host: "127.0.0.1".to_owned(),
+                port: exit_proxy_port,
+                username: None,
+                password: None,
+            },
+            lan_share: false,
+            lan_username: None,
+            lan_password: None,
+        }])
+        .await
+        .unwrap();
+
+        let local_http = ProxyEndpoint {
+            protocol: ProxyProtocol::Http,
+            host: "127.0.0.1".to_owned(),
+            port: local_port,
+            username: None,
+            password: None,
+        };
+
+        // 1. Open an active tunnel BEFORE enabling Domain Guard
+        let mut active_stream = dial_hops(std::slice::from_ref(&local_http), "127.0.0.1", echo_port)
+            .await
+            .expect("initial loopback connection succeeds");
+
+        // 2. Hot-update Domain Guard to StrictWhitelist (allowing only `claude.ai`)
+        let mut lines_map = std::collections::HashMap::new();
+        lines_map.insert(
+            "dg-01".to_owned(),
+            LineDomainGuard {
+                mode: DomainGuardMode::StrictWhitelist,
+                rules: vec!["claude.ai".to_owned()],
+                block_heavy_updates: true,
+            },
+        );
+        gw.set_domain_guard(DomainGuardPolicies {
+            global_enabled: true,
+            lines: lines_map,
+        });
+
+        // 3. The already-open tunnel MUST remain alive (no listener restart!)
+        active_stream.write_all(b"stay").await.unwrap();
+        let mut buf = [0u8; 13];
+        active_stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"GUARD_OK:stay");
+
+        // 4. Disallowed external domain MUST be rejected with HTTP 403 / SOCKS5 0x02 and recorded as guard-blocked
+        assert!(
+            dial_hops(std::slice::from_ref(&local_http), "tiktok.com", 443)
+                .await
+                .is_err()
+        );
+        let local_socks = ProxyEndpoint {
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".to_owned(),
+            port: local_port,
+            username: None,
+            password: None,
+        };
+        assert!(
+            dial_hops(&[local_socks], "windowsupdate.com", 443)
+                .await
+                .is_err()
+        );
+
+        let snap = gw.snapshots().into_iter().find(|s| s.line_id == "dg-01").unwrap();
+        assert_eq!(snap.gate_state, LineGateState::Active);
+        assert!(snap.last_error.is_none(), "Domain Guard blocks must not poison last_error");
+        assert!(snap.blocked_connections >= 2);
+        let recent = gw.recent_connections(10);
+        assert!(
+            recent
+                .iter()
+                .any(|c| c.inbound_protocol == "guard-blocked" && c.target_host == "tiktok.com")
+        );
+
+        // 5. Reject authority smuggling attempts (`CONNECT user@tiktok.com:443` & `GET HTTP://tiktok.com?x=.claude.ai`)
+        let mut smuggle_connect = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
+            .await
+            .unwrap();
+        smuggle_connect
+            .write_all(b"CONNECT user@claude.ai:443 HTTP/1.1\r\nHost: claude.ai:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut c_resp = Vec::new();
+        smuggle_connect.read_to_end(&mut c_resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&c_resp).starts_with("HTTP/1.1 400"));
+
+        let mut smuggle_query = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
+            .await
+            .unwrap();
+        smuggle_query
+            .write_all(b"GET HTTP://tiktok.com?x=.claude.ai HTTP/1.1\r\nHost: tiktok.com\r\n\r\n")
+            .await
+            .unwrap();
+        let mut q_resp = Vec::new();
+        smuggle_query.read_to_end(&mut q_resp).await.unwrap();
+        let q_text = String::from_utf8_lossy(&q_resp);
+        assert!(q_text.starts_with("HTTP/1.1 403"));
+        assert!(q_text.contains("X-AnchorIP-Block: domain-guard"));
+
+        gw.shutdown_all();
+    }
+
+    #[tokio::test]
+    async fn gateway_drop_cleans_up_listeners_and_concurrent_verifying_never_unlatches_lock() {
+        let exit_proxy_port = spawn_mock_http_proxy(None).await;
+        let probe = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let temp_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        // 1. Ephemeral GatewayManager dropped WITHOUT explicit shutdown_all() must release port immediately
+        {
+            let ephemeral = GatewayManager::new();
+            ephemeral
+                .sync_lines(vec![LineSpec {
+                    id: "ephem-1".to_owned(),
+                    name: "Ephemeral".to_owned(),
+                    local_port: temp_port,
+                    enabled: true,
+                    chain_mode: ChainMode::Direct,
+                    jump: None,
+                    exit: ProxyEndpoint {
+                        protocol: ProxyProtocol::Http,
+                        host: "127.0.0.1".to_owned(),
+                        port: exit_proxy_port,
+                        username: None,
+                        password: None,
+                    },
+                    lan_share: false,
+                    lan_username: None,
+                    lan_password: None,
+                }])
+                .await
+                .unwrap();
+        }
+        tokio::task::yield_now().await;
+        let rebound = TcpListener::bind(("127.0.0.1", temp_port)).await;
+        assert!(rebound.is_ok(), "Drop for GatewayManager must abort listener task and free port");
+        let live_port = rebound.unwrap().local_addr().unwrap().port();
+
+        // 2. Concurrent pause_line(PausedByLock) vs begin_verifying_line / complete_verifying_line race invariant
+        let gw = std::sync::Arc::new(GatewayManager::new());
+        gw.sync_lines(vec![LineSpec {
+            id: "race-1".to_owned(),
+            name: "Race Line".to_owned(),
+            local_port: live_port,
+            enabled: true,
+            chain_mode: ChainMode::Direct,
+            jump: None,
+            exit: ProxyEndpoint {
+                protocol: ProxyProtocol::Http,
+                host: "127.0.0.1".to_owned(),
+                port: exit_proxy_port,
+                username: None,
+                password: None,
+            },
+            lan_share: false,
+            lan_username: None,
+            lan_password: None,
+        }])
+        .await
+        .unwrap();
+
+        gw.begin_verifying_line("race-1", "preflight".to_owned());
+        gw.pause_line("race-1", LineGateState::PausedByLock, "drift!".to_owned());
+
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let g1 = std::sync::Arc::clone(&gw);
+            handles.push(tokio::spawn(async move {
+                for _ in 0..200 {
+                    g1.begin_verifying_line("race-1", "wake".to_owned());
+                    g1.complete_verifying_line("race-1");
+                }
+            }));
+            let g2 = std::sync::Arc::clone(&gw);
+            handles.push(tokio::spawn(async move {
+                for _ in 0..200 {
+                    g2.pause_line("race-1", LineGateState::PausedByLock, "drift!".to_owned());
+                }
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert_eq!(
+            gw.gate_state_of("race-1"),
+            Some(LineGateState::PausedByLock),
+            "PausedByLock must NEVER be overwritten or unlatched by concurrent Verifying transitions"
+        );
     }
 }

@@ -1,7 +1,7 @@
 use crate::model::{ProbeReport, ProtectionMode, StudioConfig};
 use crate::providers::StarPromptConfig;
-use anchor_gateway::ChainMode;
-use chrono::{DateTime, Utc};
+use anchor_gateway::{ChainMode, ProxyEndpoint};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -45,6 +45,82 @@ pub struct DailyLineTraffic {
     pub accumulated_bytes: u64,
     pub warned_80: bool,
     pub paused_100: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CycleLineTraffic {
+    pub cycle_key: String,
+    pub cycle_start_date: String,
+    pub accumulated_bytes: u64,
+    pub warned_80: bool,
+    pub paused_100: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CycleTrafficSummary {
+    pub cycle_key: String,
+    pub cycle_start_date: String,
+    pub accumulated_bytes: u64,
+    pub limit_bytes: Option<u64>,
+    pub days_elapsed: u32,
+    pub estimated_days_remaining: Option<f64>,
+}
+
+pub fn days_in_month(year: i32, month: u32) -> u32 {
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let first_next = NaiveDate::from_ymd_opt(next_year, next_month, 1).unwrap();
+    let first_cur = NaiveDate::from_ymd_opt(year, month, 1).unwrap();
+    (first_next - first_cur).num_days().max(28) as u32
+}
+
+/// Computes the start date of the active monthly billing cycle containing `now`,
+/// clamping `reset_day` (1..=31) to each month's actual length so Feb 28/29 never gets stuck.
+pub fn compute_billing_cycle_start(now: DateTime<Utc>, reset_day: u8) -> NaiveDate {
+    let target_day = reset_day.clamp(1, 31) as u32;
+    let today = now.date_naive();
+    let cur_clamped = target_day.min(days_in_month(today.year(), today.month()));
+    if today.day() >= cur_clamped {
+        NaiveDate::from_ymd_opt(today.year(), today.month(), cur_clamped).unwrap_or(today)
+    } else {
+        let (prev_year, prev_month) = if today.month() == 1 {
+            (today.year() - 1, 12)
+        } else {
+            (today.year(), today.month() - 1)
+        };
+        let prev_clamped = target_day.min(days_in_month(prev_year, prev_month));
+        NaiveDate::from_ymd_opt(prev_year, prev_month, prev_clamped).unwrap_or(today)
+    }
+}
+
+/// Estimates remaining days until the billing-cycle quota exhausts based on observed burn rate.
+pub fn estimate_cycle_days_remaining(
+    accumulated_bytes: u64,
+    limit_bytes: u64,
+    days_elapsed: u32,
+) -> Option<f64> {
+    if limit_bytes == 0 {
+        return None;
+    }
+    if accumulated_bytes >= limit_bytes {
+        return Some(0.0);
+    }
+    if accumulated_bytes == 0 {
+        return None;
+    }
+    let elapsed = (days_elapsed.max(1)) as f64;
+    let bytes_per_day = accumulated_bytes as f64 / elapsed;
+    if bytes_per_day <= 0.0 {
+        return None;
+    }
+    let remaining_bytes = (limit_bytes - accumulated_bytes) as f64;
+    let days = (remaining_bytes / bytes_per_day).min(999.0);
+    Some((days * 10.0).round() / 10.0)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +167,10 @@ pub struct TelemetryStore {
     pub workspace_footprints: Vec<WorkspaceLaunchFootprint>,
     #[serde(default)]
     pub daily_traffic_by_line: BTreeMap<String, DailyLineTraffic>,
+    #[serde(default)]
+    pub cycle_traffic_by_line: BTreeMap<String, CycleLineTraffic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_digest_date: Option<String>,
 }
 
 impl Default for TelemetryStore {
@@ -106,6 +186,8 @@ impl Default for TelemetryStore {
             star_prompt_count: 0,
             workspace_footprints: Vec::new(),
             daily_traffic_by_line: BTreeMap::new(),
+            cycle_traffic_by_line: BTreeMap::new(),
+            last_digest_date: None,
         }
     }
 }
@@ -364,21 +446,23 @@ pub(crate) fn build_l2_payload_with_hash(
     let mut quality_acc: BTreeMap<String, (u64, u64, u32)> = BTreeMap::new();
 
     for line in &cfg.lines {
-        if line.enabled {
-            enabled_line_count += 1;
-        }
-        match line.chain_mode {
-            ChainMode::Direct => direct += 1,
-            ChainMode::UpstreamChain => two_hop += 1,
-            ChainMode::JumpChain => three_hop += 1,
-        }
-        match line.protection_mode {
-            ProtectionMode::ExactIpLock => exact_lock_count += 1,
-            ProtectionMode::RegionLock => region_lock_count += 1,
-            ProtectionMode::AlertOnly => {}
-        }
-        if line.lan_share {
-            lan_share_count += 1;
+        if !line.standby {
+            if line.enabled {
+                enabled_line_count += 1;
+            }
+            match line.chain_mode {
+                ChainMode::Direct => direct += 1,
+                ChainMode::UpstreamChain => two_hop += 1,
+                ChainMode::JumpChain => three_hop += 1,
+            }
+            match line.protection_mode {
+                ProtectionMode::ExactIpLock => exact_lock_count += 1,
+                ProtectionMode::RegionLock => region_lock_count += 1,
+                ProtectionMode::AlertOnly => {}
+            }
+            if line.lan_share {
+                lan_share_count += 1;
+            }
         }
 
         if let Some(cc) = probes
@@ -593,10 +677,13 @@ pub fn evaluate_workspace_association_risk(
             .find(|f| f.subnet_24.as_deref() == Some(sub))
     });
 
-    // Recommend ONLY healthy, enabled, unpaused idle lines whose exit IP & /24 have not been used in 24h
+    // Recommend ONLY healthy, enabled, non-standby, unpaused idle lines whose exit IP & /24 have not been used in 24h
     let suggested = cfg.lines.iter().find(|cand| {
         if !cand.enabled
+            || cand.standby
+            || cand.local_port == 0
             || cand.manual_paused
+            || cand.quota_paused
             || cand.id == line.id
             || unavailable_line_ids.contains(&cand.id)
         {
@@ -741,13 +828,33 @@ pub fn needs_heartbeat_flush(store: &TelemetryStore, today_utc: &str) -> bool {
         || !store.pending_partner_clicks.is_empty()
 }
 
-pub async fn send_l2_heartbeat(payload: &L2TelemetryPayload) -> bool {
-    let Ok(client) = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(6))
-        .user_agent(format!("AnchorIP-Studio/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-    else {
+/// Uses a short 90s retry window when a brand-new install has NEVER successfully sent its first
+/// heartbeat yet, then relaxes to 30m once the device is registered.
+pub fn heartbeat_retry_backoff(store: &TelemetryStore) -> Duration {
+    if store.last_heartbeat_date.is_none() {
+        Duration::from_secs(90)
+    } else {
+        Duration::from_secs(1800)
+    }
+}
+
+async fn post_l2_heartbeat_once(
+    payload: &L2TelemetryPayload,
+    proxy: Option<&ProxyEndpoint>,
+    timeout_secs: u64,
+) -> bool {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .user_agent(format!("AnchorIP-Studio/{}", env!("CARGO_PKG_VERSION")));
+    if let Some(ep) = proxy {
+        let Ok(p) = crate::alerts::build_reqwest_proxy(ep) else {
+            return false;
+        };
+        builder = builder.proxy(p);
+    } else {
+        builder = builder.no_proxy();
+    }
+    let Ok(client) = builder.build() else {
         return false;
     };
 
@@ -764,6 +871,24 @@ pub async fn send_l2_heartbeat(payload: &L2TelemetryPayload) -> bool {
         .await
         .map(|resp| resp.status().is_success())
         .unwrap_or(false)
+}
+
+/// Sends L2 anonymous heartbeat directly first; if direct Cloudflare access fails or times out
+/// (common on mainland networks), fails over through read-only local upstream proxies (`primary`,
+/// then `backup`) in order — NEVER via a residential business exit line.
+pub async fn send_l2_heartbeat(
+    payload: &L2TelemetryPayload,
+    upstream_fallbacks: &[ProxyEndpoint],
+) -> bool {
+    if post_l2_heartbeat_once(payload, None, 6).await {
+        return true;
+    }
+    for up in upstream_fallbacks {
+        if post_l2_heartbeat_once(payload, Some(up), 8).await {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -813,6 +938,7 @@ mod tests {
             lan_username: Some("lan_u".to_owned()),
             lan_password: Some("lan_p".to_owned()),
             manual_paused: false,
+            quota_paused: false,
             protection_mode: ProtectionMode::ExactIpLock,
             locked_ip: Some("198.51.100.222".to_owned()),
             locked_country_code: Some("us".to_owned()),
@@ -821,6 +947,12 @@ mod tests {
             monthly_cost_usd: Some(9.9),
             daily_traffic_limit_mb: Some(2048),
             pause_on_traffic_limit: true,
+            billing_cycle_limit_gb: None,
+            billing_cycle_reset_day: None,
+            pause_on_cycle_limit: true,
+            tags: Vec::new(),
+            standby: false,
+            domain_guard: anchor_gateway::LineDomainGuard::default(),
             note: "Confidential merchant account note".to_owned(),
         });
         cfg.lines.push(FixedLineConfig {
@@ -842,6 +974,7 @@ mod tests {
             lan_username: None,
             lan_password: None,
             manual_paused: false,
+            quota_paused: false,
             protection_mode: ProtectionMode::RegionLock,
             locked_ip: None,
             locked_country_code: Some("JP".to_owned()),
@@ -850,6 +983,12 @@ mod tests {
             monthly_cost_usd: None,
             daily_traffic_limit_mb: None,
             pause_on_traffic_limit: true,
+            billing_cycle_limit_gb: None,
+            billing_cycle_reset_day: None,
+            pause_on_cycle_limit: true,
+            tags: Vec::new(),
+            standby: false,
+            domain_guard: anchor_gateway::LineDomainGuard::default(),
             note: String::new(),
         });
 
@@ -989,6 +1128,7 @@ mod tests {
             lan_username: None,
             lan_password: None,
             manual_paused: false,
+            quota_paused: false,
             protection_mode: ProtectionMode::ExactIpLock,
             locked_ip: Some(host.to_owned()),
             locked_country_code: Some("US".to_owned()),
@@ -997,6 +1137,12 @@ mod tests {
             monthly_cost_usd: None,
             daily_traffic_limit_mb: None,
             pause_on_traffic_limit: true,
+            billing_cycle_limit_gb: None,
+            billing_cycle_reset_day: None,
+            pause_on_cycle_limit: true,
+            tags: Vec::new(),
+            standby: false,
+            domain_guard: anchor_gateway::LineDomainGuard::default(),
             note: String::new(),
         };
         cfg.lines.push(make_line("l1", "US 01", "203.0.113.10", 18101));
@@ -1058,7 +1204,12 @@ mod tests {
         assert_eq!(med.risk_level, "medium");
         assert_eq!(med.suggested_line_id.as_deref(), Some("l3"));
 
-        // If l3 is paused/unavailable, it must NOT be suggested as an idle fallback!
+        // Standby lines (:0) must NEVER be suggested as a 1-click idle workspace fallback!
+        let mut standby_cand = make_line("l_sb", "Standby Idle", "192.0.2.99", 0);
+        standby_cand.standby = true;
+        cfg.lines.push(standby_cand);
+
+        // If l3 is paused/unavailable, neither l3 nor standby l_sb may be suggested!
         let mut paused = std::collections::HashSet::new();
         paused.insert("l3".to_owned());
         let med_no_idle =
@@ -1095,5 +1246,39 @@ mod tests {
             now,
         );
         assert!(!gw_check.has_risk);
+    }
+
+    #[test]
+    fn billing_cycle_clamps_february_reset_day_and_forecasts_burn_rate() {
+        // Non-leap year Feb 2026 has 28 days; reset_day=31 must clamp to Feb 28
+        let feb_27 = Utc.with_ymd_and_hms(2026, 2, 27, 12, 0, 0).unwrap();
+        assert_eq!(
+            compute_billing_cycle_start(feb_27, 31),
+            NaiveDate::from_ymd_opt(2026, 1, 31).unwrap()
+        );
+        let feb_28 = Utc.with_ymd_and_hms(2026, 2, 28, 12, 0, 0).unwrap();
+        assert_eq!(
+            compute_billing_cycle_start(feb_28, 31),
+            NaiveDate::from_ymd_opt(2026, 2, 28).unwrap()
+        );
+
+        // Leap year Feb 2028 has 29 days
+        let leap_feb_29 = Utc.with_ymd_and_hms(2028, 2, 29, 12, 0, 0).unwrap();
+        assert_eq!(
+            compute_billing_cycle_start(leap_feb_29, 31),
+            NaiveDate::from_ymd_opt(2028, 2, 29).unwrap()
+        );
+
+        // Burn rate forecast: 2 GB used in 4 days out of 10 GB limit => 0.5 GB/day => 16.0 days left
+        let gb = 1024u64 * 1024 * 1024;
+        assert_eq!(estimate_cycle_days_remaining(2 * gb, 10 * gb, 4), Some(16.0));
+        assert_eq!(estimate_cycle_days_remaining(10 * gb, 10 * gb, 4), Some(0.0));
+        assert_eq!(estimate_cycle_days_remaining(0, 10 * gb, 4), None);
+
+        // Retry backoff is 90s for unreported brand-new installs and 1800s once registered
+        let mut store = TelemetryStore::default();
+        assert_eq!(heartbeat_retry_backoff(&store), Duration::from_secs(90));
+        store.last_heartbeat_date = Some("2026-12-26".to_owned());
+        assert_eq!(heartbeat_retry_backoff(&store), Duration::from_secs(1800));
     }
 }

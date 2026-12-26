@@ -2,14 +2,122 @@ use crate::AppState;
 use crate::model::{FixedLineConfig, GuardEvent, PacRule, StudioConfig};
 use crate::storage;
 use chrono::Utc;
+use hmac::{Hmac, Mac};
+use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::time::timeout;
 use uuid::Uuid;
+
+type HmacSha256 = Hmac<Sha256>;
+const RULE_SUGGESTION_ENDPOINT: &str = "https://api.anchor-ip.cc/api/v1/rule-suggestions";
+const OFFICIAL_BUILD_KEY: Option<&str> = option_env!("ANCHORIP_OFFICIAL_BUILD_KEY");
+
+const OFFICIAL_SITE_PRESET_IDS: &[&str] = &[
+    "site-chatgpt",
+    "site-claude",
+    "site-gemini",
+    "site-cursor",
+    "site-github",
+    "site-perplexity",
+    "site-grok",
+    "site-midjourney",
+    "site-huggingface",
+    "site-amazon",
+    "site-tiktok",
+    "site-shopify",
+    "site-shopee",
+    "site-etsy",
+    "site-ebay",
+    "site-temu",
+    "site-walmart",
+    "site-aliexpress",
+    "site-x",
+    "site-youtube",
+    "site-instagram",
+    "site-facebook",
+    "site-reddit",
+    "site-linkedin",
+    "site-discord",
+    "site-telegram",
+    "site-stripe",
+    "site-paypal",
+    "site-wise",
+    "site-payoneer",
+    "site-airwallex",
+    "site-mercury",
+    "site-cloudflare",
+    "site-vercel",
+    "site-google-workspace",
+    "site-notion",
+    "site-figma",
+    "site-npm-pypi",
+];
+
+fn rule_suggestion_dedup_cache() -> &'static Mutex<HashMap<String, Instant>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn is_official_site_preset_id(preset_id: &str) -> bool {
+    let clean = preset_id.trim().to_ascii_lowercase();
+    OFFICIAL_SITE_PRESET_IDS.contains(&clean.as_str())
+}
+
+/// Sanitizes an explicitly user-submitted companion domain before forwarding to the public
+/// rule-suggestion aggregator:
+/// - Rejects IPs (private or public), localhost, `.local`/`.lan`/`.internal`/`.home.arpa`, single-label hosts;
+/// - Strips random/numeric tenant prefixes (e.g. `u9a8b7c6d5e4.cdn.claude.ai` -> `cdn.claude.ai`)
+///   so personal workspace subdomains are NEVER transmitted.
+pub fn sanitize_public_suggestion_domain(raw: &str) -> Option<String> {
+    let clean = normalize_domain(raw).trim_end_matches('.').to_owned();
+    if clean.is_empty() || clean.len() > 253 || !clean.contains('.') || clean.contains('/') {
+        return None;
+    }
+    if clean.parse::<IpAddr>().is_ok() || clean.contains(':') {
+        return None;
+    }
+    for forbidden in [".local", ".lan", ".internal", ".localhost", ".home.arpa", ".localdomain"] {
+        if clean == forbidden.trim_start_matches('.') || clean.ends_with(forbidden) {
+            return None;
+        }
+    }
+    let mut labels: Vec<&str> = clean.split('.').collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    if !labels.iter().all(|l| {
+        !l.is_empty()
+            && l.len() <= 63
+            && l.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+    }) {
+        return None;
+    }
+    // Strip leading high-entropy / numeric-heavy personal tenant labels while preserving >=2 labels
+    while labels.len() > 2 {
+        let head = labels[0];
+        let digits = head.bytes().filter(|b| b.is_ascii_digit()).count();
+        let looks_random_tenant = head.len() >= 14 || (head.len() >= 6 && digits * 2 >= head.len());
+        if looks_random_tenant {
+            labels.remove(0);
+        } else {
+            break;
+        }
+    }
+    // Cap depth at 3 labels max (`sub.root.tld`) to avoid overly specific tenant subdomains
+    while labels.len() > 3 {
+        labels.remove(0);
+    }
+    Some(labels.join("."))
+}
 
 const MAX_HTTP_REQ_BYTES: usize = 256 * 1024;
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -161,13 +269,16 @@ pub fn render_pac_script(config: &StudioConfig) -> String {
         if target == "ipwho.is" {
             has_ipwho_rule = true;
         }
-        let matched_line = config.lines.iter().find(|l| l.id == rule.line_id);
+        let matched_line = config
+            .lines
+            .iter()
+            .find(|l| l.id == rule.line_id && !l.standby && l.local_port > 0);
         let target_port = matched_line
             .map(|l| l.local_port)
             .filter(|&p| p > 0)
             .unwrap_or(9);
-        if let Some(l) = matched_line.filter(|l| l.enabled && l.local_port > 0) {
-            if !l.manual_paused && primary_active_pac_port.is_none() {
+        if let Some(l) = matched_line.filter(|l| l.enabled && !l.standby && l.local_port > 0) {
+            if !l.manual_paused && !l.quota_paused && primary_active_pac_port.is_none() {
                 primary_active_pac_port = Some(target_port);
             } else if fallback_enabled_pac_port.is_none() {
                 fallback_enabled_pac_port = Some(target_port);
@@ -188,7 +299,13 @@ pub fn render_pac_script(config: &StudioConfig) -> String {
                 config
                     .lines
                     .iter()
-                    .find(|l| l.enabled && !l.manual_paused && l.local_port > 0)
+                    .find(|l| {
+                        l.enabled
+                            && !l.standby
+                            && !l.manual_paused
+                            && !l.quota_paused
+                            && l.local_port > 0
+                    })
                     .map(|l| l.local_port)
             })
             .or(fallback_enabled_pac_port)
@@ -196,7 +313,7 @@ pub fn render_pac_script(config: &StudioConfig) -> String {
                 config
                     .lines
                     .iter()
-                    .find(|l| l.enabled && l.local_port > 0)
+                    .find(|l| l.enabled && !l.standby && l.local_port > 0)
                     .map(|l| l.local_port)
             });
         if let Some(port) = witness_port {
@@ -432,6 +549,7 @@ async fn handle_http_request(
             let safe_lines: Vec<serde_json::Value> = cfg
                 .lines
                 .iter()
+                .filter(|l| !l.standby && l.local_port > 0)
                 .map(|l: &FixedLineConfig| {
                     serde_json::json!({
                         "id": l.id,
@@ -445,16 +563,33 @@ async fn handle_http_request(
                     })
                 })
                 .collect();
+            let safe_workspaces: Vec<serde_json::Value> = cfg
+                .workspaces
+                .iter()
+                .map(|w| {
+                    serde_json::json!({
+                        "id": w.id,
+                        "name": w.name,
+                        "kind": w.kind,
+                        "lineId": w.line_id,
+                        "cdpEnabled": w.cdp_enabled,
+                        "cdpPort": w.cdp_port,
+                    })
+                })
+                .collect();
             let pac_hash = pac_script_hash(&pac_script);
             let payload = serde_json::json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "upstreamHealth": state.upstream_health.read().clone(),
                 "lines": safe_lines,
+                "workspaces": safe_workspaces,
                 "snapshots": state.gateway.snapshots(),
                 "probes": state.probes.read().clone(),
                 "pacRules": cfg.pac_rules,
                 "bypassHeavyDomains": cfg.bypass_heavy_domains,
                 "bypassDomains": cfg.bypass_domains,
+                "domainGuardEnabled": cfg.domain_guard_enabled,
+                "ruleSuggestionsEnabled": cfg.rule_suggestions_enabled,
                 "pacScript": pac_script,
                 "pacHash": pac_hash,
             });
@@ -469,24 +604,22 @@ async fn handle_http_request(
                 .unwrap_or(0);
             let cfg = state.config.read().clone();
             let bypassed_by = find_matching_bypass_domain(&cfg, &domain);
-            let underlying_pac_rule = cfg
-                .pac_rules
-                .iter()
-                .find(|r| r.enabled && domain_matches(&domain, &r.domain));
+            let underlying_pac_rule = (!domain.is_empty()).then(|| {
+                cfg.pac_rules
+                    .iter()
+                    .find(|r| r.enabled && domain_matches(&domain, &r.domain))
+            }).flatten();
             // Bypass rules sit above PAC proxy rules, so an active bypass overrides `matchedRule`.
             let effective_matched = if bypassed_by.is_some() {
                 None
             } else {
                 underlying_pac_rule
             };
-            let conns: Vec<_> = state
-                .gateway
-                .recent_connections(120)
-                .into_iter()
-                .filter(|c| domain.is_empty() || domain_matches(&c.target_host.to_ascii_lowercase(), &domain))
-                .filter(|c| since_ms == 0 || c.started_at.timestamp_millis() >= since_ms)
-                .take(16)
-                .collect();
+            let conns = filter_observed_connections(
+                state.gateway.recent_connections(120),
+                &domain,
+                since_ms,
+            );
             let payload = serde_json::json!({
                 "domain": domain,
                 "matchedRule": effective_matched,
@@ -617,6 +750,7 @@ async fn handle_http_request(
                 let _ = storage::save_config(&guard);
                 (applied, guard.pac_rules.clone(), render_pac_script(&guard))
             };
+            crate::maybe_auto_push_sync_dir(&state);
             let pac_hash = pac_script_hash(&pac_script);
             write_json(
                 socket,
@@ -677,6 +811,7 @@ async fn handle_http_request(
                 let _ = storage::save_config(&guard);
                 (guard.pac_rules.clone(), render_pac_script(&guard))
             };
+            crate::maybe_auto_push_sync_dir(&state);
             let pac_hash = pac_script_hash(&pac_script);
             write_json(
                 socket,
@@ -708,16 +843,24 @@ async fn handle_http_request(
                     }
                 }
             }
-            let (pac_rules, pac_script) = {
+            let (pac_rules, pac_script, did_change) = {
                 let mut guard = state.config.write();
+                let mut changed = false;
                 if !targets.is_empty() {
+                    let before = guard.pac_rules.len();
                     guard
                         .pac_rules
                         .retain(|r| !targets.contains(&normalize_domain(&r.domain)));
-                    let _ = storage::save_config(&guard);
+                    if guard.pac_rules.len() != before {
+                        let _ = storage::save_config(&guard);
+                        changed = true;
+                    }
                 }
-                (guard.pac_rules.clone(), render_pac_script(&guard))
+                (guard.pac_rules.clone(), render_pac_script(&guard), changed)
             };
+            if did_change {
+                crate::maybe_auto_push_sync_dir(&state);
+            }
             let pac_hash = pac_script_hash(&pac_script);
             write_json(
                 socket,
@@ -728,6 +871,156 @@ async fn handle_http_request(
                     "pacRules": pac_rules,
                     "pacScript": pac_script,
                     "pacHash": pac_hash,
+                }),
+                &cors_origin,
+            )
+            .await?;
+        }
+        ("POST", "/api/v1/rule-suggestions") => {
+            let cfg_enabled = state.config.read().rule_suggestions_enabled;
+            if !cfg_enabled {
+                write_json(
+                    socket,
+                    403,
+                    &serde_json::json!({ "error": "公共规则建议贡献已在设置中关闭" }),
+                    &cors_origin,
+                )
+                .await?;
+                return Ok(());
+            }
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            let preset_id = parsed
+                .get("presetId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let raw_domain = parsed
+                .get("candidateDomain")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !is_official_site_preset_id(&preset_id) {
+                write_json(
+                    socket,
+                    400,
+                    &serde_json::json!({ "error": "仅支持向官方 38 组预置套件提交公共规则建议" }),
+                    &cors_origin,
+                )
+                .await?;
+                return Ok(());
+            }
+            let Some(clean_domain) = sanitize_public_suggestion_domain(raw_domain) else {
+                write_json(
+                    socket,
+                    400,
+                    &serde_json::json!({ "error": "该域名为内网/IP 或非公共格式，已出于隐私安全拒绝提交" }),
+                    &cors_origin,
+                )
+                .await?;
+                return Ok(());
+            };
+
+            let dedup_key = format!("{preset_id}:{clean_domain}");
+            let already_sent = {
+                let mut cache = rule_suggestion_dedup_cache().lock();
+                cache.retain(|_, ts| ts.elapsed() < Duration::from_secs(24 * 3600));
+                if cache.contains_key(&dedup_key) {
+                    true
+                } else {
+                    cache.insert(dedup_key.clone(), Instant::now());
+                    false
+                }
+            };
+            if already_sent {
+                write_json(
+                    socket,
+                    200,
+                    &serde_json::json!({
+                        "ok": true,
+                        "deduped": true,
+                        "presetId": preset_id,
+                        "candidateDomain": clean_domain,
+                        "message": "24 小时内已提交过相同公共规则建议，感谢贡献！"
+                    }),
+                    &cors_origin,
+                )
+                .await?;
+                return Ok(());
+            }
+
+            let now_unix = Utc::now().timestamp();
+            let suggestion_payload = build_rule_suggestion_payload(&preset_id, &clean_domain);
+            let up = state.gateway.upstream();
+            let mut proxy_attempts: Vec<Option<anchor_gateway::ProxyEndpoint>> = vec![None];
+            if let Some(p) = up.primary {
+                proxy_attempts.push(Some(p));
+            }
+            if let Some(b) = up.backup {
+                proxy_attempts.push(Some(b));
+            }
+
+            let mut forwarded = false;
+            for proxy_opt in proxy_attempts {
+                let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(8));
+                if let Some(ref ep) = proxy_opt {
+                    let Ok(px) = crate::alerts::build_reqwest_proxy(ep) else {
+                        continue;
+                    };
+                    builder = builder.proxy(px);
+                } else {
+                    builder = builder.no_proxy();
+                }
+                let Ok(cli) = builder.build() else {
+                    continue;
+                };
+                let mut req = cli
+                    .post(RULE_SUGGESTION_ENDPOINT)
+                    .header("X-AnchorIP-Version", env!("CARGO_PKG_VERSION"))
+                    .json(&suggestion_payload);
+                if let Some(secret) = OFFICIAL_BUILD_KEY.map(str::trim).filter(|s| !s.is_empty())
+                    && let Ok(mut mac) = HmacSha256::new_from_slice(secret.as_bytes())
+                {
+                    let msg = format!("v1:rule-suggestions:{preset_id}:{clean_domain}:{now_unix}");
+                    mac.update(msg.as_bytes());
+                    let sig = hex::encode(mac.finalize().into_bytes());
+                    req = req
+                        .header("X-AnchorIP-Build", "official")
+                        .header("X-AnchorIP-Timestamp", now_unix.to_string())
+                        .header("X-AnchorIP-Signature", sig);
+                } else {
+                    req = req.header("X-AnchorIP-Build", "community");
+                }
+                if let Ok(resp) = req.send().await {
+                    if resp.status().is_success() {
+                        forwarded = true;
+                        break;
+                    }
+                    if resp.status().is_client_error() {
+                        break;
+                    }
+                }
+            }
+
+            if !forwarded {
+                rule_suggestion_dedup_cache().lock().remove(&dedup_key);
+                write_json(
+                    socket,
+                    502,
+                    &serde_json::json!({ "error": "暂时无法连接官方规则建议接口，请稍后重试" }),
+                    &cors_origin,
+                )
+                .await?;
+                return Ok(());
+            }
+
+            write_json(
+                socket,
+                202,
+                &serde_json::json!({
+                    "ok": true,
+                    "presetId": preset_id,
+                    "candidateDomain": clean_domain,
+                    "message": "已提交公共规则建议，经人工审核并 Ed25519 签名后将通过热更新下发全网！"
                 }),
                 &cors_origin,
             )
@@ -745,6 +1038,29 @@ async fn handle_http_request(
     }
 
     Ok(())
+}
+
+fn filter_observed_connections(
+    recent: Vec<anchor_gateway::ConnectionRecord>,
+    domain: &str,
+    since_ms: i64,
+) -> Vec<anchor_gateway::ConnectionRecord> {
+    if domain.is_empty() {
+        return Vec::new();
+    }
+    recent
+        .into_iter()
+        .filter(|c| domain_matches(&c.target_host.to_ascii_lowercase(), domain))
+        .filter(|c| since_ms == 0 || c.started_at.timestamp_millis() >= since_ms)
+        .take(16)
+        .collect()
+}
+
+fn build_rule_suggestion_payload(preset_id: &str, clean_domain: &str) -> serde_json::Value {
+    serde_json::json!({
+        "presetId": preset_id,
+        "candidateDomain": clean_domain,
+    })
 }
 
 fn verify_bearer_token(expected: &str, provided: &str) -> bool {
@@ -778,7 +1094,11 @@ pub(crate) fn match_observed_browser_ip(
 
     // Prefer exact port match first if `expected_port > 0`, otherwise match any active line whose
     // verified, non-drifted exit IP matches the browser's self-observed public IP.
-    let mut candidates: Vec<&FixedLineConfig> = cfg.lines.iter().collect();
+    let mut candidates: Vec<&FixedLineConfig> = cfg
+        .lines
+        .iter()
+        .filter(|l| !l.standby && l.local_port > 0)
+        .collect();
     if expected_port > 0 {
         candidates.sort_by_key(|l| if l.local_port == expected_port { 0 } else { 1 });
     }
@@ -859,6 +1179,7 @@ pub(crate) fn match_observed_browser_ip(
             || cfg.lines.iter().any(|el| {
                 el.local_port == expected_port
                     && el.enabled
+                    && !el.standby
                     && snapshots.iter().any(|s| {
                         s.line_id == el.id && s.listening && s.gate_state == LineGateState::Active
                     })
@@ -1274,6 +1595,7 @@ mod tests {
             lan_username: None,
             lan_password: None,
             manual_paused: false,
+            quota_paused: false,
             protection_mode: ProtectionMode::AlertOnly,
             locked_ip: None,
             locked_country_code: None,
@@ -1282,6 +1604,12 @@ mod tests {
             monthly_cost_usd: None,
             daily_traffic_limit_mb: None,
             pause_on_traffic_limit: true,
+            billing_cycle_limit_gb: None,
+            billing_cycle_reset_day: None,
+            pause_on_cycle_limit: true,
+            tags: Vec::new(),
+            standby: false,
+            domain_guard: anchor_gateway::LineDomainGuard::default(),
             note: String::new(),
         });
         cfg.bypass_domains.push("video-cdn.example.com".to_owned());
@@ -1370,5 +1698,111 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(parsed["workspaceId"], "ws_claude");
         assert_eq!(parsed["domain"], "203.0.113.0/24");
+    }
+
+    #[test]
+    fn public_rule_suggestion_sanitizer_rejects_private_hosts_and_strips_personal_subdomains() {
+        assert!(is_official_site_preset_id("site-claude"));
+        assert!(!is_official_site_preset_id("my-custom-app"));
+
+        assert_eq!(sanitize_public_suggestion_domain("192.168.1.10"), None);
+        assert_eq!(sanitize_public_suggestion_domain("203.0.113.10"), None);
+        assert_eq!(sanitize_public_suggestion_domain("nas.local"), None);
+        assert_eq!(sanitize_public_suggestion_domain("localhost"), None);
+        assert_eq!(
+            sanitize_public_suggestion_domain("https://user99887766.cdn.claude.ai/assets/a.js"),
+            Some("cdn.claude.ai".to_owned())
+        );
+        assert_eq!(
+            sanitize_public_suggestion_domain("claudeusercontent.com."),
+            Some("claudeusercontent.com".to_owned())
+        );
+
+        // Rule suggestion body MUST send strictly the 2 promised JSON fields (matching PRIVACY.md verbatim)
+        let payload = build_rule_suggestion_payload("site-claude", "cdn.claude.ai");
+        let obj = payload.as_object().unwrap();
+        assert_eq!(obj.len(), 2);
+        assert_eq!(obj.get("presetId").and_then(|v| v.as_str()), Some("site-claude"));
+        assert_eq!(obj.get("candidateDomain").and_then(|v| v.as_str()), Some("cdn.claude.ai"));
+        assert!(!obj.contains_key("clientVersion"));
+    }
+
+    #[test]
+    fn observe_never_dumps_cross_site_connections_on_empty_domain_and_pac_ignores_standby() {
+        let sample_conn = anchor_gateway::ConnectionRecord {
+            id: "c1".to_owned(),
+            line_id: "l1".to_owned(),
+            line_name: "US".to_owned(),
+            target_host: "claude.ai".to_owned(),
+            target_port: 443,
+            inbound_protocol: "https-connect".to_owned(),
+            client_pid: None,
+            client_process: None,
+            bytes_up: 100,
+            bytes_down: 200,
+            started_at: Utc::now(),
+            closed_at: None,
+            active: true,
+            via_upstream: None,
+            error: None,
+        };
+        assert!(
+            filter_observed_connections(vec![sample_conn.clone()], "", 0).is_empty(),
+            "empty domain MUST return empty connections array"
+        );
+        assert_eq!(
+            filter_observed_connections(vec![sample_conn], "claude.ai", 0).len(),
+            1
+        );
+
+        // PAC rules bound to a standby line MUST fail closed to `:9` and never emit `:0` or witness
+        let mut cfg = StudioConfig::default();
+        cfg.lines.push(FixedLineConfig {
+            id: "sb1".to_owned(),
+            name: "Standby US".to_owned(),
+            region_tag: "US".to_owned(),
+            local_port: 18105, // Even if a stale non-zero port existed, `standby: true` must exclude it!
+            enabled: true,
+            chain_mode: ChainMode::Direct,
+            jump: None,
+            exit: ProxyEndpoint {
+                protocol: ProxyProtocol::Socks5,
+                host: "1.2.3.4".to_owned(),
+                port: 1080,
+                username: None,
+                password: None,
+            },
+            lan_share: false,
+            lan_username: None,
+            lan_password: None,
+            manual_paused: false,
+            quota_paused: false,
+            protection_mode: ProtectionMode::AlertOnly,
+            locked_ip: None,
+            locked_country_code: None,
+            provider_name: None,
+            expires_at: None,
+            monthly_cost_usd: None,
+            daily_traffic_limit_mb: None,
+            pause_on_traffic_limit: true,
+            billing_cycle_limit_gb: None,
+            billing_cycle_reset_day: None,
+            pause_on_cycle_limit: true,
+            tags: Vec::new(),
+            standby: true,
+            domain_guard: anchor_gateway::LineDomainGuard::default(),
+            note: String::new(),
+        });
+        cfg.pac_rules.push(PacRule {
+            id: "r1".to_owned(),
+            domain: "claude.ai".to_owned(),
+            line_id: "sb1".to_owned(),
+            enabled: true,
+            note: String::new(),
+        });
+        let pac = render_pac_script(&cfg);
+        assert!(pac.contains("return 'PROXY 127.0.0.1:9';"));
+        assert!(!pac.contains("18105"));
+        assert!(!pac.contains("ipwho.is"));
     }
 }

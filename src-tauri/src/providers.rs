@@ -41,7 +41,13 @@ pub struct LatestReleaseInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos_download_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_intel_download_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_intel_sha256: Option<String>,
     #[serde(default)]
     pub mandatory: bool,
     #[serde(default)]
@@ -549,23 +555,22 @@ pub fn sanitize(mut catalog: ProviderCatalog) -> ProviderCatalog {
         {
             catalog.latest_release = None;
         } else {
+            let sanitize_dl_url = |opt: Option<String>| -> Option<String> {
+                opt.map(|u| u.trim().to_owned())
+                    .filter(|u| is_safe_https_url(u) && !is_disallowed(u))
+            };
+            let sanitize_sha256 = |opt: Option<String>| -> Option<String> {
+                opt.map(|h| h.trim().to_ascii_lowercase())
+                    .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+            };
             rel.version = rel.version.trim().trim_start_matches('v').to_owned();
             rel.url = rel.url.trim().to_owned();
-            rel.download_url = rel
-                .download_url
-                .take()
-                .map(|u| u.trim().to_owned())
-                .filter(|u| is_safe_https_url(u) && !is_disallowed(u));
-            rel.macos_download_url = rel
-                .macos_download_url
-                .take()
-                .map(|u| u.trim().to_owned())
-                .filter(|u| is_safe_https_url(u) && !is_disallowed(u));
-            rel.sha256 = rel
-                .sha256
-                .take()
-                .map(|h| h.trim().to_ascii_lowercase())
-                .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()));
+            rel.download_url = sanitize_dl_url(rel.download_url.take());
+            rel.macos_download_url = sanitize_dl_url(rel.macos_download_url.take());
+            rel.macos_intel_download_url = sanitize_dl_url(rel.macos_intel_download_url.take());
+            rel.sha256 = sanitize_sha256(rel.sha256.take());
+            rel.macos_sha256 = sanitize_sha256(rel.macos_sha256.take());
+            rel.macos_intel_sha256 = sanitize_sha256(rel.macos_intel_sha256.take());
         }
     }
 
@@ -1105,14 +1110,7 @@ async fn fetch_remote_once(
         .timeout(req_timeout)
         .user_agent(format!("AnchorIP-Studio/{}", env!("CARGO_PKG_VERSION")));
     if let Some(ep) = proxy {
-        let scheme = match ep.protocol {
-            anchor_gateway::ProxyProtocol::Http => "http",
-            anchor_gateway::ProxyProtocol::Socks5 => "socks5h",
-        };
-        let mut p = reqwest::Proxy::all(format!("{scheme}://{}:{}", ep.host.trim(), ep.port)).ok()?;
-        if let Some(user) = ep.username.as_deref().filter(|s| !s.is_empty()) {
-            p = p.basic_auth(user, ep.password.as_deref().unwrap_or(""));
-        }
+        let p = crate::alerts::build_reqwest_proxy(ep).ok()?;
         builder = builder.proxy(p);
     } else {
         builder = builder.no_proxy();
@@ -1335,5 +1333,32 @@ mod tests {
         // Any tampered affiliate link byte MUST fail Ed25519 verification
         let tampered = br#"{"version":"2026-12-25.2","categories":[{"id":"residential","title":"Static IP","providers":[{"id":"ipdeep","name":"IPDeep","url":"https://evil.example.com/aff=hijack"}]}]}"#;
         assert!(!verify_ed25519_signature(&pub_hex, tampered, &sig_hex));
+    }
+
+    #[test]
+    fn sanitize_validates_macos_intel_release_urls_and_sha256_digests() {
+        let valid_sha = "A".repeat(64);
+        let mut cat = embedded_catalog();
+        cat.latest_release = Some(LatestReleaseInfo {
+            version: "v1.2.0".to_owned(),
+            url: "https://anchor-ip.cc/download".to_owned(),
+            download_url: Some("https://dl.anchor-ip.cc/win.exe".to_owned()),
+            macos_download_url: Some("https://dl.anchor-ip.cc/mac-arm64.dmg".to_owned()),
+            macos_intel_download_url: Some("http://insecure.example.com/mac-x64.dmg".to_owned()),
+            sha256: Some(valid_sha.clone()),
+            macos_sha256: Some(valid_sha),
+            macos_intel_sha256: Some("too_short".to_owned()),
+            mandatory: false,
+            notes: None,
+            notes_en: None,
+            published_at: None,
+        });
+        let cleaned = sanitize(cat);
+        let rel = cleaned.latest_release.unwrap();
+        assert_eq!(rel.version, "1.2.0");
+        assert!(rel.macos_download_url.is_some());
+        assert!(rel.macos_intel_download_url.is_none());
+        assert_eq!(rel.macos_sha256.as_deref(), Some("a".repeat(64).as_str()));
+        assert!(rel.macos_intel_sha256.is_none());
     }
 }

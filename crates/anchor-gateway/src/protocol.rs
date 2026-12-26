@@ -1,4 +1,5 @@
 use crate::dial::dial_for_line;
+use crate::domain_guard::DomainGuardDecision;
 use crate::manager::LineRuntime;
 use crate::process::lookup_local_process;
 use crate::types::{ConnectionRecord, LineGateState, LineSpec, UpstreamConfig};
@@ -227,6 +228,24 @@ async fn handle_socks5(
         return Ok(());
     }
 
+    // Per-line Domain Guard check (RFC 1928 rule-set rejection `0x02`, zero MITM, never mutates last_error or Fail-Closed gate)
+    let guard_decision = runtime.domain_guard.read().evaluate(&spec.id, &target_host);
+    if let DomainGuardDecision::Block { reason, .. } = guard_decision {
+        runtime.blocked_connections.fetch_add(1, Ordering::Relaxed);
+        runtime.record_guard_blocked(
+            &spec,
+            target_host,
+            target_port,
+            client_pid,
+            client_process,
+            reason,
+        );
+        let _ = client
+            .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await;
+        return Ok(());
+    }
+
     let conn_id = Uuid::new_v4().to_string();
     let started_at = Utc::now();
 
@@ -330,10 +349,20 @@ async fn handle_http(
 
     let is_connect = method.eq_ignore_ascii_case("CONNECT");
     let (target_host, target_port, rewritten_req) = if is_connect {
-        let (h, p) = parse_host_port(target, 443)?;
+        let Ok((h, p)) = parse_host_port(target, 443) else {
+            let _ = client
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            return Ok(());
+        };
         (h, p, None)
     } else {
-        let (h, p, path_and_query) = parse_http_url(target)?;
+        let Ok((h, p, path_and_query)) = parse_http_url(target) else {
+            let _ = client
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            return Ok(());
+        };
         let mut rebuilt = format!("{method} {path_and_query} {version}\r\n");
         let mut has_host = false;
         let mut has_upgrade = false;
@@ -379,6 +408,24 @@ async fn handle_http(
         runtime.blocked_connections.fetch_add(1, Ordering::Relaxed);
         let _ = client
             .write_all(b"HTTP/1.1 503 Service Unavailable\r\nX-AnchorIP-Block: lock-paused\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        return Ok(());
+    }
+
+    // Per-line Domain Guard check (RFC 9110 `403 Forbidden`, zero MITM, never mutates last_error or Fail-Closed gate)
+    let guard_decision = runtime.domain_guard.read().evaluate(&spec.id, &target_host);
+    if let DomainGuardDecision::Block { reason, .. } = guard_decision {
+        runtime.blocked_connections.fetch_add(1, Ordering::Relaxed);
+        runtime.record_guard_blocked(
+            &spec,
+            target_host,
+            target_port,
+            client_pid,
+            client_process,
+            reason,
+        );
+        let _ = client
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nX-AnchorIP-Block: domain-guard\r\nContent-Length: 0\r\n\r\n")
             .await;
         return Ok(());
     }
@@ -570,36 +617,144 @@ async fn read_request_header<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Str
     bail!("HTTP request header too large")
 }
 
-fn parse_host_port(authority: &str, default_port: u16) -> Result<(String, u16)> {
+pub(crate) fn parse_host_port(authority: &str, default_port: u16) -> Result<(String, u16)> {
     let trimmed = authority.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| matches!(c, '@' | '/' | '?' | '#') || c.is_whitespace())
+    {
+        bail!("invalid authority");
+    }
     if let Some(rest) = trimmed.strip_prefix('[') {
         if let Some((host, after)) = rest.split_once(']') {
-            let port = after
-                .strip_prefix(':')
-                .and_then(|p| p.parse::<u16>().ok())
-                .unwrap_or(default_port);
+            let host = host.trim();
+            if host.is_empty() {
+                bail!("invalid authority");
+            }
+            let port = if after.is_empty() {
+                default_port
+            } else if let Some(p_str) = after.strip_prefix(':') {
+                let p = p_str
+                    .parse::<u16>()
+                    .map_err(|_| anyhow::anyhow!("invalid authority"))?;
+                if p == 0 {
+                    bail!("invalid authority");
+                }
+                p
+            } else {
+                bail!("invalid authority");
+            };
             return Ok((host.to_owned(), port));
         }
-        bail!("invalid IPv6 authority: {authority}");
+        bail!("invalid authority");
     }
     if let Some((host, port_str)) = trimmed.rsplit_once(':')
-        && let Ok(port) = port_str.parse::<u16>()
+        && !host.contains(':')
     {
+        let host = host.trim();
+        if host.is_empty() {
+            bail!("invalid authority");
+        }
+        let port = port_str
+            .parse::<u16>()
+            .map_err(|_| anyhow::anyhow!("invalid authority"))?;
+        if port == 0 {
+            bail!("invalid authority");
+        }
         return Ok((host.to_owned(), port));
     }
     Ok((trimmed.to_owned(), default_port))
 }
 
-fn parse_http_url(target: &str) -> Result<(String, u16, String)> {
-    let rest = target
-        .strip_prefix("http://")
-        .or_else(|| target.strip_prefix("https://"))
-        .unwrap_or(target);
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], rest[idx..].to_owned()),
+pub(crate) fn parse_http_url(target: &str) -> Result<(String, u16, String)> {
+    let trimmed = target.trim();
+    let (rest, default_port) =
+        if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+            (&trimmed[7..], 80u16)
+        } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+            (&trimmed[8..], 443u16)
+        } else {
+            bail!("invalid authority");
+        };
+
+    let (authority, path) = match rest.find(['/', '?', '#']) {
+        Some(idx) => {
+            let auth = &rest[..idx];
+            let tail = &rest[idx..];
+            let without_frag = tail.split('#').next().unwrap_or("");
+            let norm_path = if without_frag.is_empty() {
+                "/".to_owned()
+            } else if without_frag.starts_with('/') {
+                without_frag.to_owned()
+            } else {
+                // Direct `?query` after authority -> prepend `'/'` (`/?query`)
+                format!("/{without_frag}")
+            };
+            (auth, norm_path)
+        }
         None => (rest, "/".to_owned()),
     };
-    let default_port = if target.starts_with("https://") { 443 } else { 80 };
     let (host, port) = parse_host_port(authority, default_port)?;
     Ok((host, port, path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_host_port_rejects_userinfo_query_slashes_and_empty_hosts() {
+        assert!(parse_host_port("user@tiktok.com:443", 443).is_err());
+        assert!(parse_host_port("user:pass@tiktok.com:443", 443).is_err());
+        assert!(parse_host_port("tiktok.com/path:443", 443).is_err());
+        assert!(parse_host_port("tiktok.com?x=.claude.ai", 443).is_err());
+        assert!(parse_host_port("tiktok.com#.claude.ai", 443).is_err());
+        assert!(parse_host_port("tiktok.com :443", 443).is_err());
+        assert!(parse_host_port("", 443).is_err());
+        assert!(parse_host_port(":443", 443).is_err());
+        assert!(parse_host_port("[]:443", 443).is_err());
+        assert!(parse_host_port("tiktok.com:0", 443).is_err());
+
+        assert_eq!(
+            parse_host_port("claude.ai:443", 443).unwrap(),
+            ("claude.ai".to_owned(), 443)
+        );
+        assert_eq!(
+            parse_host_port("[::ffff:127.0.0.1]:8080", 80).unwrap(),
+            ("::ffff:127.0.0.1".to_owned(), 8080)
+        );
+    }
+
+    #[test]
+    fn parse_http_url_prevents_query_authority_confusion_and_handles_uppercase_schemes() {
+        // Query-without-slash whitelist confusion attack: `GET http://tiktok.com?x=.claude.ai`
+        let (h1, p1, path1) = parse_http_url("http://tiktok.com?x=.claude.ai").unwrap();
+        assert_eq!(h1, "tiktok.com");
+        assert_eq!(p1, 80);
+        assert_eq!(path1, "/?x=.claude.ai");
+
+        // Fragment-without-slash confusion attack
+        let (h2, p2, path2) = parse_http_url("http://tiktok.com#.claude.ai").unwrap();
+        assert_eq!(h2, "tiktok.com");
+        assert_eq!(p2, 80);
+        assert_eq!(path2, "/");
+
+        // Case-insensitive scheme matching
+        let (h3, p3, path3) = parse_http_url("HTTP://EXAMPLE.COM:8080?a=1").unwrap();
+        assert_eq!(h3, "EXAMPLE.COM");
+        assert_eq!(p3, 8080);
+        assert_eq!(path3, "/?a=1");
+
+        let (h4, p4, path4) = parse_http_url("HTTPS://claude.ai/v1/messages").unwrap();
+        assert_eq!(h4, "claude.ai");
+        assert_eq!(p4, 443);
+        assert_eq!(path4, "/v1/messages");
+
+        // Reject userinfo & origin-form without scheme & empty host
+        assert!(parse_http_url("http://user@tiktok.com/foo").is_err());
+        assert!(parse_http_url("/origin-form-without-scheme").is_err());
+        assert!(parse_http_url("http:///empty-host").is_err());
+        assert!(parse_http_url("http://?only-query").is_err());
+    }
 }

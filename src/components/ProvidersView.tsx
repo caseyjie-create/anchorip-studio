@@ -403,7 +403,13 @@ export function ProvidersView({
                 <tr key={line.id}>
                   <td>
                     <strong>{line.name}</strong>{' '}
-                    <span className="mono muted">:{masked ? '••••' : line.localPort}</span>
+                    {line.standby || !line.localPort ? (
+                      <span className="pill pill-info" style={{ fontSize: 10.5, padding: '0 6px' }}>
+                        {bi('热备', 'Standby')}
+                      </span>
+                    ) : (
+                      <span className="mono muted">:{masked ? '••••' : line.localPort}</span>
+                    )}
                   </td>
                   <td>{line.providerName ?? '—'}</td>
                   <td className="mono">{line.expiresAt ?? bi('未设置', 'Not set')}</td>

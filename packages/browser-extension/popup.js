@@ -1,18 +1,9 @@
 const $ = (id) => document.getElementById(id)
 
 const DOMAIN_BUNDLES = [
+  // AI & LLMs (9)
   {
-    name: 'Claude 全套 (含 IP 段)',
-    domains: [
-      'claude.ai',
-      'claude.com',
-      'anthropic.com',
-      'claudeusercontent.com',
-      '160.79.104.0/23',
-      '153.61.224.0/22',
-    ],
-  },
-  {
+    presetId: 'site-chatgpt',
     name: 'ChatGPT / OpenAI 全套',
     domains: [
       'chatgpt.com',
@@ -25,6 +16,19 @@ const DOMAIN_BUNDLES = [
     ],
   },
   {
+    presetId: 'site-claude',
+    name: 'Claude 全套 (含 IP 段)',
+    domains: [
+      'claude.ai',
+      'claude.com',
+      'anthropic.com',
+      'claudeusercontent.com',
+      '160.79.104.0/23',
+      '153.61.224.0/22',
+    ],
+  },
+  {
+    presetId: 'site-gemini',
     name: 'Gemini / AI Studio 全套',
     domains: [
       'gemini.google.com',
@@ -37,10 +41,45 @@ const DOMAIN_BUNDLES = [
     ],
   },
   {
+    presetId: 'site-cursor',
     name: 'Cursor 全套',
     domains: ['cursor.sh', 'cursor.com', 'cursor-cdn.com', 'cursorapi.com'],
   },
   {
+    presetId: 'site-github',
+    name: 'GitHub & Copilot 全套',
+    domains: [
+      'github.com',
+      'githubcopilot.com',
+      'githubusercontent.com',
+      'githubassets.com',
+      'github.dev',
+    ],
+  },
+  {
+    presetId: 'site-perplexity',
+    name: 'Perplexity AI 全套',
+    domains: ['perplexity.ai', 'pplx.ai'],
+  },
+  {
+    presetId: 'site-grok',
+    name: 'Grok (xAI) 全套',
+    domains: ['grok.com', 'x.ai'],
+  },
+  {
+    presetId: 'site-midjourney',
+    name: 'Midjourney 全套',
+    domains: ['midjourney.com', 'mjcdn.net'],
+  },
+  {
+    presetId: 'site-huggingface',
+    name: 'Hugging Face 全套',
+    domains: ['huggingface.co', 'hf.co', 'hf.space'],
+  },
+
+  // E-Commerce (9)
+  {
+    presetId: 'site-amazon',
     name: 'Amazon 卖家全套',
     domains: [
       'amazon.com',
@@ -52,6 +91,7 @@ const DOMAIN_BUNDLES = [
     ],
   },
   {
+    presetId: 'site-tiktok',
     name: 'TikTok Shop 全套',
     domains: [
       'tiktok.com',
@@ -63,33 +103,249 @@ const DOMAIN_BUNDLES = [
       'byteoversea.com',
     ],
   },
-  { name: 'Shopify 全套', domains: ['shopify.com', 'myshopify.com', 'shopifycdn.com', 'shop.app'] },
-  { name: 'X / Twitter 全套', domains: ['x.com', 'twitter.com', 'twimg.com', 't.co'] },
-  { name: 'Stripe 全套', domains: ['stripe.com', 'stripecdn.com', 'stripe.network'] },
-  { name: 'PayPal 全套', domains: ['paypal.com', 'paypalobjects.com', 'paypal.me'] },
+  {
+    presetId: 'site-shopify',
+    name: 'Shopify 全套',
+    domains: ['shopify.com', 'myshopify.com', 'shopifycdn.com', 'shop.app'],
+  },
+  {
+    presetId: 'site-shopee',
+    name: 'Shopee 虾皮卖家全套',
+    domains: [
+      'shopee.com',
+      'shopee.sg',
+      'shopee.com.my',
+      'shopee.co.th',
+      'shopee.vn',
+      'shopee.ph',
+      'shopee.tw',
+      'shopee.com.br',
+      'shopeemobile.com',
+    ],
+  },
+  {
+    presetId: 'site-etsy',
+    name: 'Etsy 店铺全套',
+    domains: ['etsy.com', 'etsystatic.com'],
+  },
+  {
+    presetId: 'site-ebay',
+    name: 'eBay 卖家全套',
+    domains: ['ebay.com', 'ebaystatic.com', 'ebayimg.com'],
+  },
+  {
+    presetId: 'site-temu',
+    name: 'Temu 卖家全套',
+    domains: ['temu.com', 'seller.kuajingmaihuo.com', 'kwcdn.com'],
+  },
+  {
+    presetId: 'site-walmart',
+    name: 'Walmart 卖家全套',
+    domains: ['walmart.com', 'walmartimages.com'],
+  },
+  {
+    presetId: 'site-aliexpress',
+    name: 'AliExpress / SHEIN 全套',
+    domains: ['aliexpress.com', 'shein.com'],
+  },
+
+  // Social & Media (8)
+  {
+    presetId: 'site-x',
+    name: 'X / Twitter 全套',
+    domains: ['x.com', 'twitter.com', 'twimg.com', 't.co'],
+  },
+  {
+    presetId: 'site-youtube',
+    name: 'YouTube & Studio 全套',
+    domains: ['youtube.com', 'youtu.be', 'ytimg.com', 'googlevideo.com', 'ggpht.com'],
+  },
+  {
+    presetId: 'site-instagram',
+    name: 'Instagram 全套',
+    domains: ['instagram.com', 'cdninstagram.com', 'ig.me'],
+  },
+  {
+    presetId: 'site-facebook',
+    name: 'Facebook & Meta 广告全套',
+    domains: ['facebook.com', 'fb.com', 'fbcdn.net', 'meta.com'],
+  },
+  {
+    presetId: 'site-reddit',
+    name: 'Reddit 全套',
+    domains: ['reddit.com', 'redd.it', 'redditstatic.com', 'redditmedia.com'],
+  },
+  {
+    presetId: 'site-linkedin',
+    name: 'LinkedIn 领英全套',
+    domains: ['linkedin.com', 'licdn.com'],
+  },
+  {
+    presetId: 'site-discord',
+    name: 'Discord 全套',
+    domains: ['discord.com', 'discordapp.com', 'discord.gg', 'discordapp.net', 'discord.media'],
+  },
+  {
+    presetId: 'site-telegram',
+    name: 'Telegram Web 全套',
+    domains: ['telegram.org', 't.me', 'tdesktop.com', 'telesco.pe'],
+  },
+
+  // Finance & Pay (6)
+  {
+    presetId: 'site-stripe',
+    name: 'Stripe 全套',
+    domains: ['stripe.com', 'stripecdn.com', 'stripe.network'],
+  },
+  {
+    presetId: 'site-paypal',
+    name: 'PayPal 全套',
+    domains: ['paypal.com', 'paypalobjects.com', 'paypal.me'],
+  },
+  {
+    presetId: 'site-wise',
+    name: 'Wise 跨境汇款全套',
+    domains: ['wise.com', 'transferwise.com'],
+  },
+  {
+    presetId: 'site-payoneer',
+    name: 'Payoneer 派安盈',
+    domains: ['payoneer.com'],
+  },
+  {
+    presetId: 'site-airwallex',
+    name: 'Airwallex 空中云汇',
+    domains: ['airwallex.com'],
+  },
+  {
+    presetId: 'site-mercury',
+    name: 'Mercury 海外网银',
+    domains: ['mercury.com'],
+  },
+
+  // Dev & Cloud (6)
+  {
+    presetId: 'site-cloudflare',
+    name: 'Cloudflare 控制台全套',
+    domains: ['cloudflare.com', 'workers.dev', 'pages.dev'],
+  },
+  {
+    presetId: 'site-vercel',
+    name: 'Vercel 全套',
+    domains: ['vercel.com', 'vercel.app', 'vercel.sh'],
+  },
+  {
+    presetId: 'site-google-workspace',
+    name: 'Gmail / Google 文档全套',
+    domains: [
+      'mail.google.com',
+      'drive.google.com',
+      'docs.google.com',
+      'accounts.google.com',
+      'calendar.google.com',
+      'meet.google.com',
+      'workspace.google.com',
+    ],
+  },
+  {
+    presetId: 'site-notion',
+    name: 'Notion 全套',
+    domains: ['notion.so', 'notion.site', 'notion.com', 'notion-static.com'],
+  },
+  {
+    presetId: 'site-figma',
+    name: 'Figma 全套',
+    domains: ['figma.com', 'figma.site'],
+  },
+  {
+    presetId: 'site-npm-pypi',
+    name: 'npm / PyPI 包源全套',
+    domains: ['npmjs.org', 'npmjs.com', 'pypi.org', 'files.pythonhosted.org'],
+  },
 ]
 
-let cfg = { port: 18199, token: '', pacEnabled: false }
+const DEFAULT_HEAVY_BYPASS = [
+  'gvt1.com',
+  'update.googleapis.com',
+  'dl.google.com',
+  'windowsupdate.com',
+  'swcdn.apple.com',
+]
+
+let cfg = { port: 18199, token: '', pacEnabled: false, sniffEnabled: true }
+let currentTabId = null
 let currentDomain = ''
 let currentRootDomain = ''
 let currentBundle = null
 let latestStatus = null
+let pendingSuggestion = null
 
-const MULTI_PART_TLDS = new Set([
-  'co.uk', 'org.uk', 'ac.uk', 'com.au', 'net.au', 'co.jp', 'ne.jp',
-  'com.sg', 'com.hk', 'com.tw', 'com.cn', 'net.cn', 'com.br', 'com.mx', 'co.kr',
+const EXTRA_MULTI_PART_TLDS = new Set(['ne.jp', 'or.jp', 'go.jp', 'or.kr', 'go.kr'])
+
+const MULTI_TENANT_SHARED_SUFFIXES = new Set([
+  'googleapis.com',
+  'github.io',
+  'workers.dev',
+  'pages.dev',
+  'vercel.app',
+  'cloudfront.net',
+  'hf.space',
+  'myshopify.com',
+  'notion.site',
+  'figma.site',
 ])
 
+function isMultiPartCcSld(lastTwo) {
+  return (
+    /^(?:co|com|org|net|ac|gov|edu|mil)\.[a-z]{2}$/.test(lastTwo) ||
+    EXTRA_MULTI_PART_TLDS.has(lastTwo)
+  )
+}
+
+function extractWebHostname(url) {
+  try {
+    const parsed = new URL(String(url || ''))
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return ''
+    const rawHost = parsed.hostname.toLowerCase()
+    const bareHost = rawHost.replace(/^\[|\]$/g, '')
+    if (
+      !bareHost ||
+      bareHost === 'localhost' ||
+      bareHost.endsWith('.localhost') ||
+      bareHost === '127.0.0.1' ||
+      bareHost === '::1' ||
+      rawHost === '[::1]'
+    ) {
+      return ''
+    }
+    return bareHost
+  } catch {
+    return ''
+  }
+}
+
 function extractRootDomain(host) {
-  const clean = String(host || '').trim().toLowerCase()
+  const clean = String(host || '').trim().toLowerCase().replace(/^\.+|\.+$/g, '')
   if (!clean || parseIpv4Uint(clean) !== null || clean.includes(':')) return clean
   const parts = clean.split('.').filter(Boolean)
   if (parts.length <= 2) return clean
   const lastTwo = parts.slice(-2).join('.')
-  if (MULTI_PART_TLDS.has(lastTwo) && parts.length >= 3) {
+  if (
+    (isMultiPartCcSld(lastTwo) || MULTI_TENANT_SHARED_SUFFIXES.has(lastTwo)) &&
+    parts.length >= 3
+  ) {
     return parts.slice(-3).join('.')
   }
   return lastTwo
+}
+
+function isBypassedHost(hostname, status) {
+  if (!hostname) return false
+  const pool = [
+    ...(status?.bypassHeavyDomains !== false ? DEFAULT_HEAVY_BYPASS : []),
+    ...(Array.isArray(status?.bypassDomains) ? status.bypassDomains : []),
+  ]
+  return pool.some((d) => domainMatches(hostname, d))
 }
 
 function parseIpv4Uint(ip) {
@@ -278,7 +534,8 @@ async function refreshAll() {
       getProxySovereignty(),
       getWebrtcPolicy(),
     ])
-      latestStatus = status
+    latestStatus = status
+    const activeLines = (status.lines || []).filter((l) => !l.standby && l.localPort > 0)
     await chrome.storage.local.set({
       lastStatus: status,
       proxySovereignty: sovereignty,
@@ -286,7 +543,7 @@ async function refreshAll() {
     })
     $('pair-box').classList.add('hidden')
     $('main-box').classList.remove('hidden')
-    $('status-sub').textContent = `已连接 Studio v${status.version} · ${status.lines.length} 条专线`
+    $('status-sub').textContent = `已连接 Studio v${status.version} · ${activeLines.length} 条专线`
 
     const sovPill = $('sovereignty-pill')
     if (sovPill) {
@@ -311,16 +568,16 @@ async function refreshAll() {
     }
 
     const activeUrl = tabs?.[0]?.url || ''
-    try {
-      currentDomain = new URL(activeUrl).hostname.toLowerCase()
-    } catch {
-      currentDomain = ''
-    }
+    currentDomain = extractWebHostname(activeUrl)
     currentRootDomain = extractRootDomain(currentDomain)
     $('cur-domain').textContent = currentDomain || '非网页标签'
 
     const rootBtn = $('bind-root-btn')
     const subBtn = $('bind-btn')
+    const unbindBtn = $('unbind-btn')
+    rootBtn.disabled = !currentDomain
+    subBtn.disabled = !currentDomain
+    unbindBtn.disabled = !currentDomain
     if (currentRootDomain && currentRootDomain !== currentDomain) {
       rootBtn.textContent = `整站走固定 IP (*.${currentRootDomain})`
       subBtn.classList.remove('hidden')
@@ -331,7 +588,7 @@ async function refreshAll() {
 
     currentBundle = findBundleForDomain(currentDomain)
     const bundleBtn = $('bundle-btn')
-    if (currentBundle) {
+    if (currentBundle && currentBundle.domains.length > 1) {
       bundleBtn.textContent = `一键绑定「${currentBundle.name}」(${currentBundle.domains.length} 个关联域名)`
       bundleBtn.classList.remove('hidden')
     } else {
@@ -340,12 +597,19 @@ async function refreshAll() {
 
     const select = $('line-select')
     select.innerHTML = ''
-    for (const line of status.lines) {
-      const probe = status.probes?.[line.id]
-      const opt = document.createElement('option')
-      opt.value = line.id
-      opt.textContent = `${line.name} (:${line.localPort})${!line.enabled ? ' [已禁用]' : ''}${probe?.exitIp ? ` · ${probe.exitIp} (${probe.grade})` : ''}`
-      select.appendChild(opt)
+    if (activeLines.length === 0) {
+      const placeholder = document.createElement('option')
+      placeholder.value = ''
+      placeholder.textContent = '暂无可用固定专线'
+      select.appendChild(placeholder)
+    } else {
+      for (const line of activeLines) {
+        const probe = status.probes?.[line.id]
+        const opt = document.createElement('option')
+        opt.value = line.id
+        opt.textContent = `${line.name} (:${line.localPort})${!line.enabled ? ' [已禁用]' : ''}${probe?.exitIp ? ` · ${probe.exitIp} (${probe.grade})` : ''}`
+        select.appendChild(opt)
+      }
     }
 
     const lockAlert = $('lock-alert')
@@ -353,7 +617,10 @@ async function refreshAll() {
     lockAlert.classList.add('hidden')
     verdictCard.className = 'card verdict-neutral'
 
-    if (currentDomain) {
+    if (!currentDomain) {
+      $('cur-match').textContent = '⚪ 当前为浏览器内置页或本地回环页（不走外部代理）'
+      $('cur-observe').textContent = ''
+    } else {
       const obs = await apiFetch(`/api/v1/observe?domain=${encodeURIComponent(currentDomain)}`)
       const matched = obs.matchedRule
       if (cfg.pacEnabled && sovereignty.hijackedByOther) {
@@ -372,7 +639,7 @@ async function refreshAll() {
           $('cur-match').textContent = `🟠 省流直连中（命中排除规则 ${obs.bypassedBy}）`
         }
       } else if (matched) {
-        const line = status.lines.find((l) => l.id === matched.lineId)
+        const line = activeLines.find((l) => l.id === matched.lineId)
         const probe = line ? status.probes?.[line.id] : null
         const snap = line ? (status.snapshots || []).find((s) => s.lineId === line.id) : null
         const conns = obs.connections || []
@@ -425,11 +692,202 @@ async function refreshAll() {
         ? `实测走流记录：最近 ${conns.length} 条请求已通过 ${conns[0].lineName} 转发`
         : '刷新网页后这里将实时显示命中该端口的连接数'
     }
+    await refreshSubdomainSniffer()
     notifyBackground('UPDATE_BADGE')
   } catch (err) {
     $('status-sub').textContent = '连接失败'
     $('pair-box').classList.remove('hidden')
     showMsg(`无法连接 AnchorIP Studio：${err.message}`, true)
+  }
+}
+
+async function scanActiveTabResourceHosts(tabId) {
+  const hosts = new Set()
+  if (tabId && currentDomain && chrome.scripting?.executeScript) {
+    try {
+      const results = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: () => {
+          const out = new Set()
+          try {
+            for (const entry of performance.getEntriesByType('resource')) {
+              if (entry?.name) {
+                try {
+                  const u = new URL(entry.name)
+                  if (u.protocol === 'http:' || u.protocol === 'https:') {
+                    out.add(u.hostname.toLowerCase())
+                  }
+                } catch {}
+              }
+            }
+            for (const frame of document.querySelectorAll('iframe[src]')) {
+              try {
+                const u = new URL(frame.src, location.href)
+                if (u.protocol === 'http:' || u.protocol === 'https:') {
+                  out.add(u.hostname.toLowerCase())
+                }
+              } catch {}
+            }
+          } catch {}
+          return Array.from(out)
+        },
+      })
+      for (const item of results || []) {
+        if (Array.isArray(item?.result)) {
+          for (const h of item.result) {
+            const clean = extractWebHostname(`https://${h}`)
+            if (clean) hosts.add(clean)
+          }
+        }
+      }
+    } catch {
+      // Restricted pages (chrome://, Web Store) cannot be scanned; degrade gracefully
+    }
+  }
+  if (tabId) {
+    const deep = await new Promise((resolve) => {
+      chrome.runtime.sendMessage({ type: 'GET_TAB_SNIFF_HOSTS', tabId }, (res) => {
+        if (chrome.runtime.lastError || !res) resolve({ hosts: [], deepActive: false })
+        else resolve(res)
+      })
+    })
+    if (currentDomain) {
+      for (const h of deep.hosts || []) {
+        const clean = extractWebHostname(`https://${String(h).toLowerCase()}`)
+        if (clean) hosts.add(clean)
+      }
+    }
+    const deepBtn = $('deep-sniff-btn')
+    if (deepBtn) {
+      deepBtn.textContent = deep.deepActive ? '深度监听：开' : '深度监听'
+      deepBtn.style.color = deep.deepActive ? '#059669' : ''
+    }
+  }
+  hosts.delete('')
+  if (currentDomain) hosts.delete(currentDomain)
+  return Array.from(hosts).sort()
+}
+
+function openSuggestionConfirm(presetId, host) {
+  const rootOrHost = extractRootDomain(host) || host
+  pendingSuggestion = { presetId, candidateDomain: rootOrHost }
+  $('suggest-preview').textContent = JSON.stringify(pendingSuggestion, null, 2)
+  $('suggest-confirm-box').classList.remove('hidden')
+}
+
+async function refreshSubdomainSniffer() {
+  const toggleBtn = $('sniff-toggle')
+  if (toggleBtn) {
+    toggleBtn.textContent = cfg.sniffEnabled ? '扫描：开' : '扫描：关'
+  }
+  const unboundWrap = $('sniff-unbound-wrap')
+  const boundWrap = $('sniff-bound-wrap')
+  const unboundList = $('sniff-unbound-list')
+  const boundList = $('sniff-bound-list')
+  const summaryEl = $('sniff-summary')
+  $('suggest-confirm-box')?.classList.add('hidden')
+  pendingSuggestion = null
+
+  if (!cfg.sniffEnabled) {
+    unboundWrap.classList.add('hidden')
+    boundWrap.classList.add('hidden')
+    summaryEl.textContent = '已关闭当前页子域名防漏嗅探（纯本地开关）。'
+    return
+  }
+
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
+  currentTabId = tab?.id ?? null
+  const hosts = await scanActiveTabResourceHosts(currentTabId)
+  if (!hosts.length) {
+    unboundWrap.classList.add('hidden')
+    boundWrap.classList.add('hidden')
+    summaryEl.textContent = '当前页暂无第三方伴生域名（或为浏览器内置页面）。'
+    return
+  }
+
+  const pacRules = Array.isArray(latestStatus?.pacRules) ? latestStatus.pacRules : []
+  const boundHosts = []
+  const bypassedHosts = []
+  const unboundHosts = []
+  for (const h of hosts) {
+    if (isBypassedHost(h, latestStatus)) {
+      bypassedHosts.push(h)
+      continue
+    }
+    const isBound = pacRules.some((r) => r.enabled && domainMatches(h, r.domain))
+    if (isBound) boundHosts.push(h)
+    else unboundHosts.push(h)
+  }
+
+  const bypassSuffix = bypassedHosts.length > 0 ? ` · ${bypassedHosts.length} 个省流直连` : ''
+  summaryEl.textContent = `共发现 ${hosts.length} 个伴生域：${boundHosts.length} 个已走固定 IP · ${unboundHosts.length} 个未绑定${bypassSuffix}。`
+  const canSuggest = Boolean(
+    currentBundle?.presetId && latestStatus?.ruleSuggestionsEnabled !== false,
+  )
+
+  unboundList.innerHTML = ''
+  if (unboundHosts.length > 0) {
+    unboundWrap.classList.remove('hidden')
+    for (const h of unboundHosts.slice(0, 24)) {
+      const row = document.createElement('div')
+      row.className = 'sniff-row'
+
+      const label = document.createElement('span')
+      label.className = 'sniff-host'
+      label.textContent = h
+      label.title = h
+
+      const actions = document.createElement('div')
+      actions.className = 'row'
+      actions.style.gap = '4px'
+
+      const addBtn = document.createElement('button')
+      addBtn.className = 'mini-btn'
+      addBtn.textContent = '+ 补绑'
+      addBtn.title = `将 ${extractRootDomain(h) || h} 加入当前固定 IP 的 PAC 规则`
+      addBtn.addEventListener('click', () => {
+        void bindTargetDomain(extractRootDomain(h) || h)
+      })
+      actions.appendChild(addBtn)
+
+      if (canSuggest) {
+        const sugBtn = document.createElement('button')
+        sugBtn.className = 'mini-btn'
+        sugBtn.textContent = '贡献规则'
+        sugBtn.title = `显式提交到「${currentBundle.name}」公共规则建议（提交前会先预览确认）`
+        sugBtn.addEventListener('click', () => {
+          openSuggestionConfirm(currentBundle.presetId, h)
+        })
+        actions.appendChild(sugBtn)
+      }
+
+      row.appendChild(label)
+      row.appendChild(actions)
+      unboundList.appendChild(row)
+    }
+  } else {
+    unboundWrap.classList.add('hidden')
+  }
+
+  boundList.innerHTML = ''
+  if (boundHosts.length > 0) {
+    boundWrap.classList.remove('hidden')
+    for (const h of boundHosts.slice(0, 18)) {
+      const row = document.createElement('div')
+      row.className = 'sniff-row'
+      const label = document.createElement('span')
+      label.className = 'sniff-host'
+      label.textContent = h
+      const tag = document.createElement('span')
+      tag.style.color = '#059669'
+      tag.style.fontWeight = '600'
+      tag.textContent = '✓ 固定 IP'
+      row.appendChild(label)
+      row.appendChild(tag)
+      boundList.appendChild(row)
+    }
+  } else {
+    boundWrap.classList.add('hidden')
   }
 }
 
@@ -584,4 +1042,76 @@ $('reset-pair').addEventListener('click', async () => {
   $('main-box').classList.add('hidden')
 })
 
-loadStorage().then(refreshAll)
+$('sniff-toggle')?.addEventListener('click', async () => {
+  cfg.sniffEnabled = !cfg.sniffEnabled
+  await chrome.storage.local.set({ sniffEnabled: cfg.sniffEnabled })
+  await refreshSubdomainSniffer()
+})
+
+function sendRuntimeMessageAsync(payload) {
+  return new Promise((resolve) => {
+    try {
+      chrome.runtime.sendMessage(payload, (res) => {
+        if (chrome.runtime.lastError) resolve(null)
+        else resolve(res)
+      })
+    } catch {
+      resolve(null)
+    }
+  })
+}
+
+$('deep-sniff-btn')?.addEventListener('click', async () => {
+  if (!chrome.permissions?.request || !chrome.permissions?.contains) {
+    showMsg('当前浏览器不支持可选权限申请', true)
+    return
+  }
+  const permSpec = {
+    permissions: ['webRequest'],
+    origins: ['http://*/*', 'https://*/*'],
+  }
+  try {
+    const hasPerm = await chrome.permissions.contains(permSpec)
+    if (hasPerm) {
+      await chrome.permissions.remove(permSpec)
+      await sendRuntimeMessageAsync({ type: 'DISABLE_DEEP_SNIFF' })
+      showMsg('已关闭深度实时监听权限，回到零权限瞬时扫描模式')
+      await refreshSubdomainSniffer()
+      return
+    }
+    const granted = await chrome.permissions.request(permSpec)
+    if (granted) {
+      await sendRuntimeMessageAsync({ type: 'ENABLE_DEEP_SNIFF' })
+      showMsg('已开启深度实时监听（仅存会话内存，关闭浏览器即清零，绝不自动上传）')
+      await refreshSubdomainSniffer()
+    }
+  } catch (err) {
+    showMsg(`切换深度监听权限失败：${err?.message || err}`, true)
+  }
+})
+
+$('suggest-cancel')?.addEventListener('click', () => {
+  pendingSuggestion = null
+  $('suggest-confirm-box').classList.add('hidden')
+})
+
+$('suggest-submit')?.addEventListener('click', async () => {
+  if (!pendingSuggestion) return
+  try {
+    const res = await apiFetch('/api/v1/rule-suggestions', {
+      method: 'POST',
+      body: JSON.stringify(pendingSuggestion),
+    })
+    $('suggest-confirm-box').classList.add('hidden')
+    pendingSuggestion = null
+    showMsg(res.message || '已提交公共规则建议，感谢贡献！')
+  } catch (err) {
+    showMsg(err.message, true)
+  }
+})
+
+loadStorage().then(async () => {
+  const extra = await chrome.storage.local.get(['sniffEnabled'])
+  cfg.sniffEnabled = extra.sniffEnabled !== false
+  await refreshAll()
+})

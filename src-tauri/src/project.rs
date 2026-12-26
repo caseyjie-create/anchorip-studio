@@ -7,6 +7,9 @@ use std::path::Path;
 /// into a developer project folder so Claude Code / Codex / Git / Node automatically
 /// inherit the project's locked fixed IP local port.
 pub fn write_project_env_files(project_dir: &str, line: &FixedLineConfig) -> Result<String> {
+    if line.standby || line.local_port == 0 {
+        bail!("所选条目位于热备池（未分配本地端口），请先激活或选择正式固定专线");
+    }
     let dir = Path::new(project_dir.trim());
     if !dir.is_dir() {
         bail!("项目目录不存在：{}", dir.display());

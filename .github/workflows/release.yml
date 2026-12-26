@@ -32,8 +32,10 @@ jobs:
       - run: cargo test --workspace
       - run: node --check packages/browser-extension/popup.js
       - run: node --check packages/browser-extension/background.js
+      - run: node --check scripts/audit-routing-presets.mjs
       - run: node --test packages/anchorip-studio-mcp/test/mcp.test.mjs
       - run: node --test packages/anchorip-cli/test/cli.test.mjs
+      - run: node --test scripts/audit-routing-presets.test.mjs
 
   build:
     name: Build ${{ matrix.label }}

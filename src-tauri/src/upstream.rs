@@ -262,15 +262,7 @@ pub async fn probe_upstream(
 async fn probe_single_endpoint(
     ep: &ProxyEndpoint,
 ) -> anyhow::Result<(String, Option<String>, Option<String>, Option<String>, u64)> {
-    let scheme = match ep.protocol {
-        ProxyProtocol::Http => "http",
-        ProxyProtocol::Socks5 => "socks5h",
-    };
-    let proxy_url = format!("{scheme}://{}:{}", ep.host.trim(), ep.port);
-    let mut proxy = reqwest::Proxy::all(&proxy_url)?;
-    if let Some(u) = ep.username.as_deref().filter(|s| !s.is_empty()) {
-        proxy = proxy.basic_auth(u, ep.password.as_deref().unwrap_or(""));
-    }
+    let proxy = crate::alerts::build_reqwest_proxy(ep)?;
     let client = reqwest::Client::builder()
         .proxy(proxy)
         .timeout(Duration::from_secs(10))

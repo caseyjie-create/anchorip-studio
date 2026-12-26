@@ -165,8 +165,15 @@ export function WorkspacesView({
 }) {
   const { config, browsers, probes, snapshots, workspaceRuntime } = state
 
+  const activeLines = useMemo(
+    () => config.lines.filter((l) => !l.standby && l.localPort > 0),
+    [config.lines],
+  )
+
   // Site / IP Checkbox Wall state
-  const [pacLineId, setPacLineId] = useState(config.lines[0]?.id ?? '')
+  const [pacLineId, setPacLineId] = useState(
+    () => config.lines.find((l) => !l.standby && l.localPort > 0)?.id ?? '',
+  )
   const [siteCat, setSiteCat] = useState<'all' | SitePresetCategory>('all')
   const [siteSearch, setSiteSearch] = useState('')
   const [pacDomain, setPacDomain] = useState('')
@@ -181,7 +188,9 @@ export function WorkspacesView({
   // Isolated Workspaces state
   const [presetsModalOpen, setPresetsModalOpen] = useState(false)
   const [presetCat, setPresetCat] = useState<'all' | PresetCategoryId>('all')
-  const [quickLineId, setQuickLineId] = useState<string>(config.lines[0]?.id ?? '')
+  const [quickLineId, setQuickLineId] = useState<string>(
+    () => config.lines.find((l) => !l.standby && l.localPort > 0)?.id ?? '',
+  )
   const [wsFilter, setWsFilter] = useState<'all' | PresetCategoryId>('all')
   const [menuState, setMenuState] = useState<{ wsId: string; top: number; left: number } | null>(null)
 
@@ -192,7 +201,9 @@ export function WorkspacesView({
   const [draftCategory, setDraftCategory] = useState<string | null>(null)
   const [name, setName] = useState('')
   const [kind, setKind] = useState<WorkspaceKind>('browser')
-  const [lineId, setLineId] = useState(config.lines[0]?.id ?? '')
+  const [lineId, setLineId] = useState(
+    () => config.lines.find((l) => !l.standby && l.localPort > 0)?.id ?? '',
+  )
   const [browser, setBrowser] = useState<BrowserKind>(browsers[0]?.kind ?? 'chrome')
   const [urlsText, setUrlsText] = useState('https://anchor-ip.cc/check/')
   const [projectDir, setProjectDir] = useState('')
@@ -217,10 +228,14 @@ export function WorkspacesView({
   const [wsImportOpen, setWsImportOpen] = useState(false)
   const [wsImportJson, setWsImportJson] = useState('')
   const [wsImportPass, setWsImportPass] = useState('')
-  const [wsImportLineId, setWsImportLineId] = useState(config.lines[0]?.id ?? '')
+  const [wsImportLineId, setWsImportLineId] = useState(
+    () => config.lines.find((l) => !l.standby && l.localPort > 0)?.id ?? '',
+  )
 
   // Desktop App Checkbox Wall state
-  const [appLineId, setAppLineId] = useState(config.lines[0]?.id ?? '')
+  const [appLineId, setAppLineId] = useState(
+    () => config.lines.find((l) => !l.standby && l.localPort > 0)?.id ?? '',
+  )
   const [appCat, setAppCat] = useState<'all' | AppPresetCategory>('all')
   const [appSearch, setAppSearch] = useState('')
   const [appName, setAppName] = useState('')
@@ -302,11 +317,13 @@ export function WorkspacesView({
   }
 
   const effectivePacLine =
-    config.lines.find((l) => l.id === pacLineId)?.id ?? config.lines[0]?.id ?? ''
+    activeLines.find((l) => l.id === pacLineId)?.id ?? activeLines[0]?.id ?? ''
   const effectiveQuickLine =
-    config.lines.find((l) => l.id === quickLineId)?.id ?? config.lines[0]?.id ?? ''
+    activeLines.find((l) => l.id === quickLineId)?.id ?? activeLines[0]?.id ?? ''
   const effectiveAppLine =
-    config.lines.find((l) => l.id === appLineId)?.id ?? config.lines[0]?.id ?? ''
+    activeLines.find((l) => l.id === appLineId)?.id ?? activeLines[0]?.id ?? ''
+  const effectiveWsImportLine =
+    activeLines.find((l) => l.id === wsImportLineId)?.id ?? effectiveQuickLine
 
   // Map normalized domain -> PacRule for O(1) checkbox state lookup
   const pacByDomain = useMemo(() => {
@@ -351,7 +368,10 @@ export function WorkspacesView({
 
   const handleCompleteAllPartialPresets = async () => {
     for (const { preset, status } of partialSitePresets) {
-      const targetLine = status.otherLineId || effectivePacLine
+      const validOther = status.otherLineId
+        ? activeLines.find((l) => l.id === status.otherLineId)?.id
+        : undefined
+      const targetLine = validOther || effectivePacLine
       if (!targetLine) continue
       await onBatchUpsertPacRules(preset.domains, targetLine, bi(preset.nameZh, preset.nameEn))
     }
@@ -546,7 +566,7 @@ export function WorkspacesView({
     setDraftCategory(ws.category ?? null)
     setName(ws.name)
     setKind(ws.kind)
-    setLineId(ws.lineId)
+    setLineId(activeLines.find((l) => l.id === ws.lineId)?.id ?? effectiveQuickLine)
     setBrowser(ws.browser ?? browsers[0]?.kind ?? 'chrome')
     setUrlsText((ws.startupUrls ?? []).join('\n'))
     setProjectDir(ws.projectDir ?? '')
@@ -561,7 +581,7 @@ export function WorkspacesView({
   }
 
   const handleSubmitModal = async () => {
-    if (!name.trim() || !lineId) return
+    if (!name.trim() || !lineId || !activeLines.some((l) => l.id === lineId)) return
     if (kind === 'browser' && browser === 'custom' && !customBrowserPath.trim()) return
     const supportsCdp = kind === 'browser' && !isGeckoBrowser(browser, customBrowserPath)
     await onSaveWorkspace({
@@ -613,7 +633,7 @@ export function WorkspacesView({
   }
 
   const menuWs = menuState ? config.workspaces.find((w) => w.id === menuState.wsId) ?? null : null
-  const menuWsLine = menuWs ? config.lines.find((l) => l.id === menuWs.lineId) ?? null : null
+  const menuWsLine = menuWs ? activeLines.find((l) => l.id === menuWs.lineId) ?? null : null
   const pacUrl = `http://127.0.0.1:${config.localApiPort || 18199}/proxy.pac`
 
   return (
@@ -690,10 +710,12 @@ export function WorkspacesView({
                     value={effectivePacLine}
                     onChange={(e) => setPacLineId(e.target.value)}
                   >
-                    {config.lines.length === 0 ? (
-                      <option value="">{bi('请先在「固定 IP 池」添加一条住宅 IP', 'Add a Fixed IP first')}</option>
+                    {activeLines.length === 0 ? (
+                      <option value="">
+                        {bi('请先在「固定 IP 池」添加在用住宅 IP（非热备）', 'Add an active Fixed IP line first')}
+                      </option>
                     ) : (
-                      config.lines.map((l) => {
+                      activeLines.map((l) => {
                         const p = probes[l.id]
                         const portText = masked ? '••••' : String(l.localPort)
                         return (
@@ -1124,7 +1146,9 @@ export function WorkspacesView({
                                   <>
                                     {line.name}{' '}
                                     <span className="muted mono">
-                                      (:{masked ? '••••' : line.localPort})
+                                      {line.standby || !line.localPort
+                                        ? `(${bi('热备池', 'Standby')})`
+                                        : `(:${masked ? '••••' : line.localPort})`}
                                     </span>
                                   </>
                                 ) : (
@@ -1229,7 +1253,7 @@ export function WorkspacesView({
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                disabled={config.lines.length === 0}
+                disabled={activeLines.length === 0}
                 onClick={() => setPresetsModalOpen(true)}
               >
                 <Sparkles size={13} />
@@ -1238,7 +1262,7 @@ export function WorkspacesView({
               <button
                 type="button"
                 className="btn btn-sm"
-                disabled={config.lines.length === 0}
+                disabled={activeLines.length === 0}
                 onClick={handleOpenCustom}
               >
                 <Plus size={12} />
@@ -1247,7 +1271,7 @@ export function WorkspacesView({
               <button
                 type="button"
                 className="btn btn-sm"
-                disabled={config.lines.length === 0}
+                disabled={activeLines.length === 0}
                 onClick={() => {
                   setWsImportLineId(effectiveQuickLine)
                   setWsImportOpen(true)
@@ -1270,11 +1294,11 @@ export function WorkspacesView({
           {filteredWorkspaces.length === 0 ? (
             <div className="empty-state" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}>
               <div>
-                {config.lines.length === 0
-                  ? bi('请先在「固定 IP 池」添加一条住宅 IP，再创建独立隔离浏览器。', 'Add a Fixed Residential IP first before creating isolated workspaces.')
+                {activeLines.length === 0
+                  ? bi('请先在「固定 IP 池」添加一条在用住宅 IP（非热备），再创建独立隔离浏览器。', 'Add an active Fixed Residential IP line first before creating isolated workspaces.')
                   : bi('当前分类还没有独立隔离工作空间，点击下方按钮从 18 个官方场景中一键创建。', 'No isolated workspaces in this category yet — browse the 18 official presets.')}
               </div>
-              {config.lines.length > 0 && (
+              {activeLines.length > 0 && (
                 <button type="button" className="btn btn-primary btn-sm" onClick={() => setPresetsModalOpen(true)}>
                   <Sparkles size={13} />
                   {bi('打开常用场景库（Claude / ChatGPT / TikTok / Amazon…）', 'Browse Official Presets')}
@@ -1284,7 +1308,9 @@ export function WorkspacesView({
           ) : (
             <div className="grid-2">
               {filteredWorkspaces.map((ws) => {
-                const line = config.lines.find((l) => l.id === ws.lineId)
+                const rawLine = config.lines.find((l) => l.id === ws.lineId)
+                const line =
+                  rawLine && !rawLine.standby && rawLine.localPort > 0 ? rawLine : undefined
                 const probe = line ? probes[line.id] : undefined
                 const snap = line ? snapshots.find((s) => s.lineId === line.id) : undefined
                 const rt = workspaceRuntime?.[ws.id]
@@ -1367,6 +1393,8 @@ export function WorkspacesView({
                                   </>
                                 )}
                               </>
+                            ) : rawLine?.standby ? (
+                              bi(`原专线「${rawLine.name}」已转入热备池（请点更多编辑改绑）`, `Bound line "${rawLine.name}" is in Standby Pool`)
                             ) : (
                               bi('绑定的专线已删除', 'Bound line missing')
                             )}
@@ -1515,10 +1543,10 @@ export function WorkspacesView({
                     value={effectiveAppLine}
                     onChange={(e) => setAppLineId(e.target.value)}
                   >
-                    {config.lines.length === 0 ? (
-                      <option value="">{bi('请先添加固定 IP', 'Add a Fixed IP first')}</option>
+                    {activeLines.length === 0 ? (
+                      <option value="">{bi('请先添加在用固定 IP（非热备）', 'Add an active Fixed IP first')}</option>
                     ) : (
-                      config.lines.map((l) => (
+                      activeLines.map((l) => (
                         <option key={l.id} value={l.id}>
                           {l.name} (:{masked ? '••••' : l.localPort})
                         </option>
@@ -1707,7 +1735,9 @@ export function WorkspacesView({
                           <td className="mono">{r.executableName}</td>
                           <td className="mono">
                             {line
-                              ? `${line.name} (127.0.0.1:${masked ? '••••' : line.localPort})`
+                              ? line.standby || !line.localPort
+                                ? `${line.name} (${bi('热备池 · 未监听', 'Standby')})`
+                                : `${line.name} (127.0.0.1:${masked ? '••••' : line.localPort})`
                               : bi('专线已删除', 'Deleted')}
                           </td>
                           <td>
@@ -1841,9 +1871,9 @@ export function WorkspacesView({
                   value={effectiveQuickLine}
                   onChange={(e) => setQuickLineId(e.target.value)}
                 >
-                  {config.lines.map((l) => (
+                  {activeLines.map((l) => (
                     <option key={l.id} value={l.id}>
-                      {l.name} (:{l.localPort})
+                      {l.name} (:{masked ? '••••' : l.localPort})
                     </option>
                   ))}
                 </select>
@@ -1931,11 +1961,15 @@ export function WorkspacesView({
               <div className="field">
                 <label>{bi('绑定固定专线', 'Fixed IP Line')}</label>
                 <select className="select" value={lineId} onChange={(e) => setLineId(e.target.value)}>
-                  {config.lines.map((l) => (
-                    <option key={l.id} value={l.id}>
-                      {l.name} (:{l.localPort})
-                    </option>
-                  ))}
+                  {activeLines.length === 0 ? (
+                    <option value="">{bi('无可用在用专线', 'No active line')}</option>
+                  ) : (
+                    activeLines.map((l) => (
+                      <option key={l.id} value={l.id}>
+                        {l.name} (:{masked ? '••••' : l.localPort})
+                      </option>
+                    ))
+                  )}
                 </select>
               </div>
             </div>
@@ -2238,12 +2272,12 @@ export function WorkspacesView({
               <label>{bi('导入后绑定到哪条固定专线', 'Bind Imported Workspace to Line')}</label>
               <select
                 className="select"
-                value={wsImportLineId || effectiveQuickLine}
+                value={effectiveWsImportLine}
                 onChange={(e) => setWsImportLineId(e.target.value)}
               >
-                {config.lines.map((l) => (
+                {activeLines.map((l) => (
                   <option key={l.id} value={l.id}>
-                    {l.name} (:{l.localPort})
+                    {l.name} (:{masked ? '••••' : l.localPort})
                   </option>
                 ))}
               </select>
@@ -2284,12 +2318,12 @@ export function WorkspacesView({
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                disabled={!wsImportJson.trim() || wsImportPass.trim().length < 6}
+                disabled={!wsImportJson.trim() || wsImportPass.trim().length < 6 || !effectiveWsImportLine}
                 onClick={() => {
                   void onImportWorkspaceBundle(
                     wsImportJson,
                     wsImportPass,
-                    wsImportLineId || effectiveQuickLine,
+                    effectiveWsImportLine,
                   ).then(() => {
                     setWsImportJson('')
                     setWsImportPass('')

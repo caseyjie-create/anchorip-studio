@@ -24,10 +24,40 @@ import type {
   DashboardState,
   LatestReleaseInfo,
   ProxyProtocol,
+  StudioConfig,
   UpstreamSettings,
 } from '../types'
+import { installIdeMcpConfig } from '../api'
+import { SyncDirCard, type SyncUpdateReason } from './SyncDirCard'
 
 type SettingsSectionId = 'upstream' | 'alerts' | 'daemon' | 'backup' | 'dev' | 'security'
+
+function parseHour(s: string, fb: number): number {
+  const t = s.trim()
+  if (!t) return fb
+  const n = Number(t)
+  return Number.isFinite(n) ? Math.max(0, Math.min(23, Math.trunc(n))) : fb
+}
+
+function buildSettingsSignature(cfg: StudioConfig, nonce: number): string {
+  return JSON.stringify({
+    restoreNonce: nonce,
+    u: cfg.upstream,
+    a: cfg.alerts,
+    g: cfg.guardEnabled,
+    gi: cfg.guardIntervalSecs,
+    si: cfg.sentinelIntervalSecs ?? 30,
+    mt: cfg.minimizeToTray,
+    ll: cfg.launchAtLogin,
+    sm: cfg.startMinimized,
+    rw: cfg.reprobeOnWake,
+    bh: cfg.bypassHeavyDomains,
+    dg: cfg.domainGuardEnabled ?? false,
+    rs: cfg.ruleSuggestionsEnabled ?? true,
+    pc: cfg.proxycheckApiKey,
+    iq: cfg.ipqsApiKey,
+  })
+}
 
 function SwitchRow({
   title,
@@ -71,6 +101,7 @@ export function SettingsView({
   onTestWebhook,
   onExportBackup,
   onImportBackup,
+  onConfigSynced,
   onCopyDiagnostic,
   onCopyText,
 }: {
@@ -94,6 +125,8 @@ export function SettingsView({
     reprobeOnWake?: boolean
     telemetryEnabled?: boolean
     bypassHeavyDomains?: boolean
+    domainGuardEnabled?: boolean
+    ruleSuggestionsEnabled?: boolean
     proxycheckApiKey?: string | null
     ipqsApiKey?: string | null
     upstream?: UpstreamSettings
@@ -102,6 +135,7 @@ export function SettingsView({
   onTestWebhook: (alertsCfg: AlertSettings) => void
   onExportBackup: (passphrase: string) => Promise<void>
   onImportBackup: (bundleJson: string, passphrase: string) => Promise<void>
+  onConfigSynced?: (cfg: StudioConfig, reason?: SyncUpdateReason) => void
   onCopyDiagnostic: () => void
   onCopyText: (text: string, label: string) => void
 }) {
@@ -128,6 +162,10 @@ export function SettingsView({
   const [startMinimized, setStartMinimized] = useState(config.startMinimized ?? false)
   const [reprobeOnWake, setReprobeOnWake] = useState(config.reprobeOnWake ?? true)
   const [bypassHeavyDomains, setBypassHeavyDomains] = useState(config.bypassHeavyDomains ?? true)
+  const [domainGuardEnabled, setDomainGuardEnabled] = useState(config.domainGuardEnabled ?? false)
+  const [ruleSuggestionsEnabled, setRuleSuggestionsEnabled] = useState(
+    config.ruleSuggestionsEnabled ?? true,
+  )
   const [proxycheckKey, setProxycheckKey] = useState(config.proxycheckApiKey ?? '')
   const [ipqsKey, setIpqsKey] = useState(config.ipqsApiKey ?? '')
 
@@ -135,16 +173,36 @@ export function SettingsView({
   const [alertsEnabled, setAlertsEnabled] = useState(config.alerts.enabled)
   const [alertChannel, setAlertChannel] = useState<AlertChannelKind>(config.alerts.channel)
   const [webhookUrl, setWebhookUrl] = useState(config.alerts.webhookUrl)
+  const [telegramChatId, setTelegramChatId] = useState(config.alerts.telegramChatId ?? '')
+  const [useUpstreamFallback, setUseUpstreamFallback] = useState(
+    config.alerts.useUpstreamFallback ?? true,
+  )
   const [onLockPause, setOnLockPause] = useState(config.alerts.onLockPause)
   const [onUpstreamDown, setOnUpstreamDown] = useState(config.alerts.onUpstreamDown)
   const [onUpstreamDrift, setOnUpstreamDrift] = useState(config.alerts.onUpstreamDrift)
   const [onExpirySoon, setOnExpirySoon] = useState(config.alerts.onExpirySoon ?? true)
+  const [quietHoursEnabled, setQuietHoursEnabled] = useState(
+    config.alerts.quietHoursEnabled ?? false,
+  )
+  const [quietStartHour, setQuietStartHour] = useState(String(config.alerts.quietStartHour ?? 23))
+  const [quietEndHour, setQuietEndHour] = useState(String(config.alerts.quietEndHour ?? 8))
+  const [quietAllowLockPause, setQuietAllowLockPause] = useState(
+    config.alerts.quietAllowLockPause ?? true,
+  )
+  const [dailyDigestEnabled, setDailyDigestEnabled] = useState(
+    config.alerts.dailyDigestEnabled ?? false,
+  )
+  const [dailyDigestHour, setDailyDigestHour] = useState(
+    String(config.alerts.dailyDigestHour ?? 9),
+  )
 
   // Encrypted Backup & Collapsible Developer Tools state
   const [backupPass, setBackupPass] = useState('')
   const [importJson, setImportJson] = useState('')
   const [importOpen, setImportOpen] = useState(false)
   const [devToolsOpen, setDevToolsOpen] = useState(false)
+  const [mcpInstallMsg, setMcpInstallMsg] = useState<string | null>(null)
+  const [mcpInstallErr, setMcpInstallErr] = useState<string | null>(null)
   const [restoreNonce, setRestoreNonce] = useState(0)
 
   const applyConfigToDraft = useCallback((cfg: typeof config) => {
@@ -164,49 +222,30 @@ export function SettingsView({
     setStartMinimized(cfg.startMinimized ?? false)
     setReprobeOnWake(cfg.reprobeOnWake ?? true)
     setBypassHeavyDomains(cfg.bypassHeavyDomains ?? true)
+    setDomainGuardEnabled(cfg.domainGuardEnabled ?? false)
+    setRuleSuggestionsEnabled(cfg.ruleSuggestionsEnabled ?? true)
     setProxycheckKey(cfg.proxycheckApiKey ?? '')
     setIpqsKey(cfg.ipqsApiKey ?? '')
     setAlertsEnabled(cfg.alerts.enabled)
     setAlertChannel(cfg.alerts.channel)
     setWebhookUrl(cfg.alerts.webhookUrl)
+    setTelegramChatId(cfg.alerts.telegramChatId ?? '')
+    setUseUpstreamFallback(cfg.alerts.useUpstreamFallback ?? true)
     setOnLockPause(cfg.alerts.onLockPause)
     setOnUpstreamDown(cfg.alerts.onUpstreamDown)
     setOnUpstreamDrift(cfg.alerts.onUpstreamDrift)
     setOnExpirySoon(cfg.alerts.onExpirySoon ?? true)
+    setQuietHoursEnabled(cfg.alerts.quietHoursEnabled ?? false)
+    setQuietStartHour(String(cfg.alerts.quietStartHour ?? 23))
+    setQuietEndHour(String(cfg.alerts.quietEndHour ?? 8))
+    setQuietAllowLockPause(cfg.alerts.quietAllowLockPause ?? true)
+    setDailyDigestEnabled(cfg.alerts.dailyDigestEnabled ?? false)
+    setDailyDigestHour(String(cfg.alerts.dailyDigestHour ?? 9))
   }, [])
 
   const settingsSignature = useMemo(
-    () =>
-      JSON.stringify({
-        restoreNonce,
-        u: config.upstream,
-        a: config.alerts,
-        g: config.guardEnabled,
-        gi: config.guardIntervalSecs,
-        si: config.sentinelIntervalSecs ?? 30,
-        mt: config.minimizeToTray,
-        ll: config.launchAtLogin,
-        sm: config.startMinimized,
-        rw: config.reprobeOnWake,
-        bh: config.bypassHeavyDomains,
-        pc: config.proxycheckApiKey,
-        iq: config.ipqsApiKey,
-      }),
-    [
-      restoreNonce,
-      config.upstream,
-      config.alerts,
-      config.guardEnabled,
-      config.guardIntervalSecs,
-      config.sentinelIntervalSecs,
-      config.minimizeToTray,
-      config.launchAtLogin,
-      config.startMinimized,
-      config.reprobeOnWake,
-      config.bypassHeavyDomains,
-      config.proxycheckApiKey,
-      config.ipqsApiKey,
-    ],
+    () => buildSettingsSignature(config, restoreNonce),
+    [config, restoreNonce],
   )
   const lastSyncedSigRef = useRef(settingsSignature)
   useEffect(() => {
@@ -227,10 +266,18 @@ export function SettingsView({
     enabled: alertsEnabled,
     channel: alertChannel,
     webhookUrl: webhookUrl.trim(),
+    telegramChatId: telegramChatId.trim(),
+    useUpstreamFallback,
     onLockPause,
     onUpstreamDown,
     onUpstreamDrift,
     onExpirySoon,
+    quietHoursEnabled,
+    quietStartHour: parseHour(quietStartHour, 23),
+    quietEndHour: parseHour(quietEndHour, 8),
+    quietAllowLockPause,
+    dailyDigestEnabled,
+    dailyDigestHour: parseHour(dailyDigestHour, 9),
   })
 
   const isDirty = useMemo(() => {
@@ -260,15 +307,25 @@ export function SettingsView({
       startMinimized !== (config.startMinimized ?? false) ||
       reprobeOnWake !== (config.reprobeOnWake ?? true) ||
       bypassHeavyDomains !== (config.bypassHeavyDomains ?? true) ||
+      domainGuardEnabled !== (config.domainGuardEnabled ?? false) ||
+      ruleSuggestionsEnabled !== (config.ruleSuggestionsEnabled ?? true) ||
       proxycheckKey.trim() !== (config.proxycheckApiKey ?? '').trim() ||
       ipqsKey.trim() !== (config.ipqsApiKey ?? '').trim() ||
       alertsEnabled !== config.alerts.enabled ||
       alertChannel !== config.alerts.channel ||
       webhookUrl.trim() !== (config.alerts.webhookUrl ?? '').trim() ||
+      telegramChatId.trim() !== (config.alerts.telegramChatId ?? '').trim() ||
+      useUpstreamFallback !== (config.alerts.useUpstreamFallback ?? true) ||
       onLockPause !== config.alerts.onLockPause ||
       onUpstreamDown !== config.alerts.onUpstreamDown ||
       onUpstreamDrift !== config.alerts.onUpstreamDrift ||
-      onExpirySoon !== (config.alerts.onExpirySoon ?? true)
+      onExpirySoon !== (config.alerts.onExpirySoon ?? true) ||
+      quietHoursEnabled !== (config.alerts.quietHoursEnabled ?? false) ||
+      quietStartHour !== String(config.alerts.quietStartHour ?? 23) ||
+      quietEndHour !== String(config.alerts.quietEndHour ?? 8) ||
+      quietAllowLockPause !== (config.alerts.quietAllowLockPause ?? true) ||
+      dailyDigestEnabled !== (config.alerts.dailyDigestEnabled ?? false) ||
+      dailyDigestHour !== String(config.alerts.dailyDigestHour ?? 9)
     )
   }, [
     config,
@@ -288,15 +345,25 @@ export function SettingsView({
     startMinimized,
     reprobeOnWake,
     bypassHeavyDomains,
+    domainGuardEnabled,
+    ruleSuggestionsEnabled,
     proxycheckKey,
     ipqsKey,
     alertsEnabled,
     alertChannel,
     webhookUrl,
+    telegramChatId,
+    useUpstreamFallback,
     onLockPause,
     onUpstreamDown,
     onUpstreamDrift,
     onExpirySoon,
+    quietHoursEnabled,
+    quietStartHour,
+    quietEndHour,
+    quietAllowLockPause,
+    dailyDigestEnabled,
+    dailyDigestHour,
   ])
 
   const handleResetDraft = () => {
@@ -315,6 +382,8 @@ export function SettingsView({
       startMinimized,
       reprobeOnWake,
       bypassHeavyDomains,
+      domainGuardEnabled,
+      ruleSuggestionsEnabled,
       proxycheckApiKey: proxycheckKey.trim(),
       ipqsApiKey: ipqsKey.trim(),
       upstream: {
@@ -348,7 +417,9 @@ export function SettingsView({
 
   const mcpServerScript = state.runtimePaths?.mcpServerPath
   const cliScript = state.runtimePaths?.cliBinPath
-  const firstActiveLine = config.lines.find((l) => l.enabled) ?? config.lines[0]
+  const firstActiveLine =
+    config.lines.find((l) => l.enabled && !l.standby && l.localPort > 0) ??
+    config.lines.find((l) => !l.standby && l.localPort > 0)
   const apiPort = config.localApiPort || 18199
 
   const mcpConfigJson = JSON.stringify(
@@ -383,7 +454,10 @@ export function SettingsView({
 
   const shellEnvSnippet = firstActiveLine
     ? `# PowerShell (${firstActiveLine.name} :${firstActiveLine.localPort})\n$env:HTTP_PROXY='http://127.0.0.1:${firstActiveLine.localPort}'; $env:HTTPS_PROXY='http://127.0.0.1:${firstActiveLine.localPort}'; $env:ALL_PROXY='socks5h://127.0.0.1:${firstActiveLine.localPort}'; $env:NO_PROXY='127.0.0.1,localhost'`
-    : `# 请先在「固定 IP 池」添加一条固定专线`
+    : bi(
+        '# 请先在「固定 IP 池」添加或启用一条非热备固定专线',
+        '# Please add or enable an active (non-standby) Fixed IP line first',
+      )
 
   const gitProxySnippet = firstActiveLine
     ? `git config --local http.proxy http://127.0.0.1:${firstActiveLine.localPort}`
@@ -520,7 +594,10 @@ export function SettingsView({
             <div className="gh-box-header">
               <h3 className="gh-box-title">
                 <BellRing size={14} color="var(--gh-accent)" />
-                {bi('远程设备异常推送（飞书 / 钉钉 / 企业微信 / Webhook）', 'Remote Anomaly Alerts')}
+                {bi(
+                  '远程设备异常推送（飞书 / 钉钉 / 企微 / Telegram / Discord / Slack / Bark）',
+                  'Remote Anomaly Alerts (Feishu / Telegram / Discord / Slack / Bark)',
+                )}
               </h3>
               <span className="gh-label gh-label-ok">
                 {bi('仅推送状态元数据 · 零凭据上传', 'Metadata Only · Zero Secrets')}
@@ -529,13 +606,13 @@ export function SettingsView({
 
             <SwitchRow
               title={bi('启用远程异常通知', 'Enable remote anomaly alerts')}
-              desc={bi('离开电脑也能秒收固定 IP 漂移断网、每日流量超额熔断与到期提醒', 'Receive instant drift Kill-Switch, traffic budget & expiry reminders remotely')}
+              desc={bi('离开电脑也能秒收固定 IP 漂移断网、流量超额熔断与到期提醒', 'Receive instant drift Kill-Switch, traffic budget & expiry reminders remotely')}
               checked={alertsEnabled}
               onChange={setAlertsEnabled}
             />
 
             <div className="gh-box-body" style={{ display: 'flex', flexDirection: 'column', gap: 11 }}>
-              <div style={{ display: 'grid', gridTemplateColumns: '166px minmax(0,1fr) auto', gap: 8 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '172px minmax(0,1fr) auto', gap: 8 }}>
                 <select
                   className="select"
                   value={alertChannel}
@@ -544,24 +621,56 @@ export function SettingsView({
                   <option value="feishu">{bi('飞书群机器人', 'Feishu Bot')}</option>
                   <option value="dingtalk">{bi('钉钉群机器人', 'DingTalk Bot')}</option>
                   <option value="wecom">{bi('企业微信机器人', 'WeCom Bot')}</option>
+                  <option value="telegram">{bi('Telegram 机器人', 'Telegram Bot')}</option>
+                  <option value="discord">{bi('Discord Webhook', 'Discord Webhook')}</option>
+                  <option value="slack">{bi('Slack Webhook', 'Slack Webhook')}</option>
+                  <option value="bark">{bi('Bark (iOS 推送)', 'Bark (iOS Push)')}</option>
                   <option value="genericWebhook">{bi('通用 JSON Webhook', 'Generic Webhook')}</option>
                 </select>
                 <input
                   className="input mono"
                   value={webhookUrl}
                   onChange={(e) => setWebhookUrl(e.target.value)}
-                  placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+                  placeholder={
+                    alertChannel === 'telegram'
+                      ? bi('填写 Bot Token（如 123456:ABC...）或完整 sendMessage URL', 'Bot Token (123456:ABC...) or full sendMessage URL')
+                      : alertChannel === 'discord'
+                        ? 'https://discord.com/api/webhooks/...'
+                        : alertChannel === 'slack'
+                          ? 'https://hooks.slack.com/services/...'
+                          : alertChannel === 'bark'
+                            ? 'https://api.day.app/<your-device-key>'
+                            : 'https://open.feishu.cn/open-apis/bot/v2/hook/...'
+                  }
                 />
                 <button
                   type="button"
                   className="btn btn-sm"
-                  disabled={busy !== null || !webhookUrl.trim()}
+                  disabled={
+                    busy !== null ||
+                    !webhookUrl.trim() ||
+                    (alertChannel === 'telegram' && !telegramChatId.trim())
+                  }
                   onClick={() => onTestWebhook(currentAlertsPayload())}
                 >
                   <Send size={12} />
                   {busy === 'testWebhook' ? bi('发送中…', 'Sending…') : bi('发送测试', 'Test')}
                 </button>
               </div>
+
+              {alertChannel === 'telegram' && (
+                <div className="field-row">
+                  <div className="field">
+                    <label>{bi('Telegram Chat ID（向 @userinfobot 获取，群组以 -100 开头）', 'Telegram Chat ID')}</label>
+                    <input
+                      className="input mono"
+                      value={telegramChatId}
+                      onChange={(e) => setTelegramChatId(e.target.value)}
+                      placeholder="-1001234567890"
+                    />
+                  </div>
+                </div>
+              )}
 
               <div className="row-actions" style={{ gap: 14 }}>
                 <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontSize: 12 }}>
@@ -596,6 +705,83 @@ export function SettingsView({
                   />
                   <span>{bi('专线到期前 7 天提醒', 'Expiry Reminder (7d)')}</span>
                 </label>
+              </div>
+
+              <div
+                style={{
+                  marginLeft: -16,
+                  marginRight: -16,
+                  borderTop: '1px solid var(--gh-border-muted)',
+                }}
+              >
+                <SwitchRow
+                  title={bi('直连失败时自动经本地上游重试发送告警', 'Fallback via local upstream proxy when direct alert fails')}
+                  desc={bi('方便国内网络稳定推送 Telegram / Discord，绝不经由业务住宅 IP 专线发送', 'Improves Telegram / Discord reachability without touching residential exit lines')}
+                  checked={useUpstreamFallback}
+                  onChange={setUseUpstreamFallback}
+                />
+                <SwitchRow
+                  title={bi('启用夜间静默免打扰时段', 'Enable quiet hours')}
+                  desc={bi('静默时段内暂缓非致命提醒，支持跨午夜（例如 23:00 至次日 08:00）', 'Suppresses non-critical alerts during quiet hours (supports cross-midnight windows)')}
+                  checked={quietHoursEnabled}
+                  onChange={setQuietHoursEnabled}
+                />
+                {quietHoursEnabled && (
+                  <div style={{ padding: '8px 16px 12px', display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center', fontSize: 12 }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <span>{bi('开始(时)', 'Start')}</span>
+                      <input
+                        className="input mono"
+                        type="number"
+                        min={0}
+                        max={23}
+                        style={{ width: 68 }}
+                        value={quietStartHour}
+                        onChange={(e) => setQuietStartHour(e.target.value)}
+                      />
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <span>{bi('结束(时)', 'End')}</span>
+                      <input
+                        className="input mono"
+                        type="number"
+                        min={0}
+                        max={23}
+                        style={{ width: 68 }}
+                        value={quietEndHour}
+                        onChange={(e) => setQuietEndHour(e.target.value)}
+                      />
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={quietAllowLockPause}
+                        onChange={(e) => setQuietAllowLockPause(e.target.checked)}
+                      />
+                      <span>{bi('IP 漂移物理熔断仍强制推送', 'Allow IP-drift Kill-Switch during quiet hours')}</span>
+                    </label>
+                  </div>
+                )}
+                <SwitchRow
+                  title={bi('启用每日守护简报', 'Enable daily guard digest')}
+                  desc={bi('每天在指定整点后推送一次运行专线、流量消耗与 7 天到期摘要', 'Sends one daily summary of active lines, traffic usage, and upcoming renewals')}
+                  checked={dailyDigestEnabled}
+                  onChange={setDailyDigestEnabled}
+                />
+                {dailyDigestEnabled && (
+                  <div style={{ padding: '6px 16px 12px', display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
+                    <span>{bi('每日简报推送时刻（本机小时 0-23）', 'Daily digest hour (local 0-23)')}</span>
+                    <input
+                      className="input mono"
+                      type="number"
+                      min={0}
+                      max={23}
+                      style={{ width: 68 }}
+                      value={dailyDigestHour}
+                      onChange={(e) => setDailyDigestHour(e.target.value)}
+                    />
+                  </div>
+                )}
               </div>
             </div>
           </section>
@@ -859,6 +1045,18 @@ export function SettingsView({
                   </div>
                 </div>
               )}
+
+              <SyncDirCard
+                config={config}
+                bi={bi}
+                onConfigUpdated={(nextCfg, reason) => {
+                  onConfigSynced?.(nextCfg, reason)
+                  if (reason === 'pulled') {
+                    lastSyncedSigRef.current = buildSettingsSignature(nextCfg, restoreNonce)
+                    applyConfigToDraft(nextCfg)
+                  }
+                }}
+              />
             </div>
           </section>
 
@@ -913,6 +1111,42 @@ export function SettingsView({
                   </button>
                   <button
                     type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => {
+                      setMcpInstallMsg(null)
+                      setMcpInstallErr(null)
+                      void installIdeMcpConfig('claude')
+                        .then((r) =>
+                          setMcpInstallMsg(
+                            `${r.message}${r.backupPath ? `（备份：${r.backupPath}）` : ''}`,
+                          ),
+                        )
+                        .catch((e) => setMcpInstallErr(String(e)))
+                    }}
+                  >
+                    <Terminal size={12} />
+                    {bi('一键写入 Claude Code MCP', 'Install to Claude Code')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      setMcpInstallMsg(null)
+                      setMcpInstallErr(null)
+                      void installIdeMcpConfig('cursor')
+                        .then((r) =>
+                          setMcpInstallMsg(
+                            `${r.message}${r.backupPath ? `（备份：${r.backupPath}）` : ''}`,
+                          ),
+                        )
+                        .catch((e) => setMcpInstallErr(String(e)))
+                    }}
+                  >
+                    <Terminal size={12} />
+                    {bi('一键写入 Cursor MCP', 'Install to Cursor')}
+                  </button>
+                  <button
+                    type="button"
                     className="btn btn-sm"
                     onClick={() =>
                       onCopyText(
@@ -955,6 +1189,16 @@ export function SettingsView({
                   Local API: http://127.0.0.1:{apiPort}
                   {mcpServerScript ? ` · MCP: ${mcpServerScript}` : ''}
                 </div>
+                {mcpInstallMsg && (
+                  <div className="gh-callout gh-callout-info" style={{ fontSize: 12 }}>
+                    <CheckCircle2 size={13} /> {mcpInstallMsg}
+                  </div>
+                )}
+                {mcpInstallErr && (
+                  <div className="gh-callout gh-callout-danger" style={{ fontSize: 12 }}>
+                    <AlertCircle size={13} /> {mcpInstallErr}
+                  </div>
+                )}
 
                 <div
                   style={{
@@ -969,6 +1213,18 @@ export function SettingsView({
                     desc={bi('PAC 自动直连 gvt1 / windowsupdate / Apple 更新域，不浪费按量住宅流量', 'Routes heavy OS/Chrome updater hosts direct in PAC to save residential traffic')}
                     checked={bypassHeavyDomains}
                     onChange={setBypassHeavyDomains}
+                  />
+                  <SwitchRow
+                    title={bi('启用网关级「专线域名防火墙」总开关（默认关闭）', 'Enable Gateway Per-Line Domain Guard (Default OFF)')}
+                    desc={bi('开启后各专线可独立配置黑名单防串号、严格白名单或网关省流拦更新；关闭此总开关可一键全局旁路排障，热生效不断连', 'Opt-in master switch for per-line blacklist/whitelist/update-blocking at gateway level; hot-reloads with zero tunnel drops')}
+                    checked={domainGuardEnabled}
+                    onChange={setDomainGuardEnabled}
+                  />
+                  <SwitchRow
+                    title={bi('允许浏览器扩展显示「提交公共规则建议」按钮', 'Show opt-in "Suggest Public Rule" button in browser extension')}
+                    desc={bi('永远不会后台自动上传任何访问域名；仅在您手动点击并预览确认后，提交官方 38 套件 ID 与单个公共域名', 'Never auto-uploads browsing history; sends only { presetId, candidateDomain } upon explicit user click & confirmation')}
+                    checked={ruleSuggestionsEnabled}
+                    onChange={setRuleSuggestionsEnabled}
                   />
                 </div>
 

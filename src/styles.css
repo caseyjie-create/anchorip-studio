@@ -2159,3 +2159,65 @@ body,
   background: var(--gh-subtle);
   border-top: 1px solid var(--gh-border);
 }
+
+.row-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.gh-callout {
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--gh-border);
+  background: var(--gh-subtle);
+  color: var(--gh-fg);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.gh-callout-info {
+  background: var(--gh-accent-tint);
+  border-color: var(--gh-accent-border);
+  color: var(--gh-fg);
+}
+
+.gh-callout-warn {
+  background: var(--gh-warn-bg);
+  border-color: var(--gh-warn-border);
+  color: var(--gh-warn-fg);
+}
+
+.gh-callout-danger {
+  background: var(--gh-danger-bg);
+  border-color: var(--gh-danger-border);
+  color: var(--gh-danger-fg);
+}
+
+.gh-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.gh-table th {
+  text-align: left;
+  padding: 8px 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--gh-fg-muted);
+  background: var(--gh-subtle);
+  border-bottom: 1px solid var(--gh-border);
+}
+
+.gh-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--gh-border-muted);
+  color: var(--gh-fg);
+  vertical-align: middle;
+}
+
+.gh-table tbody tr:hover {
+  background: var(--gh-hover);
+}
