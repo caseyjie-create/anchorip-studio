@@ -5,9 +5,11 @@ pub mod protocol;
 pub mod types;
 
 pub use manager::GatewayManager;
+pub use process::{audit_processes_for_bypasses, is_pid_alive};
 pub use types::{
-    ChainMode, ConnectionRecord, LineGateState, LineRuntimeSnapshot, LineSpec, ProxyEndpoint,
-    ProxyProtocol, UpstreamConfig,
+    AuditTarget, BypassSocketLeak, ChainMode, ConnectionRecord, LineGateState,
+    LineRuntimeSnapshot, LineSpec, ProcessBypassAudit, ProxyEndpoint, ProxyProtocol,
+    UpstreamConfig,
 };
 
 /// Best-effort local primary LAN IPv4 discovery (UDP connect without sending packets).
@@ -389,6 +391,81 @@ mod tests {
         assert!(!received_at_origin.to_ascii_lowercase().contains("proxy-authorization"));
         assert!(!received_at_origin.to_ascii_lowercase().contains("connection: keep-alive"));
         assert!(received_at_origin.to_ascii_lowercase().contains("connection: close"));
+
+        gw.shutdown_all();
+    }
+
+    #[tokio::test]
+    async fn verifying_gate_is_fail_closed_and_never_overrides_drift_lock() {
+        let echo_port = spawn_echo_server(b"VERIFY_OK:").await;
+        let exit_proxy_port = spawn_mock_http_proxy(None).await;
+        let probe = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let local_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let gw = GatewayManager::new();
+        // Pre-seed Verifying BEFORE listener starts (simulating cold boot zero-vacuum gate)
+        gw.begin_verifying_line("v-01", "启动复核中".to_owned());
+        gw.sync_lines(vec![LineSpec {
+            id: "v-01".to_owned(),
+            name: "Verify Test".to_owned(),
+            local_port,
+            enabled: true,
+            chain_mode: ChainMode::Direct,
+            jump: None,
+            exit: ProxyEndpoint {
+                protocol: ProxyProtocol::Http,
+                host: "127.0.0.1".to_owned(),
+                port: exit_proxy_port,
+                username: None,
+                password: None,
+            },
+            lan_share: false,
+            lan_username: None,
+            lan_password: None,
+        }])
+        .await
+        .unwrap();
+
+        let local_socks = ProxyEndpoint {
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".to_owned(),
+            port: local_port,
+            username: None,
+            password: None,
+        };
+
+        // 1. While Verifying, connections MUST be blocked fail-closed
+        assert!(
+            dial_hops(std::slice::from_ref(&local_socks), "127.0.0.1", echo_port)
+                .await
+                .is_err(),
+            "Verifying gate MUST reject connections before exit verification completes"
+        );
+        assert_eq!(gw.gate_state_of("v-01"), Some(LineGateState::Verifying));
+
+        // 2. Completing verification unlocks Verifying -> Active
+        gw.complete_verifying_line("v-01");
+        assert_eq!(gw.gate_state_of("v-01"), Some(LineGateState::Active));
+        let mut ok_stream = dial_hops(std::slice::from_ref(&local_socks), "127.0.0.1", echo_port)
+            .await
+            .expect("completed Verifying gate must forward normally");
+        ok_stream.write_all(b"go").await.unwrap();
+        let mut buf = [0u8; 12];
+        ok_stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"VERIFY_OK:go");
+
+        // 3. Once PausedByLock triggers, neither begin_verifying_line nor complete_verifying_line may weaken it!
+        gw.pause_line("v-01", LineGateState::PausedByLock, "漂移熔断".to_owned());
+        gw.begin_verifying_line("v-01", "唤醒复核".to_owned());
+        assert_eq!(gw.gate_state_of("v-01"), Some(LineGateState::PausedByLock));
+        gw.complete_verifying_line("v-01");
+        assert_eq!(gw.gate_state_of("v-01"), Some(LineGateState::PausedByLock));
+        assert!(
+            dial_hops(&[local_socks], "127.0.0.1", echo_port)
+                .await
+                .is_err()
+        );
 
         gw.shutdown_all();
     }

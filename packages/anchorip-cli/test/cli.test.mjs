@@ -57,6 +57,39 @@ test('Fail-Closed refuses run when target line is pausedByLock and injects env w
   assert.equal(ok.envPatch.HTTP_PROXY, 'http://127.0.0.1:18101')
   assert.equal(ok.envPatch.ALL_PROXY, 'socks5h://127.0.0.1:18101')
   assert.equal(ok.envPatch.NO_PROXY, '127.0.0.1,localhost')
+
+  // Waits through transient zero-vacuum `verifying` preflight gate and succeeds once `active`
+  let pollCount = 0
+  const afterVerify = await verifyLineForRun({
+    port: 18199,
+    token: 'ast_test',
+    targetLineId: 'line_us_01',
+    retryDelayMs: 5,
+    maxVerifyingRetries: 3,
+    fetchImpl: async () => {
+      pollCount += 1
+      return {
+        ok: true,
+        json: async () => mockPayload(pollCount < 3 ? 'verifying' : 'active'),
+      }
+    },
+  })
+  assert.equal(pollCount, 3)
+  assert.equal(afterVerify.snapshot.gateState, 'active')
+
+  // Reports distinct zero-vacuum verifying notice if preflight still has not finished after retries
+  await assert.rejects(
+    () =>
+      verifyLineForRun({
+        port: 18199,
+        token: 'ast_test',
+        targetLineId: 'line_us_01',
+        retryDelayMs: 5,
+        maxVerifyingRetries: 2,
+        fetchImpl: async () => ({ ok: true, json: async () => mockPayload('verifying') }),
+      }),
+    (err) => err.exitCode === 2 && /零真空复核中/.test(err.message),
+  )
 })
 
 test('buildSpawnSpec preserves arguments with spaces and special chars on Windows without splitting', () => {

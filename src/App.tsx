@@ -9,6 +9,7 @@ import {
   LayoutDashboard,
   Moon,
   Network,
+  Rocket,
   Settings,
   ShieldCheck,
   Store,
@@ -45,7 +46,6 @@ import {
   importRulePack,
   importWorkspaceBundle,
   launchWorkspace,
-  openExternal,
   openLocalRoutingPresetsFile,
   openWorkspaceProfileDir,
   probeAdhocProxy,
@@ -76,6 +76,7 @@ import { ProvidersView } from './components/ProvidersView'
 import { SettingsView } from './components/SettingsView'
 import { StarPromptPopover } from './components/StarPromptPopover'
 import { TrafficMonitorView } from './components/TrafficMonitorView'
+import { UpdatePromptModal } from './components/UpdatePromptModal'
 import { WorkspacesView, type RoutingSubTab } from './components/WorkspacesView'
 import {
   DESKTOP_APP_PRESETS,
@@ -83,6 +84,7 @@ import {
   mergeSiteRoutingPresets,
   SITE_ROUTING_PRESETS,
 } from './data/routing-presets'
+import { maskIpDisplay } from './data/geo-places'
 import type {
   AlertSettings,
   AppRouteBinding,
@@ -91,6 +93,7 @@ import type {
   DashboardState,
   FixedLineConfig,
   LocalRoutingPresetsResponse,
+  ProbeReport,
   ProtectionMode,
   ProviderCatalog,
   RemoteRoutingPresets,
@@ -100,9 +103,11 @@ import type {
 
 type NavTab = 'dashboard' | 'monitor' | 'workspaces' | 'pool' | 'providers' | 'settings'
 
-const CURRENT_APP_VERSION = '1.0.0'
+const FALLBACK_APP_VERSION = '1.1.0'
+const UPDATE_SKIP_STORAGE_KEY = 'anchorip_skipped_release_ver'
+const UPDATE_SNOOZE_STORAGE_KEY = 'anchorip_snoozed_release_until'
 
-function isNewerSemver(remoteVer?: string | null, localVer = CURRENT_APP_VERSION): boolean {
+function isNewerSemver(remoteVer?: string | null, localVer = FALLBACK_APP_VERSION): boolean {
   if (!remoteVer) return false
   const clean = (v: string) =>
     v
@@ -135,6 +140,8 @@ export function App() {
     ws: WorkspaceConfig
     risk: AssociationRiskCheck
   } | null>(null)
+  const [updateModalOpen, setUpdateModalOpen] = useState(false)
+  const [autoPromptedVersion, setAutoPromptedVersion] = useState<string | null>(null)
 
   const notify = useCallback((kind: 'ok' | 'error', text: string) => {
     setToast({ kind, text })
@@ -152,13 +159,14 @@ export function App() {
     }
   }, [notify])
 
-  const reloadCatalog = useCallback(async (force = false) => {
+  const reloadCatalog = useCallback(async (force = false, throwOnError = false) => {
     try {
       const c = await getProviderCatalog(force)
       setCatalog(c)
       return c
-    } catch {
-      // Keep previous catalog
+    } catch (err) {
+      if (throwOnError) throw err
+      // Keep previous catalog on background silent polling
       return null
     }
   }, [])
@@ -246,6 +254,50 @@ export function App() {
   const presetsVersionLabel =
     localPresets?.presets?.version || catalog?.routingPresets?.version || catalog?.version || 'builtin'
 
+  const liveAppVersion = state?.appVersion || FALLBACK_APP_VERSION
+  const latestRelease = catalog?.latestRelease ?? null
+  const hasNewRelease = Boolean(
+    latestRelease && isNewerSemver(latestRelease.version, liveAppVersion),
+  )
+
+  useEffect(() => {
+    if (!state || !latestRelease || !hasNewRelease) return
+    if (autoPromptedVersion === latestRelease.version) return
+    if (!latestRelease.mandatory) {
+      try {
+        const skipped = window.localStorage.getItem(UPDATE_SKIP_STORAGE_KEY)
+        if (skipped === latestRelease.version) return
+        const snoozedUntil = Number(window.localStorage.getItem(UPDATE_SNOOZE_STORAGE_KEY) || '0')
+        if (Number.isFinite(snoozedUntil) && Date.now() < snoozedUntil) return
+      } catch {
+        // Ignore storage read restrictions
+      }
+    }
+    setAutoPromptedVersion(latestRelease.version)
+    setUpdateModalOpen(true)
+  }, [state, latestRelease, hasNewRelease, autoPromptedVersion])
+
+  const handleSnoozeUpdate = useCallback(() => {
+    try {
+      window.localStorage.setItem(
+        UPDATE_SNOOZE_STORAGE_KEY,
+        String(Date.now() + 24 * 3600 * 1000),
+      )
+    } catch {
+      // Ignore storage write restrictions
+    }
+    setUpdateModalOpen(false)
+  }, [])
+
+  const handleSkipUpdateVersion = useCallback((ver: string) => {
+    try {
+      window.localStorage.setItem(UPDATE_SKIP_STORAGE_KEY, ver)
+    } catch {
+      // Ignore storage write restrictions
+    }
+    setUpdateModalOpen(false)
+  }, [])
+
   const lang = state?.config.language ?? 'zh'
   const bi = useCallback((zh: string, en: string) => (lang === 'en' ? en : zh), [lang])
 
@@ -296,27 +348,40 @@ export function App() {
 
   const handleCreateAndProbeLine = async (
     line: FixedLineConfig,
-  ): Promise<FixedLineConfig | null> => {
+  ): Promise<{ line: FixedLineConfig; report: ProbeReport | null } | null> => {
     setBusy('createAndProbe')
     try {
       const cfg = await upsertLine(line)
       const saved =
+        (line.id ? cfg.lines.find((l) => l.id === line.id) : undefined) ??
         cfg.lines.find(
           (l) =>
             l.name === line.name &&
             l.exit.host === line.exit.host &&
             l.exit.port === line.exit.port,
-        ) ?? cfg.lines[cfg.lines.length - 1]
+        ) ??
+        cfg.lines[cfg.lines.length - 1]
       if (saved) {
         try {
           const report = await probeLine(saved.id)
           await reload()
-          if (report.ok) {
+          const shownPort = privacyMasked ? '••••' : String(saved.localPort)
+          const shownIp = maskIpDisplay(report.exitIp, privacyMasked)
+          if (report.ok && (report.lockTriggered || report.rotationDetected)) {
+            notify(
+              'error',
+              report.lockMessage ??
+                bi(
+                  `已保存「${saved.name}」(:${shownPort})，但检出多源/双建连出口跳变（疑似动态轮换代理），已触发防漏拦截！`,
+                  `Saved "${saved.name}" (:${shownPort}), but rotating exit IPs detected — blocked by Drift Lock!`,
+                ),
+            )
+          } else if (report.ok) {
             notify(
               'ok',
               bi(
-                `已添加「${saved.name}」(:${saved.localPort}) · 实测出口 ${report.exitIp} (${report.grade} · ${report.score}分)`,
-                `Added "${saved.name}" (:${saved.localPort}) · Verified ${report.exitIp} (${report.grade})`,
+                `已添加「${saved.name}」(:${shownPort}) · 实测出口 ${shownIp} (${report.grade} · ${report.score}分)`,
+                `Added "${saved.name}" (:${shownPort}) · Verified ${shownIp} (${report.grade})`,
               ),
             )
           } else {
@@ -325,11 +390,12 @@ export function App() {
               report.error ?? bi('已保存专线，但当前体检未连通，请检查连接方式或账密', 'Line saved, probe failed'),
             )
           }
+          return { line: saved, report }
         } catch (err) {
           await reload()
           notify('error', String(err))
+          return { line: saved, report: null }
         }
-        return saved
       }
       await reload()
       return null
@@ -403,10 +469,15 @@ export function App() {
 
   const handleHotReloadPresets = async () => {
     await runAction('hotReloadPresets', async () => {
-      const [freshCatalog, freshLocal] = await Promise.all([
-        reloadCatalog(true),
+      const [remoteRes, localRes] = await Promise.allSettled([
+        reloadCatalog(true, true),
         reloadLocalPresets(),
       ])
+      const freshCatalog = remoteRes.status === 'fulfilled' ? remoteRes.value : catalog
+      const freshLocal = localRes.status === 'fulfilled' ? localRes.value : localPresets
+      if (remoteRes.status === 'rejected' && !freshLocal?.exists) {
+        throw remoteRes.reason
+      }
       const nextSites = mergeSiteRoutingPresets(
         SITE_ROUTING_PRESETS,
         freshCatalog?.routingPresets,
@@ -417,6 +488,12 @@ export function App() {
         freshCatalog?.routingPresets,
         freshLocal?.presets,
       )
+      if (remoteRes.status === 'rejected') {
+        return bi(
+          `本地实时规则已刷新生效（云端规则源暂不可达，沿用本地缓存）：${nextSites.length} 个网站套件 / ${nextApps.length} 款软件`,
+          `Local rules reloaded (remote unreachable, using cached): ${nextSites.length} site bundles / ${nextApps.length} apps`,
+        )
+      }
       const localTag = freshLocal?.exists ? bi(' + 本地实时规则', ' + local rules') : ''
       return bi(
         `规则库已热更新：${nextSites.length} 个网站套件 / ${nextApps.length} 款软件规则${localTag}`,
@@ -554,30 +631,29 @@ export function App() {
               </span>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                 <span className="muted mono" style={{ fontSize: 10.5 }}>
-                  v{CURRENT_APP_VERSION}
+                  v{liveAppVersion}
                 </span>
-                {catalog?.latestRelease &&
-                  isNewerSemver(catalog.latestRelease.version) && (
-                    <button
-                      type="button"
-                      className="pill pill-ok"
-                      style={{
-                        border: 'none',
-                        cursor: 'pointer',
-                        fontSize: 10,
-                        padding: '1px 6px',
-                      }}
-                      title={
-                        (lang === 'en'
-                          ? catalog.latestRelease.notesEn || catalog.latestRelease.notes
-                          : catalog.latestRelease.notes) ||
-                        bi('点击查看并下载新版本', 'Click to download latest release')
-                      }
-                      onClick={() => void openExternal(catalog.latestRelease!.url)}
-                    >
-                      {bi(`新版 v${catalog.latestRelease.version} ↗`, `v${catalog.latestRelease.version} ↗`)}
-                    </button>
-                  )}
+                {hasNewRelease && latestRelease && (
+                  <button
+                    type="button"
+                    className="pill pill-ok"
+                    style={{
+                      border: 'none',
+                      cursor: 'pointer',
+                      fontSize: 10,
+                      padding: '1px 6px',
+                    }}
+                    title={
+                      (lang === 'en'
+                        ? latestRelease.notesEn || latestRelease.notes
+                        : latestRelease.notes) ||
+                      bi('点击查看更新说明并一键升级', 'Click to view release notes & upgrade')
+                    }
+                    onClick={() => setUpdateModalOpen(true)}
+                  >
+                    {bi(`可升 v${latestRelease.version}`, `v${latestRelease.version}`)}
+                  </button>
+                )}
               </span>
             </div>
             <div className="mono muted" style={{ fontSize: 11 }}>
@@ -642,6 +718,18 @@ export function App() {
                 <span className="dot dot-warn" />
                 {bi('本机上网通道未开启', 'Local Proxy Offline')}
               </span>
+            )}
+
+            {hasNewRelease && latestRelease && (
+              <button
+                type="button"
+                className="btn btn-emerald btn-sm"
+                onClick={() => setUpdateModalOpen(true)}
+                title={bi('发现新版本可升级，点击查看更新内容并一键升级', 'New release available — click to upgrade')}
+              >
+                <Rocket size={13} />
+                {bi(`可升级 v${latestRelease.version}`, `Upgrade v${latestRelease.version}`)}
+              </button>
             )}
 
             <button
@@ -1088,7 +1176,7 @@ export function App() {
               masked={privacyMasked}
               onRefreshCatalog={() =>
                 void runAction('catalog', async () => {
-                  const fresh = await reloadCatalog(true)
+                  const fresh = await reloadCatalog(true, true)
                   return bi(
                     `服务商与推广目录已热更新至最新版本${fresh?.version ? ` (${fresh.version})` : ''}`,
                     `Catalog hot-reloaded${fresh?.version ? ` (${fresh.version})` : ''}`,
@@ -1107,11 +1195,33 @@ export function App() {
               state={state}
               bi={bi}
               busy={busy}
+              appVersion={liveAppVersion}
+              latestRelease={latestRelease}
+              hasUpdate={hasNewRelease}
+              onOpenUpdateModal={() => setUpdateModalOpen(true)}
+              onCheckUpdate={() =>
+                void runAction('checkUpdate', async () => {
+                  const fresh = await reloadCatalog(true, true)
+                  const rel = fresh?.latestRelease
+                  if (rel && isNewerSemver(rel.version, liveAppVersion)) {
+                    setUpdateModalOpen(true)
+                    return bi(
+                      `发现新版本 v${rel.version}，已为你打开升级向导`,
+                      `New version v${rel.version} available`,
+                    )
+                  }
+                  return bi(
+                    `已连接官方更新源核验：当前已是最新版本 (v${liveAppVersion})`,
+                    `Verified with official update server: up to date (v${liveAppVersion})`,
+                  )
+                })
+              }
               onSaveSettings={async (patch: {
                 language?: string
                 theme?: string
                 guardEnabled?: boolean
                 guardIntervalSecs?: number
+                sentinelIntervalSecs?: number
                 minimizeToTray?: boolean
                 launchAtLogin?: boolean
                 startMinimized?: boolean
@@ -1243,6 +1353,18 @@ export function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {updateModalOpen && hasNewRelease && latestRelease && (
+        <UpdatePromptModal
+          currentVersion={liveAppVersion}
+          release={latestRelease}
+          lang={lang}
+          bi={bi}
+          onSnooze={handleSnoozeUpdate}
+          onSkipVersion={handleSkipUpdateVersion}
+          onNotify={notify}
+        />
       )}
 
       {toast && <div className={`toast ${toast.kind}`}>{toast.text}</div>}

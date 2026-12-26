@@ -1,18 +1,574 @@
-use std::net::SocketAddr;
+use crate::types::{AuditTarget, BypassSocketLeak, ProcessBypassAudit};
+use chrono::Utc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+/// Well-known local proxy gateway ports belonging to other network tools (Clash, Mihomo, NekoBox, Surge, v2rayN, etc.).
+/// Connecting to one of these (or any dynamic disallowed local port such as another AnchorIP line or OS upstream)
+/// instead of the bound AnchorIP fixed port indicates a bypass or cross-line contamination.
+const KNOWN_OTHER_LOCAL_PROXY_PORTS: &[u16] = &[
+    1080, 1081, 1082, 1083, 2080, 2081, 7890, 7891, 7892, 7893, 7894, 7895, 7896, 7897, 7898,
+    7899, 8080, 8118, 8888, 9090, 10800, 10801, 10808, 10809, 10810, 12334, 20170, 20171, 20172,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SocketRouteClass {
+    ViaExpectedGateway,
+    OtherLocalProxy,
+    DirectPublicBypass,
+    LocalInternalIgnored,
+}
+
+fn is_non_public_ipv4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || (o[0] == 100 && (64..=127).contains(&o[1]))
+}
+
+fn is_non_public_ipv6(v6: Ipv6Addr) -> bool {
+    let seg = v6.segments();
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || (seg[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+        || (seg[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
+}
+
+/// Classifies a single established/connecting remote socket of an audited process.
+pub fn classify_remote_socket(
+    remote_ip: IpAddr,
+    remote_port: u16,
+    expected_port: u16,
+    local_api_port: u16,
+    cdp_port: Option<u16>,
+    disallowed_local_ports: &[u16],
+) -> SocketRouteClass {
+    if remote_port == 0 {
+        return SocketRouteClass::LocalInternalIgnored;
+    }
+    let normalized = match remote_ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        other => other,
+    };
+
+    if normalized.is_loopback() {
+        if expected_port > 0 && remote_port == expected_port {
+            return SocketRouteClass::ViaExpectedGateway;
+        }
+        if remote_port == local_api_port || cdp_port == Some(remote_port) {
+            return SocketRouteClass::LocalInternalIgnored;
+        }
+        if disallowed_local_ports.contains(&remote_port)
+            || KNOWN_OTHER_LOCAL_PROXY_PORTS.contains(&remote_port)
+        {
+            return SocketRouteClass::OtherLocalProxy;
+        }
+        return SocketRouteClass::LocalInternalIgnored;
+    }
+
+    let is_local = match normalized {
+        IpAddr::V4(v4) => is_non_public_ipv4(v4),
+        IpAddr::V6(v6) => is_non_public_ipv6(v6),
+    };
+    if is_local {
+        SocketRouteClass::LocalInternalIgnored
+    } else {
+        SocketRouteClass::DirectPublicBypass
+    }
+}
+
+/// Computes the cycle-safe transitive closure of `root_pids` and all descendant child/grandchild PIDs
+/// (e.g. Chromium's `NetworkService` utility child or commands spawned inside an isolated PowerShell/zsh terminal).
+pub fn collect_descendant_pids(
+    root_pids: &[u32],
+    parent_map: &HashMap<u32, u32>,
+) -> HashSet<u32> {
+    let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (&pid, &ppid) in parent_map {
+        if pid != 0 && ppid != 0 && pid != ppid {
+            children_by_parent.entry(ppid).or_default().push(pid);
+        }
+    }
+
+    let mut visited: HashSet<u32> = HashSet::new();
+    let mut queue: VecDeque<u32> = VecDeque::new();
+    for &root in root_pids {
+        if root != 0 && visited.insert(root) {
+            queue.push_back(root);
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        if let Some(kids) = children_by_parent.get(&cur) {
+            for &kid in kids {
+                if visited.insert(kid) {
+                    queue.push_back(kid);
+                }
+            }
+        }
+    }
+    visited
+}
+
+#[cfg(windows)]
+fn read_os_process_snapshot() -> HashMap<u32, (u32, String)> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut map = HashMap::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return map;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let nul_pos = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = OsString::from_wide(&entry.szExeFile[..nul_pos])
+                    .to_string_lossy()
+                    .into_owned();
+                map.insert(entry.th32ProcessID, (entry.th32ParentProcessID, name));
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    map
+}
+
+#[cfg(not(windows))]
+fn read_os_process_snapshot() -> HashMap<u32, (u32, String)> {
+    let mut map = HashMap::new();
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-eo", "pid=,ppid=,comm="])
+        .output()
+    else {
+        return map;
+    };
+    if !out.status.success() {
+        return map;
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut parts = line.split_whitespace();
+        let Some(pid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(ppid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let comm_raw = parts.collect::<Vec<_>>().join(" ");
+        let name = std::path::Path::new(&comm_raw)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&comm_raw)
+            .to_owned();
+        map.insert(pid, (ppid, name));
+    }
+    map
+}
+
+#[derive(Debug, Clone)]
+struct OsTcpSocket {
+    pid: u32,
+    protocol: &'static str,
+    remote_ip: IpAddr,
+    remote_port: u16,
+}
+
+#[cfg(windows)]
+fn resolve_pid_image_name(pid: u32) -> Option<String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut wide = vec![0u16; 512];
+        let mut len = wide.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, wide.as_mut_ptr(), &mut len);
+        CloseHandle(handle);
+        if ok != 0 && len > 0 {
+            let full = OsString::from_wide(&wide[..len as usize]);
+            std::path::Path::new(&full)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_owned())
+        } else {
+            None
+        }
+    }
+}
+
+/// Checks whether a PID is still alive on the local OS (read-only).
+#[cfg(windows)]
+pub fn is_pid_alive(pid: u32) -> bool {
+    resolve_pid_image_name(pid).is_some()
+}
+
+#[cfg(not(windows))]
+pub fn is_pid_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(windows)]
+fn read_os_active_tcp_sockets() -> Vec<OsTcpSocket> {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCP_STATE_ESTAB, MIB_TCP_STATE_SYN_SENT,
+        MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
+        MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    let mut out = Vec::new();
+
+    // 1. IPv4 TCP table (read-only)
+    let mut size4: u32 = 0;
+    let first4 = unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size4,
+            0,
+            AF_INET as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
+    };
+    if first4 == ERROR_INSUFFICIENT_BUFFER && size4 > 0 {
+        let mut buf = vec![0u8; size4 as usize];
+        let rc = unsafe {
+            GetExtendedTcpTable(
+                buf.as_mut_ptr().cast(),
+                &mut size4,
+                0,
+                AF_INET as u32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        };
+        if rc == NO_ERROR {
+            let table = unsafe { &*(buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>()) };
+            let count = table.dwNumEntries as usize;
+            let rows_ptr = std::ptr::addr_of!(table.table) as *const MIB_TCPROW_OWNER_PID;
+            let rows = unsafe { std::slice::from_raw_parts(rows_ptr, count) };
+            for row in rows {
+                let st = row.dwState as i32;
+                if st != MIB_TCP_STATE_ESTAB && st != MIB_TCP_STATE_SYN_SENT {
+                    continue;
+                }
+                let remote_port = u16::from_be((row.dwRemotePort & 0xFFFF) as u16);
+                let remote_ip = IpAddr::V4(Ipv4Addr::from(row.dwRemoteAddr.to_ne_bytes()));
+                out.push(OsTcpSocket {
+                    pid: row.dwOwningPid,
+                    protocol: "tcp4",
+                    remote_ip,
+                    remote_port,
+                });
+            }
+        }
+    }
+
+    // 2. IPv6 TCP table (read-only) — catches dual-stack IPv6 direct bypasses!
+    let mut size6: u32 = 0;
+    let first6 = unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size6,
+            0,
+            AF_INET6 as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
+    };
+    if first6 == ERROR_INSUFFICIENT_BUFFER && size6 > 0 {
+        let mut buf = vec![0u8; size6 as usize];
+        let rc = unsafe {
+            GetExtendedTcpTable(
+                buf.as_mut_ptr().cast(),
+                &mut size6,
+                0,
+                AF_INET6 as u32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        };
+        if rc == NO_ERROR {
+            let table = unsafe { &*(buf.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>()) };
+            let count = table.dwNumEntries as usize;
+            let rows_ptr = std::ptr::addr_of!(table.table) as *const MIB_TCP6ROW_OWNER_PID;
+            let rows = unsafe { std::slice::from_raw_parts(rows_ptr, count) };
+            for row in rows {
+                let st = row.dwState as i32;
+                if st != MIB_TCP_STATE_ESTAB && st != MIB_TCP_STATE_SYN_SENT {
+                    continue;
+                }
+                let remote_port = u16::from_be((row.dwRemotePort & 0xFFFF) as u16);
+                let remote_ip = IpAddr::V6(Ipv6Addr::from(row.ucRemoteAddr));
+                out.push(OsTcpSocket {
+                    pid: row.dwOwningPid,
+                    protocol: "tcp6",
+                    remote_ip,
+                    remote_port,
+                });
+            }
+        }
+    }
+
+    out
+}
+
+#[cfg(not(windows))]
+fn read_os_active_tcp_sockets() -> Vec<OsTcpSocket> {
+    let Ok(output) = std::process::Command::new("lsof")
+        .args(["-nP", "-i", "TCP", "-s", "TCP:ESTABLISHED", "-F", "pcn"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut out = Vec::new();
+    let mut cur_pid: u32 = 0;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix('p') {
+            cur_pid = rest.trim().parse().unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix('n')
+            && cur_pid > 0
+            && let Some((_, right)) = rest.split_once("->")
+        {
+            let right_clean = right.trim();
+            if let Ok(addr) = right_clean.parse::<SocketAddr>() {
+                out.push(OsTcpSocket {
+                    pid: cur_pid,
+                    protocol: if addr.is_ipv6() { "tcp6" } else { "tcp4" },
+                    remote_ip: addr.ip(),
+                    remote_port: addr.port(),
+                });
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn resolve_pid_image_name(pid: u32) -> Option<String> {
+    let out = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if s.is_empty() {
+        None
+    } else {
+        std::path::Path::new(&s)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_owned)
+            .or(Some(s))
+    }
+}
+
+/// Strictly read-only OS socket audit: verifies whether tracked workspaces and bound desktop apps
+/// route 100% of their active sockets through their assigned AnchorIP fixed port (`127.0.0.1:<port>`)
+/// or leak directly to public IPs / other local proxy gateways.
+pub fn audit_processes_for_bypasses(
+    targets: &[AuditTarget],
+    local_api_port: u16,
+) -> Vec<ProcessBypassAudit> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let now = Utc::now();
+    let proc_snap = read_os_process_snapshot();
+    let parent_map: HashMap<u32, u32> = proc_snap
+        .iter()
+        .map(|(&pid, &(ppid, _))| (pid, ppid))
+        .collect();
+    let sockets = read_os_active_tcp_sockets();
+
+    let mut pid_names: HashMap<u32, String> = proc_snap
+        .into_iter()
+        .map(|(pid, (_, name))| (pid, name))
+        .collect();
+    for s in &sockets {
+        if !pid_names.contains_key(&s.pid)
+            && let Some(name) = resolve_pid_image_name(s.pid)
+        {
+            pid_names.insert(s.pid, name);
+        }
+    }
+
+    let mut results = Vec::new();
+    for t in targets {
+        let mut seed_pids: Vec<u32> = Vec::new();
+        if let Some(pid) = t.pid {
+            if pid_names.contains_key(&pid) || resolve_pid_image_name(pid).is_some() {
+                seed_pids.push(pid);
+            }
+        } else if let Some(want_name) = t
+            .process_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let want_low = want_name.to_ascii_lowercase();
+            let want_stem = want_low.strip_suffix(".exe").unwrap_or(&want_low);
+            for (&pid, name) in &pid_names {
+                let low = name.to_ascii_lowercase();
+                let stem = low.strip_suffix(".exe").unwrap_or(&low);
+                if low == want_low || stem == want_stem {
+                    seed_pids.push(pid);
+                }
+            }
+        }
+
+        if seed_pids.is_empty() {
+            continue;
+        }
+
+        // Expand root PID(s) to full descendant process tree (catches Chrome NetworkService & terminal child CLIs!)
+        let tree_pids = collect_descendant_pids(&seed_pids, &parent_map);
+        let mut matched_pids: Vec<(u32, String)> = tree_pids
+            .into_iter()
+            .map(|pid| {
+                let name = pid_names
+                    .get(&pid)
+                    .cloned()
+                    .or_else(|| resolve_pid_image_name(pid))
+                    .unwrap_or_else(|| format!("pid:{pid}"));
+                (pid, name)
+            })
+            .collect();
+        matched_pids.sort_by_key(|(pid, _)| *pid);
+
+        let root_pid = t.pid.unwrap_or(matched_pids[0].0);
+        let mut primary_pid = root_pid;
+        let mut primary_name = pid_names
+            .get(&root_pid)
+            .cloned()
+            .unwrap_or_else(|| matched_pids[0].1.clone());
+
+        let mut via_gateway_count = 0usize;
+        let mut total_leak_count = 0usize;
+        let mut leaks = Vec::new();
+
+        for (pid, name) in &matched_pids {
+            let mut pid_hits = 0usize;
+            for sock in sockets.iter().filter(|s| s.pid == *pid) {
+                match classify_remote_socket(
+                    sock.remote_ip,
+                    sock.remote_port,
+                    t.expected_port,
+                    local_api_port,
+                    t.cdp_port,
+                    &t.disallowed_local_ports,
+                ) {
+                    SocketRouteClass::ViaExpectedGateway => {
+                        via_gateway_count += 1;
+                        pid_hits += 1;
+                    }
+                    SocketRouteClass::OtherLocalProxy => {
+                        total_leak_count += 1;
+                        if leaks.len() < 12 {
+                            leaks.push(BypassSocketLeak {
+                                protocol: sock.protocol.to_owned(),
+                                remote_addr: sock.remote_ip.to_string(),
+                                remote_port: sock.remote_port,
+                                kind: "other_local_proxy".to_owned(),
+                            });
+                        }
+                    }
+                    SocketRouteClass::DirectPublicBypass => {
+                        total_leak_count += 1;
+                        if leaks.len() < 12 {
+                            leaks.push(BypassSocketLeak {
+                                protocol: sock.protocol.to_owned(),
+                                remote_addr: sock.remote_ip.to_string(),
+                                remote_port: sock.remote_port,
+                                kind: "direct_public".to_owned(),
+                            });
+                        }
+                    }
+                    SocketRouteClass::LocalInternalIgnored => {}
+                }
+            }
+            if pid_hits > 0 {
+                primary_pid = *pid;
+                primary_name = name.clone();
+            }
+        }
+
+        let direct_bypass_count = total_leak_count;
+        let status = if direct_bypass_count > 0 {
+            "bypass_detected"
+        } else if via_gateway_count > 0 {
+            "verified_zero_bypass"
+        } else {
+            "idle_no_sockets"
+        };
+
+        results.push(ProcessBypassAudit {
+            target_id: t.target_id.clone(),
+            label: t.label.clone(),
+            source: t.source.clone(),
+            pid: primary_pid,
+            matched_pids: matched_pids.iter().map(|(p, _)| *p).collect(),
+            process_name: primary_name,
+            line_id: t.line_id.clone(),
+            line_name: t.line_name.clone(),
+            expected_port: t.expected_port,
+            via_gateway_count,
+            direct_bypass_count,
+            leaks,
+            status: status.to_owned(),
+            audited_at: now,
+        });
+    }
+
+    results
+}
 
 /// Best-effort lookup of the local process (PID + image name) owning a loopback client socket.
 #[cfg(windows)]
 pub fn lookup_local_process(peer_addr: SocketAddr, local_port: u16) -> (Option<u32>, Option<String>) {
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
     };
     use windows_sys::Win32::Networking::WinSock::AF_INET;
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-    };
 
     let SocketAddr::V4(peer_v4) = peer_addr else {
         return (None, None);
@@ -69,31 +625,104 @@ pub fn lookup_local_process(peer_addr: SocketAddr, local_port: u16) -> (Option<u
         return (None, None);
     };
 
-    let name = unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            None
-        } else {
-            let mut wide = vec![0u16; 512];
-            let mut len = wide.len() as u32;
-            let ok = QueryFullProcessImageNameW(handle, 0, wide.as_mut_ptr(), &mut len);
-            CloseHandle(handle);
-            if ok != 0 && len > 0 {
-                let full = OsString::from_wide(&wide[..len as usize]);
-                std::path::Path::new(&full)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|s| s.to_owned())
-            } else {
-                None
-            }
-        }
-    };
-
-    (Some(pid), name)
+    (Some(pid), resolve_pid_image_name(pid))
 }
 
 #[cfg(not(windows))]
 pub fn lookup_local_process(_peer_addr: SocketAddr, _local_port: u16) -> (Option<u32>, Option<String>) {
     (None, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn socket_bypass_classifier_distinguishes_gateway_other_proxy_and_public_leaks() {
+        let lo4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let lo6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let mapped_lo = IpAddr::V6("::ffff:127.0.0.1".parse().unwrap());
+
+        // Expected fixed gateway port -> verified!
+        assert_eq!(
+            classify_remote_socket(lo4, 18101, 18101, 18199, Some(9222), &[18102, 23456]),
+            SocketRouteClass::ViaExpectedGateway
+        );
+        assert_eq!(
+            classify_remote_socket(lo6, 18101, 18101, 18199, None, &[]),
+            SocketRouteClass::ViaExpectedGateway
+        );
+        assert_eq!(
+            classify_remote_socket(mapped_lo, 18101, 18101, 18199, None, &[]),
+            SocketRouteClass::ViaExpectedGateway
+        );
+
+        // Connecting to Clash Verge (:7897), v2rayN (:10808), ANOTHER AnchorIP line (:18102),
+        // or a custom detected OS upstream (:23456) instead of :18101 -> bypass!
+        assert_eq!(
+            classify_remote_socket(lo4, 7897, 18101, 18199, None, &[]),
+            SocketRouteClass::OtherLocalProxy
+        );
+        assert_eq!(
+            classify_remote_socket(lo4, 10808, 18101, 18199, None, &[]),
+            SocketRouteClass::OtherLocalProxy
+        );
+        assert_eq!(
+            classify_remote_socket(lo4, 18102, 18101, 18199, None, &[18102, 23456]),
+            SocketRouteClass::OtherLocalProxy
+        );
+        assert_eq!(
+            classify_remote_socket(lo4, 23456, 18101, 18199, None, &[18102, 23456]),
+            SocketRouteClass::OtherLocalProxy
+        );
+
+        // Direct public IPv4 or IPv6 connection -> public leak!
+        assert_eq!(
+            classify_remote_socket("160.79.104.21".parse().unwrap(), 443, 18101, 18199, None, &[]),
+            SocketRouteClass::DirectPublicBypass
+        );
+        assert_eq!(
+            classify_remote_socket("2606:4700:4700::1111".parse().unwrap(), 443, 18101, 18199, None, &[]),
+            SocketRouteClass::DirectPublicBypass
+        );
+
+        // Local API, CDP, RFC1918 LAN -> ignored cleanly
+        assert_eq!(
+            classify_remote_socket(lo4, 18199, 18101, 18199, Some(9222), &[18102]),
+            SocketRouteClass::LocalInternalIgnored
+        );
+        assert_eq!(
+            classify_remote_socket(lo4, 9222, 18101, 18199, Some(9222), &[18102]),
+            SocketRouteClass::LocalInternalIgnored
+        );
+        assert_eq!(
+            classify_remote_socket("192.168.1.5".parse().unwrap(), 445, 18101, 18199, None, &[]),
+            SocketRouteClass::LocalInternalIgnored
+        );
+    }
+
+    #[test]
+    fn descendant_pid_closure_includes_browser_network_service_and_terminal_children_without_cycles() {
+        let mut parents = HashMap::new();
+        // Browser root 1000 -> GPU 1001, NetworkService 1002 -> helper 1003
+        parents.insert(1000, 400);
+        parents.insert(1001, 1000);
+        parents.insert(1002, 1000);
+        parents.insert(1003, 1002);
+        // Unrelated process 2000
+        parents.insert(2000, 400);
+        // Degenerate recycled PID cycle 3000 <-> 3001
+        parents.insert(3000, 3001);
+        parents.insert(3001, 3000);
+
+        let tree = collect_descendant_pids(&[1000], &parents);
+        assert!(tree.contains(&1000));
+        assert!(tree.contains(&1001));
+        assert!(tree.contains(&1002));
+        assert!(tree.contains(&1003));
+        assert!(!tree.contains(&2000));
+
+        let cycle_tree = collect_descendant_pids(&[3000], &parents);
+        assert_eq!(cycle_tree.len(), 2);
+    }
 }

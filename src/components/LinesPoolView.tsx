@@ -92,7 +92,9 @@ export function LinesPoolView({
   focusLineId?: string | null
   onConsumeFocusLine?: () => void
   onUpsertLine: (line: FixedLineConfig) => Promise<void>
-  onCreateAndProbeLine: (line: FixedLineConfig) => Promise<FixedLineConfig | null>
+  onCreateAndProbeLine: (
+    line: FixedLineConfig,
+  ) => Promise<{ line: FixedLineConfig; report: ProbeReport | null } | null>
   onReplaceLineExit: (params: {
     lineId: string
     rawProxy?: string | null
@@ -537,8 +539,8 @@ export function LinesPoolView({
 
   const handleSaveAdhocToPool = async () => {
     const parsed = parseQuickProxy(adhocInput)
-    if (!parsed || !adhocReport?.ok) return
-    const saved = await onCreateAndProbeLine({
+    if (!parsed || !adhocReport?.ok || adhocReport.rotationDetected) return
+    const res = await onCreateAndProbeLine({
       id: '',
       name:
         parsed.label ||
@@ -567,12 +569,12 @@ export function LinesPoolView({
       monthlyCostUsd: null,
       note: '',
     })
-    if (saved) {
+    if (res?.line) {
       setAdhocOpen(false)
       setAdhocInput('')
       setAdhocReport(null)
       setAdhocSites(undefined)
-      setExpandedLineId(saved.id)
+      setExpandedLineId(res.line.id)
     }
   }
 
@@ -678,8 +680,8 @@ export function LinesPoolView({
     if (editingLine) {
       await onUpsertLine(payload)
     } else {
-      const saved = await onCreateAndProbeLine(payload)
-      if (saved) setExpandedLineId(saved.id)
+      const res = await onCreateAndProbeLine(payload)
+      if (res?.line) setExpandedLineId(res.line.id)
     }
   }
 
@@ -935,36 +937,91 @@ export function LinesPoolView({
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 {adhocReport.ok ? (
                   <>
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 10,
-                        flexWrap: 'wrap',
-                        background: 'var(--gh-success-tint)',
-                        border: '1px solid var(--gh-success-border)',
-                        borderRadius: 8,
-                        padding: '8px 12px',
-                      }}
-                    >
-                      <span style={{ fontWeight: 600, color: 'var(--gh-success-fg)', fontSize: 12.5 }}>
-                        <CheckCircle2 size={14} style={{ verticalAlign: -2, marginRight: 6 }} />
-                        {bi(
-                          `验收通过！实测出口 ${maskIpDisplay(adhocReport.exitIp, masked)}（${adhocReport.grade} · ${adhocReport.score}分），可直接一键存入专线池`,
-                          `Verified ${maskIpDisplay(adhocReport.exitIp, masked)} (${adhocReport.grade}) — save directly to pool`,
-                        )}
-                      </span>
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        disabled={busy !== null}
-                        onClick={() => void handleSaveAdhocToPool()}
+                    {adhocReport.rotationDetected ? (
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 10,
+                          flexWrap: 'wrap',
+                          background: 'var(--gh-danger-bg)',
+                          border: '1px solid var(--gh-danger-border)',
+                          borderRadius: 8,
+                          padding: '8px 12px',
+                        }}
                       >
-                        <Plus size={12} />
-                        {bi('验收满意 · 一键存入并锁定此 IP', 'Save & Lock This IP')}
-                      </button>
-                    </div>
+                        <span style={{ fontWeight: 600, color: 'var(--gh-danger-fg)', fontSize: 12.5 }}>
+                          <AlertTriangle size={14} style={{ verticalAlign: -2, marginRight: 6 }} />
+                          {bi(
+                            `验收未通过：多源/双建连检出多个出口（${(adhocReport.witnessIps ?? []).map((x) => maskIpDisplay(x, masked)).join(' / ')}），属伪静态动态轮换代理，严禁用于固定 IP 业务！可点下方「售后举证图」保存证据找商家换货。`,
+                            `Failed Acceptance: Multiple exit IPs detected (${(adhocReport.witnessIps ?? []).map((x) => maskIpDisplay(x, masked)).join(' / ')}) — rotating proxy! Export Refund Evidence below.`,
+                          )}
+                        </span>
+                      </div>
+                    ) : adhocReport.grade === 'C' || adhocReport.grade === 'D' ? (
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 10,
+                          flexWrap: 'wrap',
+                          background: 'var(--gh-warn-bg)',
+                          border: '1px solid var(--gh-warn-border)',
+                          borderRadius: 8,
+                          padding: '8px 12px',
+                        }}
+                      >
+                        <span style={{ fontWeight: 600, color: 'var(--gh-warn-fg)', fontSize: 12.5 }}>
+                          <AlertTriangle size={14} style={{ verticalAlign: -2, marginRight: 6 }} />
+                          {bi(
+                            `风险预警：出口 ${maskIpDisplay(adhocReport.exitIp, masked)} 评为 ${adhocReport.grade}（${adhocReport.score}分 · 检出机房或风控标记），高敏账号建议点下方「售后举证图」找商家更换原生住宅 IP`,
+                            `Risk Warning: ${maskIpDisplay(adhocReport.exitIp, masked)} graded ${adhocReport.grade} (${adhocReport.score}pt — datacenter/risk flags). Consider requesting a replacement.`,
+                          )}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={busy !== null}
+                          onClick={() => void handleSaveAdhocToPool()}
+                        >
+                          <Plus size={12} />
+                          {bi('知晓风险 · 仍存入并锁定', 'Save Anyway')}
+                        </button>
+                      </div>
+                    ) : (
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 10,
+                          flexWrap: 'wrap',
+                          background: 'var(--gh-success-tint)',
+                          border: '1px solid var(--gh-success-border)',
+                          borderRadius: 8,
+                          padding: '8px 12px',
+                        }}
+                      >
+                        <span style={{ fontWeight: 600, color: 'var(--gh-success-fg)', fontSize: 12.5 }}>
+                          <CheckCircle2 size={14} style={{ verticalAlign: -2, marginRight: 6 }} />
+                          {bi(
+                            `验收通过！实测静态出口 ${maskIpDisplay(adhocReport.exitIp, masked)}（${adhocReport.grade} · ${adhocReport.score}分），多源一致零轮换，可直接存入专线池`,
+                            `Verified static ${maskIpDisplay(adhocReport.exitIp, masked)} (${adhocReport.grade}) — zero rotation, ready to save`,
+                          )}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          disabled={busy !== null}
+                          onClick={() => void handleSaveAdhocToPool()}
+                        >
+                          <Plus size={12} />
+                          {bi('验收满意 · 一键存入并锁定此 IP', 'Save & Lock This IP')}
+                        </button>
+                      </div>
+                    )}
                     <PurityScorecard
                       report={adhocReport}
                       lineName={bi('新购 IP 验收样本', 'Acceptance Sample')}
@@ -1087,6 +1144,7 @@ export function LinesPoolView({
                 const pacCount = bound?.pacDomains.length ?? 0
                 const pausedByLock = snap?.gateState === 'pausedByLock'
                 const pausedManual = snap?.gateState === 'pausedManual'
+                const verifying = snap?.gateState === 'verifying'
                 const isSelected = expandedLine?.id === line.id
 
                 const usedBytes =
@@ -1108,11 +1166,13 @@ export function LinesPoolView({
                           className={`dot ${
                             pausedByLock
                               ? 'dot-danger'
-                              : probe?.ok
-                                ? 'dot-ok'
-                                : probe
-                                  ? 'dot-warn'
-                                  : 'dot-blue'
+                              : verifying || pausedManual
+                                ? 'dot-warn'
+                                : probe?.ok
+                                  ? 'dot-ok'
+                                  : probe
+                                    ? 'dot-warn'
+                                    : 'dot-blue'
                           }`}
                         />
                         <strong style={{ fontSize: 13.5, color: 'var(--gh-fg)' }}>{line.name}</strong>
@@ -1147,6 +1207,9 @@ export function LinesPoolView({
                           </span>
                         )}
                         {line.lanShare && <span className="pill pill-info">LAN</span>}
+                        {verifying && (
+                          <span className="pill pill-warn">{bi('零真空复核中', 'Verifying')}</span>
+                        )}
                         {pausedManual && <span className="pill pill-warn">{bi('已暂停', 'Paused')}</span>}
                         {!line.enabled && <span className="pill">{bi('已禁用', 'Disabled')}</span>}
                       </div>
@@ -1964,7 +2027,9 @@ export function LinesPoolView({
                 ? bi('已防漂移熔断（请点确认恢复）', 'Drift-Locked (Confirm First)')
                 : menuLineSnap?.gateState === 'pausedManual'
                   ? bi('恢复此通道转发', 'Resume Forwarding')
-                  : bi('手动暂停此通道', 'Pause Forwarding')}
+                  : menuLineSnap?.gateState === 'verifying'
+                    ? bi('复核中 · 点击改为手动暂停', 'Verifying · Pause Forwarding')
+                    : bi('手动暂停此通道', 'Pause Forwarding')}
             </span>
           </button>
           <div className="action-menu-sep" />

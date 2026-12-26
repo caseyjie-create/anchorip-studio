@@ -201,6 +201,8 @@ pub struct StudioConfig {
     pub guard_enabled: bool,
     #[serde(default = "default_guard_interval")]
     pub guard_interval_secs: u64,
+    #[serde(default = "default_sentinel_interval")]
+    pub sentinel_interval_secs: u64,
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
     #[serde(default = "default_true")]
@@ -245,6 +247,7 @@ impl Default for StudioConfig {
             theme: default_theme(),
             guard_enabled: true,
             guard_interval_secs: default_guard_interval(),
+            sentinel_interval_secs: default_sentinel_interval(),
             minimize_to_tray: true,
             launch_at_login: true,
             start_minimized: false,
@@ -302,6 +305,14 @@ pub struct ProbeReport {
     pub exit_ip: Option<String>,
     pub secondary_ip: Option<String>,
     pub dual_source_match: bool,
+    #[serde(default)]
+    pub witness_count: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub witness_ips: Vec<String>,
+    #[serde(default)]
+    pub rotation_detected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sentinel_checked_at: Option<DateTime<Utc>>,
     pub latency_ms: Option<u64>,
     pub country: Option<String>,
     pub country_code: Option<String>,
@@ -390,6 +401,21 @@ pub struct WorkspaceRuntimeInfo {
     pub effective_timezone: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_lang: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_pid: Option<u32>,
+    #[serde(default)]
+    pub gateway_hits: usize,
+    #[serde(default)]
+    pub bypass_leaks: usize,
+    #[serde(default = "default_receipt_state")]
+    pub receipt_state: String,
+}
+
+fn default_receipt_state() -> String {
+    "not_running".to_owned()
+}
+fn default_sentinel_interval() -> u64 {
+    30
 }
 
 fn default_true() -> bool {

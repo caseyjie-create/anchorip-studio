@@ -83,7 +83,10 @@ fn ipv4_cidr_to_pac_expr(target: &str) -> Option<String> {
     };
     let net_ip = Ipv4Addr::from(u32::from(ip) & mask_u32);
     let mask_ip = Ipv4Addr::from(mask_u32);
-    Some(format!("isInNet(host, '{net_ip}', '{mask_ip}')"))
+    // Guard `isInNet` with a literal IPv4 regex so Chrome PAC never triggers local OS DNS queries on domain hosts.
+    Some(format!(
+        "(/^\\d+\\.\\d+\\.\\d+\\.\\d+$/.test(host) && isInNet(host, '{net_ip}', '{mask_ip}'))"
+    ))
 }
 
 fn pac_condition_for_rule(target: &str) -> String {
@@ -138,10 +141,14 @@ pub fn render_pac_script(config: &StudioConfig) -> String {
             bypass_set.insert(clean);
         }
     }
-    for target in bypass_set {
-        let cond = pac_condition_for_rule(&target);
+    for target in &bypass_set {
+        let cond = pac_condition_for_rule(target);
         rules_js.push(format!("  if ({cond}) return 'DIRECT';"));
     }
+
+    let mut has_ipwho_rule = bypass_set.contains("ipwho.is");
+    let mut primary_active_pac_port: Option<u16> = None;
+    let mut fallback_enabled_pac_port: Option<u16> = None;
 
     for rule in &config.pac_rules {
         if !rule.enabled {
@@ -151,17 +158,52 @@ pub fn render_pac_script(config: &StudioConfig) -> String {
         if target.is_empty() {
             continue;
         }
-        let target_port = config
-            .lines
-            .iter()
-            .find(|l| l.id == rule.line_id)
+        if target == "ipwho.is" {
+            has_ipwho_rule = true;
+        }
+        let matched_line = config.lines.iter().find(|l| l.id == rule.line_id);
+        let target_port = matched_line
             .map(|l| l.local_port)
             .filter(|&p| p > 0)
             .unwrap_or(9);
+        if let Some(l) = matched_line.filter(|l| l.enabled && l.local_port > 0) {
+            if !l.manual_paused && primary_active_pac_port.is_none() {
+                primary_active_pac_port = Some(target_port);
+            } else if fallback_enabled_pac_port.is_none() {
+                fallback_enabled_pac_port = Some(target_port);
+            }
+        }
         let cond = pac_condition_for_rule(&target);
         rules_js.push(format!(
             "  if ({cond}) return 'PROXY 127.0.0.1:{target_port}';"
         ));
+    }
+
+    // Route `ipwho.is` through an active non-paused PAC line as a dedicated in-browser PAC witness
+    // while leaving `api.ipify.org` untouched (`DIRECT`), allowing `127.0.0.1:18199/verify` to prove
+    // both PAC split-tunnel browsers and full-isolation `--proxy-server` browsers accurately.
+    if !has_ipwho_rule {
+        let witness_port = primary_active_pac_port
+            .or_else(|| {
+                config
+                    .lines
+                    .iter()
+                    .find(|l| l.enabled && !l.manual_paused && l.local_port > 0)
+                    .map(|l| l.local_port)
+            })
+            .or(fallback_enabled_pac_port)
+            .or_else(|| {
+                config
+                    .lines
+                    .iter()
+                    .find(|l| l.enabled && l.local_port > 0)
+                    .map(|l| l.local_port)
+            });
+        if let Some(port) = witness_port {
+            rules_js.push(format!(
+                "  if (host === 'ipwho.is') return 'PROXY 127.0.0.1:{port}';"
+            ));
+        }
     }
 
     format!(
@@ -716,6 +758,9 @@ pub(crate) fn match_observed_browser_ip(
     observed_ip: &str,
     expected_port: u16,
 ) -> serde_json::Value {
+    use crate::model::ProtectionMode;
+    use anchor_gateway::LineGateState;
+
     let clean_ip = observed_ip.trim();
     if clean_ip.is_empty() {
         return serde_json::json!({
@@ -728,47 +773,120 @@ pub(crate) fn match_observed_browser_ip(
     let cfg = state.config.read().clone();
     let probes = state.probes.read().clone();
     let snapshots = state.gateway.snapshots();
+    let cutoff_30s = Utc::now() - chrono::Duration::seconds(30);
+    let recent_conns = state.gateway.recent_connections(80);
 
     // Prefer exact port match first if `expected_port > 0`, otherwise match any active line whose
-    // verified exit_ip, locked_ip, or static host matches the browser's self-observed public IP.
+    // verified, non-drifted exit IP matches the browser's self-observed public IP.
     let mut candidates: Vec<&FixedLineConfig> = cfg.lines.iter().collect();
     if expected_port > 0 {
         candidates.sort_by_key(|l| if l.local_port == expected_port { 0 } else { 1 });
     }
 
+    let mut inactive_hint: Option<serde_json::Value> = None;
+
     for line in candidates {
         let probe = probes.get(&line.id);
-        let probe_ip = probe.and_then(|p| p.exit_ip.as_deref()).unwrap_or("");
-        let locked_ip = line.locked_ip.as_deref().unwrap_or("");
-        let host_ip = line.exit.host.as_str();
+        let snap = snapshots.iter().find(|s| s.line_id == line.id);
+        let is_live_active = line.enabled
+            && snap.is_some_and(|s| s.listening && s.gate_state == LineGateState::Active);
 
-        if (!probe_ip.is_empty() && probe_ip.eq_ignore_ascii_case(clean_ip))
-            || (!locked_ip.is_empty() && locked_ip.eq_ignore_ascii_case(clean_ip))
-            || host_ip.eq_ignore_ascii_case(clean_ip)
-        {
-            let snap = snapshots.iter().find(|s| s.line_id == line.id);
-            let port_matches_expected = expected_port == 0 || line.local_port == expected_port;
-            return serde_json::json!({
-                "matched": true,
-                "portMatchesExpected": port_matches_expected,
-                "expectedPort": expected_port,
-                "lineName": line.name,
-                "localPort": line.local_port,
-                "protectionMode": line.protection_mode,
-                "gateState": snap.map(|s| format!("{:?}", s.gate_state)).unwrap_or_else(|| "Active".to_owned()),
-                "countryCode": probe.and_then(|p| p.country_code.clone()).or_else(|| line.locked_country_code.clone()),
-                "city": probe.and_then(|p| p.city.clone()),
-                "expectedTimezone": probe.and_then(|p| p.timezone.clone()),
-                "grade": probe.map(|p| p.grade.clone()),
-                "score": probe.map(|p| p.score),
-            });
+        let locked_ip = line
+            .locked_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let verified_probe_ip = probe
+            .filter(|p| p.ok && !p.lock_triggered && !p.rotation_detected)
+            .and_then(|p| p.exit_ip.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let static_host_ip = line
+            .exit
+            .host
+            .trim()
+            .parse::<IpAddr>()
+            .ok()
+            .map(|_| line.exit.host.trim());
+
+        let ip_matches_trusted_baseline = match line.protection_mode {
+            ProtectionMode::ExactIpLock => match locked_ip {
+                Some(locked) => {
+                    locked.eq_ignore_ascii_case(clean_ip)
+                        && probe.is_none_or(|p| !p.lock_triggered && !p.rotation_detected)
+                }
+                None => verified_probe_ip.is_some_and(|vip| vip.eq_ignore_ascii_case(clean_ip)),
+            },
+            ProtectionMode::RegionLock | ProtectionMode::AlertOnly => {
+                if let Some(vip) = verified_probe_ip {
+                    vip.eq_ignore_ascii_case(clean_ip)
+                } else if let Some(locked) = locked_ip {
+                    locked.eq_ignore_ascii_case(clean_ip)
+                } else {
+                    static_host_ip.is_some_and(|hip| hip.eq_ignore_ascii_case(clean_ip))
+                }
+            }
+        };
+
+        let raw_any_ip_match = probe
+            .and_then(|p| p.exit_ip.as_deref())
+            .is_some_and(|ip| ip.eq_ignore_ascii_case(clean_ip))
+            || locked_ip.is_some_and(|ip| ip.eq_ignore_ascii_case(clean_ip))
+            || static_host_ip.is_some_and(|ip| ip.eq_ignore_ascii_case(clean_ip));
+
+        if !is_live_active || !ip_matches_trusted_baseline {
+            if raw_any_ip_match && inactive_hint.is_none() {
+                inactive_hint = Some(serde_json::json!({
+                    "lineName": line.name,
+                    "localPort": line.local_port,
+                    "enabled": line.enabled,
+                    "gateState": snap.map(|s| format!("{:?}", s.gate_state)).unwrap_or_else(|| "Stopped".to_owned()),
+                }));
+            }
+            continue;
         }
+
+        let recent_verify_hit = recent_conns.iter().any(|c| {
+            c.line_id == line.id
+                && c.started_at >= cutoff_30s
+                && c.inbound_protocol != "blocked"
+                && (c.target_host.eq_ignore_ascii_case("ipwho.is")
+                    || c.target_host.eq_ignore_ascii_case("api.ipify.org"))
+        });
+
+        let port_matches_expected = expected_port == 0 || line.local_port == expected_port;
+        let expected_line_healthy = expected_port == 0
+            || cfg.lines.iter().any(|el| {
+                el.local_port == expected_port
+                    && el.enabled
+                    && snapshots.iter().any(|s| {
+                        s.line_id == el.id && s.listening && s.gate_state == LineGateState::Active
+                    })
+            });
+
+        return serde_json::json!({
+            "matched": true,
+            "portMatchesExpected": port_matches_expected,
+            "expectedPort": expected_port,
+            "expectedLineHealthy": expected_line_healthy,
+            "recentVerifyHit": recent_verify_hit,
+            "lineName": line.name,
+            "localPort": line.local_port,
+            "protectionMode": line.protection_mode,
+            "gateState": "Active",
+            "countryCode": probe.and_then(|p| p.country_code.clone()).or_else(|| line.locked_country_code.clone()),
+            "city": probe.and_then(|p| p.city.clone()),
+            "expectedTimezone": probe.and_then(|p| p.timezone.clone()),
+            "grade": probe.map(|p| p.grade.clone()),
+            "score": probe.map(|p| p.score),
+        });
     }
 
     serde_json::json!({
         "matched": false,
         "expectedPort": expected_port,
         "configuredLines": cfg.lines.len(),
+        "inactiveLineHint": inactive_hint,
     })
 }
 
@@ -875,25 +993,40 @@ fn render_browser_verify_html(expected_port: u16) -> String {
     const $ = (id) => document.getElementById(id);
 
     async function fetchBrowserPublicIp() {{
-      try {{
-        const r = await fetch('https://ipwho.is/', {{ cache: 'no-store' }});
-        if (r.ok) {{
-          const d = await r.json();
-          if (d && d.ip) {{
-            return {{
-              ip: d.ip,
-              countryCode: d.country_code || '',
-              country: d.country || '',
-              city: d.city || '',
-              isp: (d.connection && (d.connection.isp || d.connection.org)) || '',
-              timezone: (d.timezone && d.timezone.id) || '',
-            }};
-          }}
-        }}
-      }} catch (_) {{}}
-      const r2 = await fetch('https://api.ipify.org?format=json', {{ cache: 'no-store' }});
-      const d2 = await r2.json();
-      return {{ ip: d2.ip, countryCode: '', country: '', city: '', isp: '', timezone: '' }};
+      const [whoRes, ipifyRes] = await Promise.allSettled([
+        fetch('https://ipwho.is/', {{ cache: 'no-store' }}).then((r) => (r.ok ? r.json() : null)),
+        fetch('https://api.ipify.org?format=json', {{ cache: 'no-store' }}).then((r) => (r.ok ? r.json() : null)),
+      ]);
+      const who = whoRes.status === 'fulfilled' && whoRes.value && whoRes.value.ip ? whoRes.value : null;
+      const ipifyIp =
+        ipifyRes.status === 'fulfilled' && ipifyRes.value && ipifyRes.value.ip
+          ? String(ipifyRes.value.ip).trim()
+          : '';
+      if (who) {{
+        return {{
+          ip: String(who.ip).trim(),
+          directWitnessIp: ipifyIp,
+          isPacSplitMode: Boolean(ipifyIp && ipifyIp !== String(who.ip).trim()),
+          countryCode: who.country_code || '',
+          country: who.country || '',
+          city: who.city || '',
+          isp: (who.connection && (who.connection.isp || who.connection.org)) || '',
+          timezone: (who.timezone && who.timezone.id) || '',
+        }};
+      }}
+      if (ipifyIp) {{
+        return {{
+          ip: ipifyIp,
+          directWitnessIp: ipifyIp,
+          isPacSplitMode: false,
+          countryCode: '',
+          country: '',
+          city: '',
+          isp: '',
+          timezone: '',
+        }};
+      }}
+      throw new Error('探测源连接被阻断或超时');
     }}
 
     async function checkWebRtc(observedExitIp) {{
@@ -961,24 +1094,42 @@ fn render_browser_verify_html(expected_port: u16) -> String {
 
         if (verifyResp.matched) {{
           $('matched-line').textContent = verifyResp.lineName + ' (:' + verifyResp.localPort + ')';
+          const modeLabel = pub.isPacSplitMode ? 'PAC 按域名分流模式' : '全局隔离代理模式';
+          const hitLabel = verifyResp.recentVerifyHit ? ' · 网关已记录命中' : '';
           $('matched-lock').textContent =
-            (verifyResp.grade ? '纯净度 ' + verifyResp.grade + ' · ' : '') +
-            '防漂移状态: ' + verifyResp.gateState;
+            modeLabel + hitLabel + (verifyResp.grade ? ' · 纯净度 ' + verifyResp.grade : '');
           if (verifyResp.portMatchesExpected) {{
             banner.className = 'banner ok';
-            $('verdict-title').textContent = '✅ 走对 IP 了！当前浏览器正精准通过「' + verifyResp.lineName + ' (:' + verifyResp.localPort + ')」出网';
-            $('verdict-desc').textContent = '远端网站看到的公网 IP 为 ' + pub.ip + '，与你锁定的 AnchorIP 固定住宅专线完全一致，可放心登录业务账号。';
+            $('verdict-title').textContent = pub.isPacSplitMode
+              ? '✅ PAC 智能分流已生效！受保护网站正精准通过「' + verifyResp.lineName + ' (:' + verifyResp.localPort + ')」出网'
+              : '✅ 全局隔离代理已生效！当前浏览器 100% 强制通过「' + verifyResp.lineName + ' (:' + verifyResp.localPort + ')」出网';
+            $('verdict-desc').textContent = pub.isPacSplitMode
+              ? '代理见证公网 IP 为 ' + pub.ip + '（与锁定的 AnchorIP 固定专线一致），未勾选的日常网站保持原网络直连不耗流量。'
+              : '所有网页看到的公网 IP 均为 ' + pub.ip + '，与你锁定的 AnchorIP 固定住宅专线完全一致，可放心登录高敏业务账号。';
+          }} else if (pub.isPacSplitMode && verifyResp.expectedLineHealthy) {{
+            banner.className = 'banner ok';
+            $('verdict-title').textContent = '✅ PAC 多专线分流运行正常（自检默认探针走 :' + verifyResp.localPort + '，目标端口 :' + EXPECTED_PORT + ' 在线就绪）';
+            $('verdict-desc').textContent = '你的浏览器扩展 PAC 分流已生效！绑定在 :' + EXPECTED_PORT + ' 名下的网站将精准走对应专线，可在扩展弹窗查看每个网站的实时命中数。';
           }} else {{
             banner.className = 'banner warn';
             $('verdict-title').textContent = '⚠️ 已走固定专线「' + verifyResp.lineName + ' (:' + verifyResp.localPort + ')」，但与预期端口 :' + EXPECTED_PORT + ' 不同';
-            $('verdict-desc').textContent = '当前公网出口 ' + pub.ip + ' 属于你的另一条固定专线，请核对当前浏览器或指纹环境绑定的端口号。';
+            $('verdict-desc').textContent = '当前公网出口 ' + pub.ip + ' 属于你的另一条固定专线，请核对当前隔离浏览器或指纹环境绑定的端口号。';
           }}
         }} else {{
-          $('matched-line').textContent = '未命中任何固定专线';
-          $('matched-lock').textContent = '本机共配置 ' + (verifyResp.configuredLines || 0) + ' 条固定专线';
+          const hint = verifyResp.inactiveLineHint;
+          $('matched-line').textContent = hint
+            ? hint.lineName + ' (:' + hint.localPort + ' · ' + hint.gateState + ')'
+            : '未命中在网固定专线';
+          $('matched-lock').textContent = hint
+            ? '检测到该 IP 所属专线当前处于非放行/待确认状态'
+            : '本机共配置 ' + (verifyResp.configuredLines || 0) + ' 条固定专线';
           banner.className = 'banner err';
-          $('verdict-title').textContent = '❌ 注意：当前浏览器未走任何 AnchorIP 固定住宅 IP！';
-          $('verdict-desc').textContent = '当前浏览器暴露的公网 IP (' + pub.ip + ') 不在你的固定 IP 池中。若使用日常浏览器请确认右上角扩展已开启「PAC 自动同步」；若使用指纹浏览器请确认代理填为 127.0.0.1:18101+。';
+          $('verdict-title').textContent = hint
+            ? '❌ 拦截告警：当前出口虽匹配「' + hint.lineName + '」，但该专线处于 ' + hint.gateState + ' / 未确认漂移状态！'
+            : '❌ 注意：当前浏览器未走任何 AnchorIP 在网固定住宅 IP！';
+          $('verdict-desc').textContent = hint
+            ? '请立即回到 AnchorIP Studio 检查该专线是否已禁用、触发防漂移熔断或未通过基准锁定核验，切勿直接登录敏感账号。'
+            : '当前浏览器暴露的公网 IP (' + pub.ip + ') 不在你的在网固定 IP 池中。若使用日常浏览器请确认右上角扩展已开启「PAC 自动同步」；若使用指纹浏览器请确认代理填为 127.0.0.1:18101+。';
         }}
       }} catch (err) {{
         banner.className = 'banner err';
@@ -1145,7 +1296,24 @@ mod tests {
         assert!(pac.contains("if (host === 'video-cdn.example.com' || dnsDomainIs(host, '.video-cdn.example.com')) return 'DIRECT';"));
         assert!(pac.contains("if (host === 'chatgpt.com' || dnsDomainIs(host, '.chatgpt.com')) return 'PROXY 127.0.0.1:18101';"));
         assert!(pac.contains("if (host === '203.0.113.5') return 'PROXY 127.0.0.1:18101';"));
-        assert!(pac.contains("if (isInNet(host, '198.51.100.0', '255.255.255.0')) return 'PROXY 127.0.0.1:9';"));
+        assert!(pac.contains("if ((/^\\d+\\.\\d+\\.\\d+\\.\\d+$/.test(host) && isInNet(host, '198.51.100.0', '255.255.255.0'))) return 'PROXY 127.0.0.1:9';"));
+        // Disabled line must NOT inject an enabled witness port for ipwho.is
+        assert!(!pac.contains("host === 'ipwho.is'"));
+
+        // Once an enabled line exists, PAC automatically injects ipwho.is as the in-browser PAC self-test witness
+        cfg.lines[0].enabled = true;
+        let pac_enabled = render_pac_script(&cfg);
+        assert!(pac_enabled.contains("if (host === 'ipwho.is') return 'PROXY 127.0.0.1:18101';"));
+
+        // If line 1 is manually/budget-paused while line 2 is active, PAC witness prefers active line 2 (:18102)
+        cfg.lines[0].manual_paused = true;
+        let mut line2 = cfg.lines[0].clone();
+        line2.id = "l2".to_owned();
+        line2.local_port = 18102;
+        line2.manual_paused = false;
+        cfg.lines.push(line2);
+        let pac_prefer_active = render_pac_script(&cfg);
+        assert!(pac_prefer_active.contains("if (host === 'ipwho.is') return 'PROXY 127.0.0.1:18102';"));
 
         assert!(domain_matches("api.openai.com", "openai.com"));
         assert!(domain_matches("198.51.100.88", "198.51.100.0/24"));

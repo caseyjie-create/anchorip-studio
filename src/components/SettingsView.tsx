@@ -22,6 +22,7 @@ import type {
   AlertChannelKind,
   AlertSettings,
   DashboardState,
+  LatestReleaseInfo,
   ProxyProtocol,
   UpstreamSettings,
 } from '../types'
@@ -61,6 +62,11 @@ export function SettingsView({
   state,
   bi,
   busy,
+  appVersion = '1.0.0',
+  latestRelease,
+  hasUpdate = false,
+  onCheckUpdate,
+  onOpenUpdateModal,
   onSaveSettings,
   onTestWebhook,
   onExportBackup,
@@ -71,11 +77,17 @@ export function SettingsView({
   state: DashboardState
   bi: (zh: string, en: string) => string
   busy: string | null
+  appVersion?: string
+  latestRelease?: LatestReleaseInfo | null
+  hasUpdate?: boolean
+  onCheckUpdate?: () => void
+  onOpenUpdateModal?: () => void
   onSaveSettings: (patch: {
     language?: string
     theme?: string
     guardEnabled?: boolean
     guardIntervalSecs?: number
+    sentinelIntervalSecs?: number
     minimizeToTray?: boolean
     launchAtLogin?: boolean
     startMinimized?: boolean
@@ -110,6 +122,7 @@ export function SettingsView({
   const [alertRegion, setAlertRegion] = useState(config.upstream.alertOnRegionChange)
   const [guardEnabled, setGuardEnabled] = useState(config.guardEnabled)
   const [guardMinutes, setGuardMinutes] = useState(String(Math.round(config.guardIntervalSecs / 60)))
+  const [sentinelSecs, setSentinelSecs] = useState(String(config.sentinelIntervalSecs ?? 30))
   const [minimizeToTray, setMinimizeToTray] = useState(config.minimizeToTray ?? true)
   const [launchAtLogin, setLaunchAtLogin] = useState(config.launchAtLogin ?? true)
   const [startMinimized, setStartMinimized] = useState(config.startMinimized ?? false)
@@ -145,6 +158,7 @@ export function SettingsView({
     setAlertRegion(cfg.upstream.alertOnRegionChange)
     setGuardEnabled(cfg.guardEnabled)
     setGuardMinutes(String(Math.round(cfg.guardIntervalSecs / 60)))
+    setSentinelSecs(String(cfg.sentinelIntervalSecs ?? 30))
     setMinimizeToTray(cfg.minimizeToTray ?? true)
     setLaunchAtLogin(cfg.launchAtLogin ?? true)
     setStartMinimized(cfg.startMinimized ?? false)
@@ -169,6 +183,7 @@ export function SettingsView({
         a: config.alerts,
         g: config.guardEnabled,
         gi: config.guardIntervalSecs,
+        si: config.sentinelIntervalSecs ?? 30,
         mt: config.minimizeToTray,
         ll: config.launchAtLogin,
         sm: config.startMinimized,
@@ -183,6 +198,7 @@ export function SettingsView({
       config.alerts,
       config.guardEnabled,
       config.guardIntervalSecs,
+      config.sentinelIntervalSecs,
       config.minimizeToTray,
       config.launchAtLogin,
       config.startMinimized,
@@ -238,6 +254,7 @@ export function SettingsView({
       alertRegion !== config.upstream.alertOnRegionChange ||
       guardEnabled !== config.guardEnabled ||
       guardMinutes !== String(Math.round(config.guardIntervalSecs / 60)) ||
+      sentinelSecs !== String(config.sentinelIntervalSecs ?? 30) ||
       minimizeToTray !== (config.minimizeToTray ?? true) ||
       launchAtLogin !== (config.launchAtLogin ?? true) ||
       startMinimized !== (config.startMinimized ?? false) ||
@@ -265,6 +282,7 @@ export function SettingsView({
     alertRegion,
     guardEnabled,
     guardMinutes,
+    sentinelSecs,
     minimizeToTray,
     launchAtLogin,
     startMinimized,
@@ -291,6 +309,7 @@ export function SettingsView({
     await onSaveSettings({
       guardEnabled,
       guardIntervalSecs: Math.max(1, Number(guardMinutes) || 5) * 60,
+      sentinelIntervalSecs: Number(sentinelSecs) || 0,
       minimizeToTray,
       launchAtLogin,
       startMinimized,
@@ -592,6 +611,56 @@ export function SettingsView({
 
             <div className="s-row">
               <div className="s-row-info">
+                <strong>
+                  {bi('软件版本与在线升级', 'Software Version & Online Updates')}{' '}
+                  <span className="pill mono" style={{ marginLeft: 6 }}>
+                    v{appVersion}
+                  </span>
+                  {hasUpdate && latestRelease && (
+                    <span className="pill pill-ok mono" style={{ marginLeft: 6 }}>
+                      {bi(`可升级 v${latestRelease.version}`, `v${latestRelease.version} Ready`)}
+                    </span>
+                  )}
+                </strong>
+                <span>
+                  {hasUpdate && latestRelease
+                    ? bi(
+                        `检测到新版本 v${latestRelease.version}，点击右侧按钮即可查看更新说明并一键覆盖升级（原配置与空间 100% 保留）`,
+                        `New version v${latestRelease.version} is available — click to upgrade while preserving all local profiles & rules`,
+                      )
+                    : bi(
+                        '有新版本发布时会自动在右上角与弹窗提醒，也可随时手动检查更新',
+                        'Automatically notifies you when a new release is published, or check manually anytime',
+                      )}
+                </span>
+              </div>
+              <div className="row-actions-nowrap" style={{ gap: 8 }}>
+                {hasUpdate && latestRelease && onOpenUpdateModal && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={onOpenUpdateModal}
+                  >
+                    {bi(`立即升级 v${latestRelease.version}`, `Upgrade v${latestRelease.version}`)}
+                  </button>
+                )}
+                {onCheckUpdate && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busy !== null}
+                    onClick={onCheckUpdate}
+                  >
+                    {busy === 'checkUpdate'
+                      ? bi('检查中…', 'Checking…')
+                      : bi('检查更新', 'Check Updates')}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="s-row">
+              <div className="s-row-info">
                 <strong>{bi('后台定时巡检与防漂移守卫', 'Continuous background drift guard')}</strong>
                 <span>{bi('按周期核验全部固定出口 IP，异常即触发物理断网保护', 'Periodically verifies all fixed exits and triggers Fail-Closed lock on drift')}</span>
               </div>
@@ -616,6 +685,28 @@ export function SettingsView({
                   <span className="ui-switch-track" />
                 </label>
               </div>
+            </div>
+
+            <div className="s-row">
+              <div className="s-row-info">
+                <strong>{bi('30 秒极速轻量出口哨兵（压缩漂移盲窗）', '30s Fast Lightweight Exit Sentinel')}</strong>
+                <span>
+                  {bi(
+                    '经自有零日志边缘极速复核已锁专线的真实出口 IP（单次 <500 B，不烧第三方额度），将漂移发现延迟从 5 分钟压至 30 秒',
+                    'Checks locked exits via zero-logging edge (<500 B/check) to cut drift detection latency from 5m down to 30s',
+                  )}
+                </span>
+              </div>
+              <select
+                className="select"
+                style={{ width: 130, minHeight: 28, fontSize: 12 }}
+                value={sentinelSecs}
+                onChange={(e) => setSentinelSecs(e.target.value)}
+              >
+                <option value="30">{bi('每 30 秒 (推荐)', 'Every 30s (Rec)')}</option>
+                <option value="60">{bi('每 60 秒', 'Every 60s')}</option>
+                <option value="0">{bi('关闭快哨兵', 'Disabled')}</option>
+              </select>
             </div>
 
             <div className="s-row">

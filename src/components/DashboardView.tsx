@@ -21,7 +21,7 @@ import {
   type SiteRoutingPreset,
 } from '../data/routing-presets'
 import { BrandIcon } from '../data/workspace-presets'
-import type { DashboardState, FixedLineConfig, WorkspaceConfig } from '../types'
+import type { DashboardState, FixedLineConfig, ProbeReport, WorkspaceConfig } from '../types'
 import {
   GlobalRouteMap,
   type MapArcItem,
@@ -40,6 +40,23 @@ function maskTextIps(text: string | null | undefined, masked: boolean): string {
   if (!text) return ''
   if (!masked) return text
   return text.replace(/\b(\d{1,3}\.\d{1,3})\.\d{1,3}\.\d{1,3}\b/g, '$1.•••.•••')
+}
+
+function formatFreshness(
+  ts: string | null | undefined,
+  bi: (zh: string, en: string) => string,
+): { ageSecs: number; label: string } {
+  if (!ts) return { ageSecs: Infinity, label: bi('未实测', 'Unprobed') }
+  const parsed = Date.parse(ts)
+  if (!Number.isFinite(parsed)) return { ageSecs: Infinity, label: bi('未实测', 'Unprobed') }
+  const ageSecs = Math.max(0, Math.floor((Date.now() - parsed) / 1000))
+  if (ageSecs < 60) return { ageSecs, label: bi(`${ageSecs}秒前实证`, `${ageSecs}s ago`) }
+  if (ageSecs < 3600) {
+    const mins = Math.floor(ageSecs / 60)
+    return { ageSecs, label: bi(`${mins}分钟前核验`, `${mins}m ago`) }
+  }
+  const hrs = Math.floor(ageSecs / 3600)
+  return { ageSecs, label: bi(`${hrs}小时前（待复核）`, `${hrs}h ago (Stale)`) }
 }
 
 export function DashboardView({
@@ -75,7 +92,9 @@ export function DashboardView({
   onDismissGuide: () => void
   onCheckUpstream: () => void
   onProbeLine: (lineId: string) => void
-  onCreateAndProbeLine: (line: FixedLineConfig) => Promise<FixedLineConfig | null>
+  onCreateAndProbeLine: (
+    line: FixedLineConfig,
+  ) => Promise<{ line: FixedLineConfig; report: ProbeReport | null } | null>
   onCreateWorkspace: (ws: WorkspaceConfig) => Promise<WorkspaceConfig | null>
   onLaunchWorkspace: (id: string) => void
   onBatchUpsertPacRules: (domains: string[], lineId: string, note?: string) => Promise<void>
@@ -133,13 +152,17 @@ export function DashboardView({
       const snap = snapshots.find((s) => s.lineId === line.id)
       const geo = resolveRouteGeo(line, probe, upstreamHealth)
       const status: MapArcItem['status'] =
-        snap?.gateState === 'pausedByLock' || snap?.gateState === 'pausedManual'
+        snap?.gateState === 'pausedByLock' ||
+        snap?.gateState === 'pausedManual' ||
+        probe?.rotationDetected
           ? 'bad'
-          : probe?.ok
-            ? 'ok'
-            : probe
-              ? 'warn'
-              : 'idle'
+          : snap?.gateState === 'verifying'
+            ? 'warn'
+            : probe?.ok
+              ? 'ok'
+              : probe
+                ? 'warn'
+                : 'idle'
       return {
         id: line.id,
         label: line.name,
@@ -154,6 +177,8 @@ export function DashboardView({
   }, [config.lines, probes, snapshots, upstreamHealth, activeLine?.id])
 
   const pausedLines = snapshots.filter((s) => s.gateState === 'pausedByLock')
+  const verifyingLines = snapshots.filter((s) => s.gateState === 'verifying')
+  const bypassLeaks = (state.bypassAudits ?? []).filter((a) => a.directBypassCount > 0)
   const listeningCount = snapshots.filter((s) => s.listening).length
   const exactLockCount = config.lines.filter((l) => l.protectionMode === 'exactIpLock').length
   const todayStart = new Date()
@@ -243,6 +268,7 @@ export function DashboardView({
           state={state}
           bi={bi}
           busy={busy}
+          masked={masked}
           canDismiss={config.lines.length > 0}
           onDismiss={onDismissGuide}
           onCheckUpstream={onCheckUpstream}
@@ -256,6 +282,67 @@ export function DashboardView({
           onGoRoutingSites={onGoRoutingSites}
           onGoLines={onGoLines}
         />
+      )}
+
+      {/* OS-Level Process Bypass Leak Alert Banner */}
+      {bypassLeaks.length > 0 && (
+        <div
+          className="gh-box"
+          style={{
+            borderColor: 'var(--gh-danger-border)',
+            background: 'var(--gh-danger-bg)',
+          }}
+        >
+          <div
+            className="gh-box-header"
+            style={{
+              background: 'transparent',
+              borderBottomColor: 'var(--gh-danger-border)',
+            }}
+          >
+            <h3 className="gh-box-title" style={{ color: 'var(--gh-danger-fg)' }}>
+              <ShieldAlert size={15} />
+              {bi(
+                `检测到 ${bypassLeaks.length} 个受监控进程存在旁路直连（未走固定 IP 端口！）`,
+                `Detected ${bypassLeaks.length} process(es) bypassing their fixed IP port!`,
+              )}
+            </h3>
+            <button type="button" className="btn btn-danger btn-sm" onClick={onGoMonitor}>
+              {bi('前往监控页排查 →', 'Inspect Leaks →')}
+            </button>
+          </div>
+          <div className="gh-box-body" style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12 }}>
+            {bypassLeaks.map((a) => (
+              <div key={`${a.source}:${a.pid}`}>
+                <strong>{a.label}</strong>{' '}
+                <span className="mono muted">
+                  ({a.processName} PID {a.pid})
+                </span>{' '}
+                — {bi(`发现 ${a.directBypassCount} 条绕过 :${a.expectedPort} 的直连/其他代理连接`, `${a.directBypassCount} socket(s) bypassed :${a.expectedPort}`)}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Zero-Vacuum Verifying Gate Notice */}
+      {verifyingLines.length > 0 && (
+        <div
+          className="gh-box"
+          style={{
+            borderColor: 'var(--gh-warn-border)',
+            background: 'var(--gh-warn-bg)',
+          }}
+        >
+          <div className="gh-box-body" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, fontSize: 12.5 }}>
+            <span style={{ color: 'var(--gh-warn-fg)', fontWeight: 600 }}>
+              🟡 {bi(
+                `零真空启动/唤醒复核中：${verifyingLines.map((s) => s.lineName).join('、')} 正在核验出口一致性（通过前暂不放行连接）`,
+                `Zero-vacuum preflight verification running on ${verifyingLines.map((s) => s.lineName).join(', ')}`,
+              )}
+            </span>
+          </div>
+        </div>
       )}
 
       {/* Paused Drift Lock Alert Banner */}
@@ -492,6 +579,11 @@ export function DashboardView({
                         <ShieldAlert size={11} />
                         {bi('已熔断拦截', 'Fail-Closed Blocked')}
                       </span>
+                    ) : activeSnap?.gateState === 'verifying' ? (
+                      <span className="gh-label gh-label-warn">
+                        <RefreshCw size={11} />
+                        {bi('零真空复核中', 'Verifying Gate')}
+                      </span>
                     ) : activeLine.protectionMode === 'exactIpLock' ? (
                       <span className="gh-label gh-label-ok">
                         <Lock size={11} />
@@ -505,6 +597,44 @@ export function DashboardView({
                     ) : (
                       <span className="gh-label">{bi('仅监测', 'Monitor Only')}</span>
                     )}
+
+                    {(() => {
+                      if (!activeProbe?.ok) return null
+                      if (activeProbe.rotationDetected) {
+                        return (
+                          <span className="gh-label gh-label-danger">
+                            {bi('🔴 疑似伪静态/轮换', '🔴 Rotation Detected')}
+                          </span>
+                        )
+                      }
+                      const fresh = formatFreshness(
+                        activeProbe.sentinelCheckedAt || activeProbe.probedAt,
+                        bi,
+                      )
+                      const isFresh = fresh.ageSecs <= 120
+                      const isStale = fresh.ageSecs > 300
+                      const witnessTag =
+                        (activeProbe.witnessCount ?? 0) >= 3
+                          ? bi(' · 三源一致', ' · 3-Witness')
+                          : activeProbe.dualSourceMatch
+                            ? bi(' · 双源一致', ' · 2-Witness')
+                            : ''
+                      return (
+                        <span
+                          className={`gh-label mono ${
+                            isStale ? 'gh-label-warn' : isFresh ? 'gh-label-ok' : ''
+                          }`}
+                          title={bi(
+                            '由 30 秒轻量哨兵与三源体检持续刷新，超过 5 分钟自动标黄待复核',
+                            'Continuously refreshed by the 30s lightweight sentinel & 3-source probe',
+                          )}
+                        >
+                          {isStale
+                            ? bi(`🟡 待复核 · ${fresh.label}`, `🟡 Stale · ${fresh.label}`)
+                            : `🟢 ${fresh.label}${witnessTag}`}
+                        </span>
+                      )
+                    })()}
 
                     {activeProbe?.ok && activeProbe.asn && (
                       <span className="gh-label mono" title={activeProbe.org ?? activeProbe.asn}>
@@ -593,7 +723,11 @@ export function DashboardView({
                     destValue={activeDestValue}
                     blocked={activeIsPaused}
                     midOnline={activeMidOnline}
-                    exitVerified={Boolean(activeProbe?.ok)}
+                    exitVerified={Boolean(
+                      activeProbe?.ok &&
+                        !activeProbe?.rotationDetected &&
+                        activeSnap?.gateState !== 'verifying',
+                    )}
                     masked={masked}
                   />
 

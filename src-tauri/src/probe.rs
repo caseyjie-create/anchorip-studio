@@ -82,6 +82,87 @@ pub fn humanize_probe_error(raw: &str, chain_mode: ChainMode) -> String {
 }
 
 const IP_INTEL_ENDPOINT: &str = "https://api.anchor-ip.cc/api/v1/ip-intel";
+const IP_ECHO_ENDPOINT: &str = "https://api.anchor-ip.cc/api/v1/ip-echo";
+
+#[derive(Debug, Clone)]
+pub struct SentinelOutcome {
+    pub ok: bool,
+    pub exit_ip: Option<String>,
+    pub country_code: Option<String>,
+    pub latency_ms: Option<u64>,
+    pub drifted: bool,
+    pub lock_triggered: bool,
+    pub lock_message: Option<String>,
+    pub checked_at: chrono::DateTime<Utc>,
+    pub event: Option<GuardEvent>,
+}
+
+fn collect_unique_ips(candidates: &[Option<&str>]) -> Vec<String> {
+    let mut unique = Vec::new();
+    for raw in candidates.iter().flatten() {
+        let trimmed = raw.trim();
+        if trimmed.parse::<std::net::IpAddr>().is_ok()
+            && !unique.iter().any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            unique.push(trimmed.to_owned());
+        }
+    }
+    unique
+}
+
+/// Requires positive verification of the active lock policy before releasing a zero-vacuum
+/// `Verifying` preflight gate back to `Active`:
+/// - `ExactIpLock`: must match `locked_ip` when set, or come from a full multi-witness probe
+///   when `locked_ip` is not initialized yet (preventing single-source sentinel bypass).
+/// - `RegionLock`: must have a non-empty `observed_country_code` matching `locked_country_code`
+///   (or a full multi-witness probe with a non-empty country code when initializing baseline).
+/// - `AlertOnly`: any non-empty live `observed_ip` releases `Verifying`.
+pub(crate) fn can_release_verifying_gate(
+    line: &FixedLineConfig,
+    observed_ip: Option<&str>,
+    observed_country_code: Option<&str>,
+    rotation_detected: bool,
+    lock_triggered: bool,
+    full_multi_witness: bool,
+) -> bool {
+    if lock_triggered || rotation_detected {
+        return false;
+    }
+    let Some(ip) = observed_ip.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    match line.protection_mode {
+        ProtectionMode::AlertOnly => true,
+        ProtectionMode::ExactIpLock => {
+            match line
+                .locked_ip
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(expected_ip) => expected_ip.eq_ignore_ascii_case(ip),
+                None => full_multi_witness,
+            }
+        }
+        ProtectionMode::RegionLock => {
+            let Some(actual_cc) = observed_country_code
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return false;
+            };
+            match line
+                .locked_country_code
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(expected_cc) => expected_cc.eq_ignore_ascii_case(actual_cc),
+                None => full_multi_witness,
+            }
+        }
+    }
+}
 
 /// Probes a line end-to-end through its own dedicated local gateway port (`127.0.0.1:<local_port>`),
 /// cross-validates exit IP with 2 independent sources, enriches 5-point residential purity via
@@ -146,61 +227,96 @@ pub async fn probe_line_and_enforce(
     };
 
     let proxy_url = format!("http://127.0.0.1:{probe_port}");
-    let client = match reqwest::Client::builder()
-        .proxy(match reqwest::Proxy::all(&proxy_url) {
-            Ok(p) => p,
-            Err(err) => {
-                if let Some(gw) = temp_gw_holder {
-                    gw.shutdown_all();
-                }
-                return failed_report(line, format!("本地代理构建失败: {err}"), probed_at);
-            }
-        })
-        .timeout(Duration::from_secs(14))
-        .build()
-    {
+    let build_fresh_client = |timeout_secs: u64| -> Result<reqwest::Client, String> {
+        let proxy = reqwest::Proxy::all(&proxy_url)
+            .map_err(|err| format!("本地代理构建失败: {err}"))?;
+        reqwest::Client::builder()
+            .proxy(proxy)
+            .pool_max_idle_per_host(0)
+            .timeout(Duration::from_secs(timeout_secs))
+            .build()
+            .map_err(|err| format!("探测客户端构建失败: {err}"))
+    };
+
+    let client = match build_fresh_client(14) {
         Ok(c) => c,
-        Err(err) => {
+        Err(msg) => {
             if let Some(gw) = temp_gw_holder {
                 gw.shutdown_all();
             }
-            return failed_report(line, format!("探测客户端构建失败: {err}"), probed_at);
+            return failed_report(line, msg, probed_at);
         }
     };
 
-    // Dual-source exit IP verification through the dedicated or isolated residential line port
+    // 3-source independent exit IP verification through the dedicated or isolated residential line port:
+    // (1) Own zero-logging Cloudflare edge `api.anchor-ip.cc/api/v1/ip-echo` (anti-spoofing witness)
+    // (2) `ipwho.is`
+    // (3) `api.ipify.org`
     let start = Instant::now();
-    let (primary_res, secondary_res) = tokio::join!(
+    let (echo_res, primary_res, secondary_res) = tokio::join!(
+        fetch_anchor_ip_echo(&client),
         fetch_ipwho(&client),
         fetch_ipify(&client),
     );
     let latency_ms = start.elapsed().as_millis() as u64;
-    if let Some(gw) = temp_gw_holder {
-        gw.shutdown_all();
-    }
+
+    let (echo_ip, echo_cc) = match echo_res {
+        Ok((ip, cc)) => (Some(ip), cc),
+        Err(_) => (None, None),
+    };
+    let ipwho_ok = primary_res.is_ok();
+    let ipify_ip = secondary_res.ok();
 
     let (primary_ip, mut country, mut country_code, mut city, mut timezone, mut asn, mut org) =
         match primary_res {
             Ok(v) => v,
             Err(err) => {
-                // Fallback if ipwho.is fails but secondary succeeded
-                match &secondary_res {
-                    Ok(sec_ip) => (sec_ip.clone(), None, None, None, None, None, None),
-                    Err(_) => {
-                        return failed_report(
-                            line,
-                            humanize_probe_error(&err.to_string(), line.chain_mode),
-                            probed_at,
-                        );
+                if let Some(eip) = echo_ip.clone() {
+                    (eip, None, echo_cc.clone(), None, None, None, None)
+                } else if let Some(sec_ip) = ipify_ip.clone() {
+                    (sec_ip, None, None, None, None, None, None)
+                } else {
+                    if let Some(gw) = temp_gw_holder {
+                        gw.shutdown_all();
                     }
+                    return failed_report(
+                        line,
+                        humanize_probe_error(&err.to_string(), line.chain_mode),
+                        probed_at,
+                    );
                 }
             }
         };
+    if country_code.is_none() {
+        country_code = echo_cc;
+    }
 
-    let secondary_ip = secondary_res.ok();
-    let dual_source_match = secondary_ip
-        .as_deref()
-        .is_some_and(|s| s.eq_ignore_ascii_case(&primary_ip));
+    // Anti-rotation fresh second TCP dial (1.2s later with Connection: close, no connection reuse):
+    // catches short-lived rotating residential proxies disguised as static IPs.
+    let mut redial_ip: Option<String> = None;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    if let Ok(fresh_client) = build_fresh_client(8) {
+        if let Ok((ip2, _)) = fetch_anchor_ip_echo(&fresh_client).await {
+            redial_ip = Some(ip2);
+        } else if let Ok(ip2) = fetch_ipify(&fresh_client).await {
+            redial_ip = Some(ip2);
+        }
+    }
+
+    if let Some(gw) = temp_gw_holder {
+        gw.shutdown_all();
+    }
+
+    let secondary_ip = ipify_ip.clone().or_else(|| echo_ip.clone());
+    let witness_count = primary_res_ok_count(echo_ip.is_some(), ipify_ip.is_some(), ipwho_ok);
+    let witness_ips = collect_unique_ips(&[
+        Some(primary_ip.as_str()),
+        echo_ip.as_deref(),
+        ipify_ip.as_deref(),
+        redial_ip.as_deref(),
+    ]);
+    let rotation_detected = witness_ips.len() > 1;
+    let dual_source_match = witness_count >= 2 && !rotation_detected;
 
     // Enrich full 5-point purity via direct/cached AnchorIP intel endpoint
     let mut asn_type: Option<String> = None;
@@ -279,6 +395,7 @@ pub async fn probe_line_and_enforce(
 
     let (score, grade, verdict) = score_purity(
         dual_source_match,
+        rotation_detected,
         company_type.as_deref(),
         is_datacenter,
         is_proxy,
@@ -296,12 +413,52 @@ pub async fn probe_line_and_enforce(
     if !skip_lock_enforcement {
         match line.protection_mode {
             ProtectionMode::ExactIpLock => {
-                if let Some(expected_ip) = line.locked_ip.as_deref().filter(|s| !s.is_empty())
-                    && !expected_ip.eq_ignore_ascii_case(&primary_ip)
-                {
+                if let Some(expected_ip) = line.locked_ip.as_deref().filter(|s| !s.is_empty()) {
+                    let mismatched_ip = witness_ips
+                        .iter()
+                        .find(|ip| !ip.eq_ignore_ascii_case(expected_ip))
+                        .cloned()
+                        .or_else(|| {
+                            (!expected_ip.eq_ignore_ascii_case(&primary_ip))
+                                .then(|| primary_ip.clone())
+                        });
+                    if let Some(bad_ip) = mismatched_ip {
+                        let msg = if rotation_detected {
+                            format!(
+                                "精确 IP 锁定触发防伪装/防轮换熔断：锁定基准 {}，多源/双建连检出异常出口 {}（全部见证: {}）",
+                                expected_ip,
+                                bad_ip,
+                                witness_ips.join(" / ")
+                            )
+                        } else {
+                            format!(
+                                "精确 IP 锁定触发熔断：锁定基准 {}，实测变为 {}",
+                                expected_ip, bad_ip
+                            )
+                        };
+                        gateway.pause_line(&line.id, LineGateState::PausedByLock, msg.clone());
+                        lock_triggered = true;
+                        lock_message = Some(msg.clone());
+                        if !was_paused_by_lock {
+                            event = Some(GuardEvent {
+                                id: Uuid::new_v4().to_string(),
+                                ts: probed_at,
+                                line_id: Some(line.id.clone()),
+                                line_name: line.name.clone(),
+                                kind: "lock_paused".to_owned(),
+                                severity: "error".to_owned(),
+                                message: msg,
+                                detail: Some(format!(
+                                    "锁定基准: {expected_ip} -> 实测见证: {}",
+                                    witness_ips.join(", ")
+                                )),
+                            });
+                        }
+                    }
+                } else if rotation_detected {
                     let msg = format!(
-                        "精确 IP 锁定触发熔断：锁定基准 {}，实测变为 {}",
-                        expected_ip, primary_ip
+                        "精确 IP 锁定拒绝放行：首次体检多源/双建连吐出多个不同出口（{}），属于动态轮换代理，已自动熔断拦截",
+                        witness_ips.join(" / ")
                     );
                     gateway.pause_line(&line.id, LineGateState::PausedByLock, msg.clone());
                     lock_triggered = true;
@@ -315,7 +472,7 @@ pub async fn probe_line_and_enforce(
                             kind: "lock_paused".to_owned(),
                             severity: "error".to_owned(),
                             message: msg,
-                            detail: Some(format!("原 IP: {expected_ip} -> 新 IP: {primary_ip}")),
+                            detail: Some(format!("多源/双建连出口: {}", witness_ips.join(", "))),
                         });
                     }
                 }
@@ -395,6 +552,27 @@ pub async fn probe_line_and_enforce(
             gateway.pause_line(&line.id, LineGateState::PausedByLock, latch_msg.clone());
             lock_triggered = true;
             lock_message = Some(latch_msg);
+        } else if !lock_triggered
+            && !was_paused_by_lock
+            && can_release_verifying_gate(
+                line,
+                Some(primary_ip.as_str()),
+                country_code.as_deref(),
+                rotation_detected,
+                lock_triggered,
+                true,
+            )
+        {
+            // Release zero-vacuum Verifying preflight gate ONLY after positive policy verification passes.
+            gateway.complete_verifying_line(&line.id);
+        } else if !lock_triggered
+            && !was_paused_by_lock
+            && gateway.gate_state_of(&line.id) == Some(LineGateState::Verifying)
+        {
+            gateway.begin_verifying_line(
+                &line.id,
+                "地区锁定复核待确认：探测源暂未返回归属国家代码，保持零真空拦截等待复测".to_owned(),
+            );
         }
     }
 
@@ -404,6 +582,10 @@ pub async fn probe_line_and_enforce(
         exit_ip: Some(primary_ip),
         secondary_ip,
         dual_source_match,
+        witness_count,
+        witness_ips,
+        rotation_detected,
+        sentinel_checked_at: Some(probed_at),
         latency_ms: Some(latency_ms),
         country,
         country_code,
@@ -535,6 +717,10 @@ fn failed_report(
         exit_ip: None,
         secondary_ip: None,
         dual_source_match: false,
+        witness_count: 0,
+        witness_ips: Vec::new(),
+        rotation_detected: false,
+        sentinel_checked_at: None,
         latency_ms: None,
         country: None,
         country_code: None,
@@ -578,6 +764,7 @@ fn failed_report(
 #[allow(clippy::too_many_arguments)]
 fn score_purity(
     dual_match: bool,
+    rotation_detected: bool,
     company_type: Option<&str>,
     is_dc: Option<bool>,
     is_proxy: Option<bool>,
@@ -586,6 +773,23 @@ fn score_purity(
     is_abuser: Option<bool>,
     degraded: bool,
 ) -> (u8, String, String) {
+    if rotation_detected {
+        let mut score: i32 = 55;
+        if is_dc == Some(true) || matches!(company_type, Some("hosting")) {
+            score -= 20;
+        }
+        if is_proxy == Some(true) || is_abuser == Some(true) {
+            score -= 15;
+        }
+        let final_score = score.clamp(0, 55) as u8;
+        let grade = if final_score >= 45 { "C" } else { "D" };
+        return (
+            final_score,
+            grade.to_owned(),
+            "⚠️ 疑似伪静态/轮换出口（多源或双次建连返回了不同 IP）".to_owned(),
+        );
+    }
+
     if degraded {
         let s = if dual_match { 80 } else { 65 };
         return (
@@ -670,9 +874,299 @@ async fn fetch_ipwho(
     Ok((ip, country, cc, city, tz, asn, org))
 }
 
+async fn fetch_anchor_ip_echo(client: &reqwest::Client) -> anyhow::Result<(String, Option<String>)> {
+    let resp = client
+        .get(IP_ECHO_ENDPOINT)
+        .header(reqwest::header::CONNECTION, "close")
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("ip-echo HTTP {}", resp.status());
+    }
+    let v: serde_json::Value = resp.json().await?;
+    let ip = v
+        .get("ip")
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| s.parse::<std::net::IpAddr>().is_ok())
+        .ok_or_else(|| anyhow::anyhow!("ip-echo 未返回公网 IP"))?;
+    let cc = v
+        .get("country")
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| s.len() == 2);
+    Ok((ip, cc))
+}
+
+fn primary_res_ok_count(echo_ok: bool, secondary_ok: bool, primary_ok: bool) -> u8 {
+    let mut n = 0u8;
+    if primary_ok {
+        n += 1;
+    }
+    if echo_ok {
+        n += 1;
+    }
+    if secondary_ok {
+        n += 1;
+    }
+    n
+}
+
+/// Ultra-lightweight 30s high-frequency exit sentinel (<500 B per check via own zero-logging edge).
+/// Shrinks drift detection latency from 5 minutes down to 30 seconds without burning third-party quotas.
+pub async fn sentinel_check_line(
+    line: &FixedLineConfig,
+    gateway: &GatewayManager,
+    previous_exit_ip: Option<&str>,
+) -> SentinelOutcome {
+    let checked_at = Utc::now();
+    let current_snap = gateway
+        .snapshots()
+        .into_iter()
+        .find(|s| s.line_id == line.id);
+    let was_paused_by_lock = current_snap
+        .as_ref()
+        .is_some_and(|s| s.gate_state == LineGateState::PausedByLock)
+        || gateway.gate_state_of(&line.id) == Some(LineGateState::PausedByLock);
+    let live_port_active = current_snap
+        .as_ref()
+        .is_some_and(|s| s.listening && s.gate_state == LineGateState::Active);
+
+    let mut temp_gw_holder: Option<GatewayManager> = None;
+    let probe_port = if live_port_active {
+        line.local_port
+    } else {
+        let Ok(listener) = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await else {
+            return SentinelOutcome {
+                ok: false,
+                exit_ip: None,
+                country_code: None,
+                latency_ms: None,
+                drifted: false,
+                lock_triggered: false,
+                lock_message: None,
+                checked_at,
+                event: None,
+            };
+        };
+        let Ok(addr) = listener.local_addr() else {
+            return SentinelOutcome {
+                ok: false,
+                exit_ip: None,
+                country_code: None,
+                latency_ms: None,
+                drifted: false,
+                lock_triggered: false,
+                lock_message: None,
+                checked_at,
+                event: None,
+            };
+        };
+        let ephemeral_port = addr.port();
+        drop(listener);
+        let temp_gw = GatewayManager::new();
+        temp_gw.set_upstream(gateway.upstream());
+        if temp_gw
+            .sync_lines(vec![LineSpec {
+                id: format!("sentinel_{}", line.id),
+                name: line.name.clone(),
+                local_port: ephemeral_port,
+                enabled: true,
+                chain_mode: line.chain_mode,
+                jump: line.jump.clone(),
+                exit: line.exit.clone(),
+                lan_share: false,
+                lan_username: None,
+                lan_password: None,
+            }])
+            .await
+            .is_err()
+        {
+            return SentinelOutcome {
+                ok: false,
+                exit_ip: None,
+                country_code: None,
+                latency_ms: None,
+                drifted: false,
+                lock_triggered: false,
+                lock_message: None,
+                checked_at,
+                event: None,
+            };
+        }
+        temp_gw_holder = Some(temp_gw);
+        ephemeral_port
+    };
+
+    let proxy_url = format!("http://127.0.0.1:{probe_port}");
+    let client = match reqwest::Proxy::all(&proxy_url).ok().and_then(|p| {
+        reqwest::Client::builder()
+            .proxy(p)
+            .pool_max_idle_per_host(0)
+            .timeout(Duration::from_secs(7))
+            .build()
+            .ok()
+    }) {
+        Some(c) => c,
+        None => {
+            if let Some(gw) = temp_gw_holder {
+                gw.shutdown_all();
+            }
+            return SentinelOutcome {
+                ok: false,
+                exit_ip: None,
+                country_code: None,
+                latency_ms: None,
+                drifted: false,
+                lock_triggered: false,
+                lock_message: None,
+                checked_at,
+                event: None,
+            };
+        }
+    };
+
+    let started = Instant::now();
+    let res = match fetch_anchor_ip_echo(&client).await {
+        Ok(v) => Ok(v),
+        Err(_) => fetch_ipify(&client).await.map(|ip| (ip, None)),
+    };
+    let latency_ms = Some(started.elapsed().as_millis() as u64);
+    if let Some(gw) = temp_gw_holder {
+        gw.shutdown_all();
+    }
+
+    let Ok((exit_ip, country_code)) = res else {
+        return SentinelOutcome {
+            ok: false,
+            exit_ip: None,
+            country_code: None,
+            latency_ms,
+            drifted: false,
+            lock_triggered: false,
+            lock_message: None,
+            checked_at,
+            event: None,
+        };
+    };
+
+    let mut drifted = false;
+    let mut lock_triggered = false;
+    let mut lock_message = None;
+    let mut event = None;
+
+    match line.protection_mode {
+        ProtectionMode::ExactIpLock => {
+            if let Some(expected_ip) = line.locked_ip.as_deref().filter(|s| !s.is_empty())
+                && !expected_ip.eq_ignore_ascii_case(&exit_ip)
+            {
+                let msg = format!(
+                    "30s 哨兵触发防漂移熔断：锁定基准 {}，实测变为 {}",
+                    expected_ip, exit_ip
+                );
+                gateway.pause_line(&line.id, LineGateState::PausedByLock, msg.clone());
+                drifted = true;
+                lock_triggered = true;
+                lock_message = Some(msg.clone());
+                if !was_paused_by_lock {
+                    event = Some(GuardEvent {
+                        id: Uuid::new_v4().to_string(),
+                        ts: checked_at,
+                        line_id: Some(line.id.clone()),
+                        line_name: line.name.clone(),
+                        kind: "lock_paused".to_owned(),
+                        severity: "error".to_owned(),
+                        message: msg,
+                        detail: Some(format!("原 IP: {expected_ip} -> 新 IP: {exit_ip}")),
+                    });
+                }
+            }
+        }
+        ProtectionMode::RegionLock => {
+            if let Some(expected_cc) = line.locked_country_code.as_deref().filter(|s| !s.is_empty())
+                && let Some(actual_cc) = country_code.as_deref()
+                && !expected_cc.eq_ignore_ascii_case(actual_cc)
+            {
+                let msg = format!(
+                    "30s 哨兵触发地区锁定熔断：锁定地区 {}，实测变为 {} ({})",
+                    expected_cc, actual_cc, exit_ip
+                );
+                gateway.pause_line(&line.id, LineGateState::PausedByLock, msg.clone());
+                drifted = true;
+                lock_triggered = true;
+                lock_message = Some(msg.clone());
+                if !was_paused_by_lock {
+                    event = Some(GuardEvent {
+                        id: Uuid::new_v4().to_string(),
+                        ts: checked_at,
+                        line_id: Some(line.id.clone()),
+                        line_name: line.name.clone(),
+                        kind: "lock_paused".to_owned(),
+                        severity: "error".to_owned(),
+                        message: msg,
+                        detail: None,
+                    });
+                }
+            }
+        }
+        ProtectionMode::AlertOnly => {
+            let baseline = line
+                .locked_ip
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| previous_exit_ip.filter(|s| !s.is_empty()));
+            if let Some(expected_ip) = baseline
+                && !expected_ip.eq_ignore_ascii_case(&exit_ip)
+                && previous_exit_ip.is_none_or(|prev| !prev.eq_ignore_ascii_case(&exit_ip))
+            {
+                let msg = format!("30s 哨兵检测到出口 IP 变化：{} -> {}", expected_ip, exit_ip);
+                drifted = true;
+                lock_message = Some(msg.clone());
+                event = Some(GuardEvent {
+                    id: Uuid::new_v4().to_string(),
+                    ts: checked_at,
+                    line_id: Some(line.id.clone()),
+                    line_name: line.name.clone(),
+                    kind: "ip_drift".to_owned(),
+                    severity: "warn".to_owned(),
+                    message: msg,
+                    detail: None,
+                });
+            }
+        }
+    }
+
+    if !lock_triggered
+        && !was_paused_by_lock
+        && can_release_verifying_gate(
+            line,
+            Some(exit_ip.as_str()),
+            country_code.as_deref(),
+            false,
+            lock_triggered,
+            false,
+        )
+    {
+        gateway.complete_verifying_line(&line.id);
+    }
+
+    SentinelOutcome {
+        ok: true,
+        exit_ip: Some(exit_ip),
+        country_code,
+        latency_ms,
+        drifted,
+        lock_triggered,
+        lock_message,
+        checked_at,
+        event,
+    }
+}
+
 async fn fetch_ipify(client: &reqwest::Client) -> anyhow::Result<String> {
     let text = client
         .get("https://api.ipify.org")
+        .header(reqwest::header::CONNECTION, "close")
         .send()
         .await?
         .text()
@@ -944,5 +1438,135 @@ mod tests {
             .map(|(_, v)| v.clone())
             .unwrap();
         assert_ne!(sig1, sig2);
+    }
+
+    #[test]
+    fn rotation_detected_caps_score_and_refuses_a_plus() {
+        let (score_clean, grade_clean, _) = score_purity(
+            true,
+            false,
+            Some("isp"),
+            Some(false),
+            Some(false),
+            Some(false),
+            Some(false),
+            Some(false),
+            false,
+        );
+        assert_eq!(score_clean, 100);
+        assert_eq!(grade_clean, "A+");
+
+        let (score_rot, grade_rot, verdict_rot) = score_purity(
+            false,
+            true,
+            Some("isp"),
+            Some(false),
+            Some(false),
+            Some(false),
+            Some(false),
+            Some(false),
+            false,
+        );
+        assert!(score_rot <= 55);
+        assert!(grade_rot == "C" || grade_rot == "D");
+        assert!(verdict_rot.contains("轮换"));
+
+        let ips = collect_unique_ips(&[
+            Some("203.0.113.10"),
+            Some("203.0.113.10"),
+            Some("198.51.100.42"),
+            Some("not-an-ip"),
+        ]);
+        assert_eq!(ips, vec!["203.0.113.10".to_owned(), "198.51.100.42".to_owned()]);
+    }
+
+    #[test]
+    fn verifying_gate_requires_positive_country_or_multi_witness_proof() {
+        use anchor_gateway::{ProxyEndpoint, ProxyProtocol};
+
+        let mut region_line = FixedLineConfig {
+            id: "l_reg".to_owned(),
+            name: "US Region Locked".to_owned(),
+            region_tag: "US".to_owned(),
+            local_port: 18101,
+            enabled: true,
+            chain_mode: ChainMode::Direct,
+            jump: None,
+            exit: ProxyEndpoint {
+                protocol: ProxyProtocol::Socks5,
+                host: "203.0.113.10".to_owned(),
+                port: 1080,
+                username: None,
+                password: None,
+            },
+            lan_share: false,
+            lan_username: None,
+            lan_password: None,
+            manual_paused: false,
+            protection_mode: ProtectionMode::RegionLock,
+            locked_ip: None,
+            locked_country_code: Some("US".to_owned()),
+            provider_name: None,
+            expires_at: None,
+            monthly_cost_usd: None,
+            daily_traffic_limit_mb: None,
+            pause_on_traffic_limit: true,
+            note: String::new(),
+        };
+
+        // RegionLock MUST NOT release Verifying when country_code is None (e.g. ipify fallback)
+        assert!(!can_release_verifying_gate(
+            &region_line,
+            Some("203.0.113.10"),
+            None,
+            false,
+            false,
+            true,
+        ));
+        assert!(!can_release_verifying_gate(
+            &region_line,
+            Some("203.0.113.10"),
+            Some("DE"),
+            false,
+            false,
+            false,
+        ));
+        assert!(can_release_verifying_gate(
+            &region_line,
+            Some("203.0.113.10"),
+            Some("us"),
+            false,
+            false,
+            false,
+        ));
+
+        // ExactIpLock without locked_ip baseline MUST NOT release on single-source sentinel
+        region_line.protection_mode = ProtectionMode::ExactIpLock;
+        region_line.locked_ip = None;
+        assert!(!can_release_verifying_gate(
+            &region_line,
+            Some("203.0.113.10"),
+            Some("US"),
+            false,
+            false,
+            false,
+        ));
+        assert!(can_release_verifying_gate(
+            &region_line,
+            Some("203.0.113.10"),
+            Some("US"),
+            false,
+            false,
+            true,
+        ));
+        // Rotating proxy NEVER releases Verifying
+        assert!(!can_release_verifying_gate(
+            &region_line,
+            Some("203.0.113.10"),
+            Some("US"),
+            true,
+            false,
+            true,
+        ));
     }
 }

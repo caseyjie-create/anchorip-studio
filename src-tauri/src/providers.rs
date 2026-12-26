@@ -36,6 +36,14 @@ fn default_star_interval_days() -> u64 {
 pub struct LatestReleaseInfo {
     pub version: String,
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_download_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub mandatory: bool,
     #[serde(default)]
     pub notes: Option<String>,
     #[serde(default)]
@@ -543,6 +551,21 @@ pub fn sanitize(mut catalog: ProviderCatalog) -> ProviderCatalog {
         } else {
             rel.version = rel.version.trim().trim_start_matches('v').to_owned();
             rel.url = rel.url.trim().to_owned();
+            rel.download_url = rel
+                .download_url
+                .take()
+                .map(|u| u.trim().to_owned())
+                .filter(|u| is_safe_https_url(u) && !is_disallowed(u));
+            rel.macos_download_url = rel
+                .macos_download_url
+                .take()
+                .map(|u| u.trim().to_owned())
+                .filter(|u| is_safe_https_url(u) && !is_disallowed(u));
+            rel.sha256 = rel
+                .sha256
+                .take()
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()));
         }
     }
 
@@ -1046,22 +1069,57 @@ fn resolve_catalog_url() -> String {
 }
 
 /// Conditional HTTP fetch (`If-None-Match` / `If-Modified-Since` + `Cache-Control: no-cache`).
+/// Tries direct HTTPS first, then transparently falls back to read-only local upstream proxies
+/// when direct Cloudflare edge connectivity times out on domestic networks.
 /// When `ANCHORIP_CATALOG_PUBKEY_HEX` is embedded at build time, strictly enforces Ed25519
 /// signature verification (`X-AnchorIP-Signature`) over the raw JSON payload.
 pub async fn fetch_remote_conditional(
     etag: Option<&str>,
     last_modified: Option<&str>,
+    fallback_proxies: &[anchor_gateway::ProxyEndpoint],
 ) -> FetchOutcome {
     let url = resolve_catalog_url();
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(6))
-        .user_agent(format!("AnchorIP-Studio/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-    else {
-        return FetchOutcome::Failed;
-    };
+    if let Some(outcome) =
+        fetch_remote_once(&url, etag, last_modified, None, Duration::from_secs(6)).await
+    {
+        return outcome;
+    }
+    for ep in fallback_proxies {
+        if let Some(outcome) =
+            fetch_remote_once(&url, etag, last_modified, Some(ep), Duration::from_secs(8)).await
+        {
+            return outcome;
+        }
+    }
+    FetchOutcome::Failed
+}
 
-    let mut req = client.get(&url).header("Cache-Control", "no-cache");
+async fn fetch_remote_once(
+    url: &str,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+    proxy: Option<&anchor_gateway::ProxyEndpoint>,
+    req_timeout: Duration,
+) -> Option<FetchOutcome> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(req_timeout)
+        .user_agent(format!("AnchorIP-Studio/{}", env!("CARGO_PKG_VERSION")));
+    if let Some(ep) = proxy {
+        let scheme = match ep.protocol {
+            anchor_gateway::ProxyProtocol::Http => "http",
+            anchor_gateway::ProxyProtocol::Socks5 => "socks5h",
+        };
+        let mut p = reqwest::Proxy::all(format!("{scheme}://{}:{}", ep.host.trim(), ep.port)).ok()?;
+        if let Some(user) = ep.username.as_deref().filter(|s| !s.is_empty()) {
+            p = p.basic_auth(user, ep.password.as_deref().unwrap_or(""));
+        }
+        builder = builder.proxy(p);
+    } else {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build().ok()?;
+
+    let mut req = client.get(url).header("Cache-Control", "no-cache");
     if let Some(tag) = etag.filter(|s| !s.trim().is_empty()) {
         req = req.header("If-None-Match", tag);
     }
@@ -1069,15 +1127,13 @@ pub async fn fetch_remote_conditional(
         req = req.header("If-Modified-Since", lm);
     }
 
-    let Ok(resp) = req.send().await else {
-        return FetchOutcome::Failed;
-    };
+    let resp = req.send().await.ok()?;
 
     if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
-        return FetchOutcome::NotModified;
+        return Some(FetchOutcome::NotModified);
     }
     if !resp.status().is_success() {
-        return FetchOutcome::Failed;
+        return None;
     }
 
     let next_etag = resp
@@ -1096,39 +1152,32 @@ pub async fn fetch_remote_conditional(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
 
-    let Ok(body_bytes) = resp.bytes().await else {
-        return FetchOutcome::Failed;
-    };
+    let body_bytes = resp.bytes().await.ok()?;
     if body_bytes.is_empty() || body_bytes.len() > MAX_CATALOG_BYTES {
-        return FetchOutcome::Failed;
+        return None;
     }
 
     if let Some(pubkey_hex) = option_env!("ANCHORIP_CATALOG_PUBKEY_HEX")
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let Some(ref sig) = sig_header else {
-            return FetchOutcome::Failed;
-        };
+        let sig = sig_header.as_ref()?;
         if !verify_ed25519_signature(pubkey_hex, &body_bytes, sig) {
-            return FetchOutcome::Failed;
+            return None;
         }
     }
 
-    let Ok(raw_catalog) = serde_json::from_slice::<ProviderCatalog>(&body_bytes) else {
-        return FetchOutcome::Failed;
-    };
-
+    let raw_catalog = serde_json::from_slice::<ProviderCatalog>(&body_bytes).ok()?;
     let cleaned = sanitize(raw_catalog);
     if !has_valid_content(&cleaned) {
-        return FetchOutcome::Failed;
+        return None;
     }
 
-    FetchOutcome::Updated {
+    Some(FetchOutcome::Updated {
         catalog: Box::new(cleaned),
         etag: next_etag,
         last_modified: next_lm,
-    }
+    })
 }
 
 #[cfg(test)]

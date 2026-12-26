@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "AnchorIP Studio 浏览器助手",
-  "version": "1.0.0",
-  "description": "免改系统代理！在 Chrome / Edge 中一键按应用域名组绑定 AnchorIP Studio 锁定的固定住宅 IP，后台自动同步 PAC 并在标签页徽章实时显示出口地区与熔断状态。",
-  "permissions": ["activeTab", "tabs", "alarms", "storage", "proxy"],
+  "version": "1.1.0",
+  "description": "免改系统代理！在 Chrome / Edge 中一键按应用域名组绑定 AnchorIP Studio 锁定的固定住宅 IP，自动检测代理抢占冲突、锁定 WebRTC 防漏并在标签页实时显示三态实证状态。",
+  "permissions": ["activeTab", "tabs", "alarms", "storage", "proxy", "privacy"],
   "host_permissions": ["http://127.0.0.1/*"],
   "background": {
     "service_worker": "background.js"

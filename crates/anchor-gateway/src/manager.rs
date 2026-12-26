@@ -314,6 +314,58 @@ impl GatewayManager {
         }
     }
 
+    /// Places a line into Fail-Closed `Verifying` preflight state (e.g. cold boot, wake from sleep,
+    /// or upstream switch) without ever weakening an existing `PausedByLock` or `PausedManual` latch.
+    pub fn begin_verifying_line(&self, line_id: &str, reason: String) {
+        let existing_state = self.gate_state_of(line_id);
+        if matches!(
+            existing_state,
+            Some(LineGateState::PausedByLock | LineGateState::PausedManual)
+        ) {
+            return;
+        }
+        self.persisted_pauses
+            .write()
+            .insert(line_id.to_owned(), (LineGateState::Verifying, reason.clone()));
+        if let Some(running) = self.lines.read().get(line_id) {
+            let cur = running.runtime.gate_state();
+            if matches!(cur, LineGateState::PausedByLock | LineGateState::PausedManual) {
+                return;
+            }
+            running
+                .runtime
+                .gate
+                .store(LineGateState::Verifying.as_u8(), Ordering::Release);
+            *running.runtime.pause_reason.write() = Some(reason);
+            let old_token = {
+                let mut guard = running.runtime.tunnel_cancel.write();
+                std::mem::replace(&mut *guard, CancellationToken::new())
+            };
+            old_token.cancel();
+        }
+    }
+
+    /// Releases a `Verifying` line back to `Active` after live exit verification succeeds.
+    /// SECURITY INVARIANT: Never unlatches `PausedByLock` or `PausedManual`.
+    pub fn complete_verifying_line(&self, line_id: &str) {
+        {
+            let mut persisted = self.persisted_pauses.write();
+            if matches!(persisted.get(line_id), Some((LineGateState::Verifying, _))) {
+                persisted.remove(line_id);
+            }
+        }
+        if let Some(running) = self.lines.read().get(line_id)
+            && running.runtime.gate_state() == LineGateState::Verifying
+        {
+            *running.runtime.tunnel_cancel.write() = CancellationToken::new();
+            *running.runtime.pause_reason.write() = None;
+            running
+                .runtime
+                .gate
+                .store(LineGateState::Active.as_u8(), Ordering::Release);
+        }
+    }
+
     pub fn gate_state_of(&self, line_id: &str) -> Option<LineGateState> {
         if let Some(running) = self.lines.read().get(line_id) {
             return Some(running.runtime.gate_state());

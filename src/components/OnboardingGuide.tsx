@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   ArrowRight,
   Check,
   CheckCircle2,
@@ -22,11 +23,13 @@ import {
   SITE_ROUTING_PRESETS,
   type SiteRoutingPreset,
 } from '../data/routing-presets'
+import { maskIpDisplay } from '../data/geo-places'
 import { BrandIcon, WORKSPACE_PRESETS } from '../data/workspace-presets'
 import type {
   ChainMode,
   DashboardState,
   FixedLineConfig,
+  ProbeReport,
   ProxyProtocol,
   WorkspaceConfig,
 } from '../types'
@@ -39,6 +42,7 @@ export function OnboardingGuide({
   state,
   bi,
   busy,
+  masked = false,
   canDismiss,
   onDismiss,
   onCheckUpstream,
@@ -55,10 +59,13 @@ export function OnboardingGuide({
   state: DashboardState
   bi: (zh: string, en: string) => string
   busy: string | null
+  masked?: boolean
   canDismiss: boolean
   onDismiss: () => void
   onCheckUpstream: () => void
-  onCreateAndProbeLine: (line: FixedLineConfig) => Promise<FixedLineConfig | null>
+  onCreateAndProbeLine: (
+    line: FixedLineConfig,
+  ) => Promise<{ line: FixedLineConfig; report: ProbeReport | null } | null>
   onCreateWorkspace: (ws: WorkspaceConfig) => Promise<WorkspaceConfig | null>
   onLaunchWorkspace: (id: string) => void
   onBatchUpsertPacRules: (domains: string[], lineId: string, note?: string) => Promise<void>
@@ -85,6 +92,7 @@ export function OnboardingGuide({
   const [jumpPass, setJumpPass] = useState('')
   const [createdLineId, setCreatedLineId] = useState<string | null>(config.lines[0]?.id ?? null)
   const [createdWsId, setCreatedWsId] = useState<string | null>(config.workspaces[0]?.id ?? null)
+  const [step2Issue, setStep2Issue] = useState<string | null>(null)
 
   // Standalone step-by-step IP / Port / Credentials dialog state for beginners
   const [manualDialogOpen, setManualDialogOpen] = useState(false)
@@ -205,11 +213,14 @@ export function OnboardingGuide({
 
   const handleStep2Submit = async () => {
     if (!parsed || !jumpValid) return
-    const saved = await onCreateAndProbeLine({
-      id: '',
+    setStep2Issue(null)
+    const existingDraft =
+      createdLineId ? config.lines.find((l) => l.id === createdLineId) : undefined
+    const res = await onCreateAndProbeLine({
+      id: existingDraft?.id ?? '',
       name: lineName.trim() || parsed.label || bi('主力固定 IP 01', 'Primary Fixed IP 01'),
-      regionTag: '',
-      localPort: 0,
+      regionTag: existingDraft?.regionTag ?? '',
+      localPort: existingDraft?.localPort ?? 0,
       enabled: true,
       chainMode,
       jump:
@@ -240,9 +251,22 @@ export function OnboardingGuide({
       monthlyCostUsd: null,
       note: '',
     })
-    if (saved) {
-      setCreatedLineId(saved.id)
-      setStep(3)
+    if (res?.line) {
+      setCreatedLineId(res.line.id)
+      const rep = res.report
+      if (rep?.ok && !rep.lockTriggered && !rep.rotationDetected) {
+        setStep2Issue(null)
+        setStep(3)
+      } else {
+        setStep2Issue(
+          rep?.lockMessage ||
+            rep?.error ||
+            bi(
+              '当前代理尚未连通或未通过静态出口核验：请核对连接方式（国内网络请选常规两跳）与账号密码后重新点击验货锁定。',
+              'Verification failed — check connection mode and proxy credentials, then retry.',
+            ),
+        )
+      }
     }
   }
 
@@ -537,6 +561,25 @@ export function OnboardingGuide({
             </div>
           )}
 
+          {step2Issue && (
+            <div
+              style={{
+                background: 'var(--gh-danger-bg)',
+                border: '1px solid var(--gh-danger-border)',
+                color: 'var(--gh-danger-fg)',
+                borderRadius: 8,
+                padding: '9px 12px',
+                fontSize: 12,
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+              }}
+            >
+              <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+              <span>{step2Issue}</span>
+            </div>
+          )}
+
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
               <label style={{ display: 'flex', alignItems: 'center', gap: 7, cursor: 'pointer', fontSize: 12.5 }}>
@@ -716,59 +759,95 @@ export function OnboardingGuide({
       {/* Step 3: Equal 2-Choice — Lightweight Website Checklist vs Isolated Anti-Leak Browser */}
       {step === 3 && (
         <div className="onboarding-body">
-          {activeLine && (
-            <div
-              style={{
-                background: 'var(--emerald-soft)',
-                border: '1px solid color-mix(in srgb, var(--emerald) 35%, var(--border))',
-                borderRadius: 9,
-                padding: '9px 12px',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 10,
-                flexWrap: 'wrap',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <Sparkles size={15} color="var(--emerald)" />
-                <strong>{activeLine.name}</strong>
-                <span className="pill pill-info mono">:{activeLine.localPort}</span>
-                {activeProbe?.ok && activeProbe.exitIp ? (
-                  <span className="pill pill-ok mono">
-                    {activeProbe.exitIp} · {activeProbe.grade} ({activeProbe.score}{bi('分', 'pt')})
-                  </span>
-                ) : (
-                  <span className="pill">{bi('已创建本地通道', 'Channel Ready')}</span>
-                )}
-              </div>
-              {step3Mode === 'browser' && activeWs ? (
-                <button
-                  type="button"
-                  className="btn btn-emerald btn-sm"
-                  disabled={busy !== null}
-                  onClick={() => onLaunchWorkspace(activeWs.id)}
+          {activeLine &&
+            (() => {
+              const probeIssue = Boolean(
+                activeProbe &&
+                  (!activeProbe.ok || activeProbe.lockTriggered || activeProbe.rotationDetected),
+              )
+              return (
+                <div
+                  style={{
+                    background: probeIssue ? 'var(--gh-warn-bg)' : 'var(--emerald-soft)',
+                    border: probeIssue
+                      ? '1px solid var(--gh-warn-border)'
+                      : '1px solid color-mix(in srgb, var(--emerald) 35%, var(--border))',
+                    borderRadius: 9,
+                    padding: '9px 12px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 10,
+                    flexWrap: 'wrap',
+                  }}
                 >
-                  <Play size={12} />
-                  {bi(`立即打开「${activeWs.name}」`, `Launch "${activeWs.name}"`)}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="btn btn-emerald btn-sm"
-                  onClick={() =>
-                    onCopyText(
-                      `${config.localApiPort || 18199}:${config.apiToken}`,
-                      bi('已复制浏览器助手连接码！粘贴进 Chrome/Edge 插件即可自动生效', 'Copied Extension Code'),
-                    )
-                  }
-                >
-                  <Copy size={12} />
-                  {bi('复制浏览器插件连接码', 'Copy Extension Code')}
-                </button>
-              )}
-            </div>
-          )}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    {probeIssue ? (
+                      <AlertTriangle size={15} color="var(--gh-warn-fg)" />
+                    ) : (
+                      <Sparkles size={15} color="var(--emerald)" />
+                    )}
+                    <strong>{activeLine.name}</strong>
+                    <span className="pill pill-info mono">
+                      :{masked ? '••••' : activeLine.localPort}
+                    </span>
+                    {probeIssue ? (
+                      <span className="pill pill-warn">
+                        {activeProbe?.rotationDetected
+                          ? bi('检出轮换跳变 · 已防漏拦截', 'Rotating Exit · Blocked')
+                          : activeProbe?.lockTriggered
+                            ? bi('出口变动 · 已防漂移拦截', 'Drift Locked')
+                            : bi('待排查连通性', 'Probe Failed')}
+                      </span>
+                    ) : activeProbe?.ok && activeProbe.exitIp ? (
+                      <span className="pill pill-ok mono">
+                        {maskIpDisplay(activeProbe.exitIp, masked)} · {activeProbe.grade} (
+                        {activeProbe.score}
+                        {bi('分', 'pt')})
+                      </span>
+                    ) : (
+                      <span className="pill">{bi('已创建本地通道', 'Channel Ready')}</span>
+                    )}
+                  </div>
+                  {probeIssue ? (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => setStep(2)}
+                    >
+                      {bi('返回上一步排查修改', 'Back to Fix Line')}
+                    </button>
+                  ) : step3Mode === 'browser' && activeWs ? (
+                    <button
+                      type="button"
+                      className="btn btn-emerald btn-sm"
+                      disabled={busy !== null}
+                      onClick={() => onLaunchWorkspace(activeWs.id)}
+                    >
+                      <Play size={12} />
+                      {bi(`立即打开「${activeWs.name}」`, `Launch "${activeWs.name}"`)}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-emerald btn-sm"
+                      onClick={() =>
+                        onCopyText(
+                          `${config.localApiPort || 18199}:${config.apiToken}`,
+                          bi(
+                            '已复制浏览器助手连接码！粘贴进 Chrome/Edge 插件即可自动生效',
+                            'Copied Extension Code',
+                          ),
+                        )
+                      }
+                    >
+                      <Copy size={12} />
+                      {bi('复制浏览器插件连接码', 'Copy Extension Code')}
+                    </button>
+                  )}
+                </div>
+              )
+            })()}
 
           {/* Equal 2-Mode Toggle */}
           <div className="grid-2" style={{ gap: 9 }}>

@@ -80,6 +80,9 @@ pub enum LineGateState {
     PausedByLock,
     PausedManual,
     Stopped,
+    /// Fail-Closed preflight gate held on cold boot, system wake, or upstream switch
+    /// until live exit verification confirms the locked baseline IP.
+    Verifying,
 }
 
 impl LineGateState {
@@ -89,6 +92,7 @@ impl LineGateState {
             Self::PausedByLock => 1,
             Self::PausedManual => 2,
             Self::Stopped => 3,
+            Self::Verifying => 4,
         }
     }
 
@@ -97,9 +101,60 @@ impl LineGateState {
             0 => Self::Active,
             1 => Self::PausedByLock,
             2 => Self::PausedManual,
+            4 => Self::Verifying,
             _ => Self::Stopped,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    pub label: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
+    pub line_id: String,
+    pub line_name: String,
+    pub expected_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cdp_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disallowed_local_ports: Vec<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BypassSocketLeak {
+    pub protocol: String,
+    pub remote_addr: String,
+    pub remote_port: u16,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessBypassAudit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    pub label: String,
+    pub source: String,
+    pub pid: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_pids: Vec<u32>,
+    pub process_name: String,
+    pub line_id: String,
+    pub line_name: String,
+    pub expected_port: u16,
+    pub via_gateway_count: usize,
+    pub direct_bypass_count: usize,
+    pub leaks: Vec<BypassSocketLeak>,
+    pub status: String,
+    pub audited_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

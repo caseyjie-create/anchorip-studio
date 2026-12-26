@@ -43,7 +43,7 @@ export function createStudioMcpHandler({ baseUrl, token, fetchImpl = fetch }) {
         id,
         result: {
           protocolVersion: '2024-11-05',
-          serverInfo: { name: 'anchorip-studio-mcp', version: '1.0.0' },
+          serverInfo: { name: 'anchorip-studio-mcp', version: '1.1.0' },
           capabilities: { tools: {} },
         },
       }
@@ -71,7 +71,13 @@ export function createStudioMcpHandler({ baseUrl, token, fetchImpl = fetch }) {
           data = await apiGet(`/api/v1/observe?domain=${encodeURIComponent(domain)}`)
         } else if (name === 'diagnose_status') {
           const st = await apiGet('/api/v1/status')
-          const paused = (st.snapshots || []).filter((s) => s.gateState === 'pausedByLock')
+          const snaps = st.snapshots || []
+          const paused = snaps.filter((s) => s.gateState === 'pausedByLock')
+          const verifying = snaps.filter((s) => s.gateState === 'verifying')
+          const pausedManual = snaps.filter((s) => s.gateState === 'pausedManual')
+          const rotating = (st.lines || [])
+            .filter((l) => st.probes?.[l.id]?.rotationDetected)
+            .map((l) => ({ name: l.name, port: l.localPort, witnessIps: st.probes?.[l.id]?.witnessIps || [] }))
           data = {
             version: st.version,
             upstreamReachable: Boolean(st.upstreamHealth?.reachable),
@@ -79,6 +85,10 @@ export function createStudioMcpHandler({ baseUrl, token, fetchImpl = fetch }) {
             totalLines: (st.lines || []).length,
             pausedByLockCount: paused.length,
             pausedLines: paused.map((p) => ({ name: p.lineName, port: p.localPort, reason: p.pauseReason })),
+            verifyingCount: verifying.length,
+            verifyingLines: verifying.map((v) => ({ name: v.lineName, port: v.localPort, reason: v.pauseReason })),
+            pausedManualCount: pausedManual.length,
+            rotatingLines: rotating,
             pacRuleCount: (st.pacRules || []).length,
           }
         } else {

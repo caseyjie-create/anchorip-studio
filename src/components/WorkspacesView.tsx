@@ -1315,6 +1315,42 @@ export function WorkspacesView({
                                   : bi('应用', 'App')}
                             </span>
                             {paused && <span className="pill pill-error">{bi('已自动拦截', 'Paused')}</span>}
+                            {snap?.gateState === 'verifying' && (
+                              <span className="pill pill-warn">{bi('零真空复核中', 'Verifying')}</span>
+                            )}
+                            {rt?.receiptState === 'bypass_alert' && (
+                              <span
+                                className="pill pill-error mono"
+                                title={bi(
+                                  `OS 级旁路审计检测到 PID ${rt.activePid} 存在 ${rt.bypassLeaks} 条绕过固定端口的连接！`,
+                                  `OS bypass audit caught ${rt.bypassLeaks} leak(s) for PID ${rt.activePid}`,
+                                )}
+                              >
+                                🔴 {bi(`旁路泄漏 (${rt.bypassLeaks})`, `Bypass (${rt.bypassLeaks})`)}
+                              </span>
+                            )}
+                            {rt?.receiptState === 'verified_traffic' && (
+                              <span
+                                className="pill pill-ok mono"
+                                title={bi(
+                                  `OS 级实证：PID ${rt.activePid} 正经由固定端口转发（${rt.gatewayHits} 次命中，0 旁路直连）`,
+                                  `Verified: PID ${rt.activePid} routing via fixed port (${rt.gatewayHits} hits, 0 bypass)`,
+                                )}
+                              >
+                                🛡️ {bi(`已实证 · ${rt.gatewayHits}命中 · 0旁路`, `Verified · ${rt.gatewayHits} hits`)}
+                              </span>
+                            )}
+                            {rt?.receiptState === 'waiting_traffic' && rt.activePid && (
+                              <span
+                                className="pill pill-warn mono"
+                                title={bi(
+                                  `工作空间 PID ${rt.activePid} 已启动，正在等待首次网络请求进入 :${line?.localPort ?? ''}`,
+                                  `PID ${rt.activePid} running, waiting for first request into :${line?.localPort ?? ''}`,
+                                )}
+                              >
+                                ⏳ PID {rt.activePid} · {bi('等待进端口', 'Waiting traffic')}
+                              </span>
+                            )}
                           </div>
                           <div className="muted" style={{ marginTop: 2 }}>
                             {line ? (

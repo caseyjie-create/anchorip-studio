@@ -114,22 +114,34 @@ function buildFiveChecks(
             detail: bi('部分风控字段未返回', 'Fields unavailable'),
           }
 
-  const dualSource: FiveCheckItem = report.dualSourceMatch
+  const dualSource: FiveCheckItem = report.rotationDetected
     ? {
-        label: bi('4. 双站交叉核验一致', '4. Dual-Source Verification'),
-        status: 'ok',
-        detail: bi('两个独立检测站看到的出口完全一致', 'Both independent sources agree'),
+        label: bi('4. 三源防伪装 + 双建连防轮换', '4. 3-Witness Anti-Rotation Check'),
+        status: 'bad',
+        detail: bi(
+          `检测到多个不同出口 IP（${(report.witnessIps ?? []).map((x) => maskIpDisplay(x, masked)).join(' / ')}），疑似伪静态/短周期轮换代理！`,
+          `Multiple exit IPs seen (${(report.witnessIps ?? []).map((x) => maskIpDisplay(x, masked)).join(' / ')}) — rotating proxy!`,
+        ),
       }
-    : {
-        label: bi('4. 双站交叉核验一致', '4. Dual-Source Verification'),
-        status: 'warn',
-        detail: report.secondaryIp
-          ? bi(
-              `次源返回 ${maskIpDisplay(report.secondaryIp, masked)}`,
-              `Secondary saw ${maskIpDisplay(report.secondaryIp, masked)}`,
-            )
-          : bi('仅单源响应，建议复测', 'Single source response only'),
-      }
+    : report.dualSourceMatch
+      ? {
+          label: bi('4. 三源防伪装 + 双建连防轮换', '4. 3-Witness Anti-Rotation Check'),
+          status: 'ok',
+          detail:
+            (report.witnessCount ?? 2) >= 3
+              ? bi('三源独立见证（含自有边缘）+ 间隔双建连出口完全一致', '3 independent witnesses + fresh redial all agree')
+              : bi('多源独立见证与双次建连看到的出口完全一致', 'Independent witnesses + fresh redial agree'),
+        }
+      : {
+          label: bi('4. 三源防伪装 + 双建连防轮换', '4. 3-Witness Anti-Rotation Check'),
+          status: 'warn',
+          detail: report.secondaryIp
+            ? bi(
+                `次源返回 ${maskIpDisplay(report.secondaryIp, masked)}`,
+                `Secondary saw ${maskIpDisplay(report.secondaryIp, masked)}`,
+              )
+            : bi('仅单源响应，建议复测', 'Single source response only'),
+        }
 
   const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone
   const tzMatch: FiveCheckItem = report.timezone
@@ -176,10 +188,11 @@ function siteStatusLabel(status: string, bi: (zh: string, en: string) => string)
 async function renderAcceptancePng(
   report: ProbeReport,
   lineName: string,
-  checks: FiveCheckItem[],
   siteResults: SiteCheckResult[] | undefined,
   bi: (zh: string, en: string) => string,
 ): Promise<Blob> {
+  // Always enforce masked=true for exported images so witness/secondary IPs never leak in plaintext.
+  const checks = buildFiveChecks(report, bi, true)
   const hasSites = Boolean(siteResults && siteResults.length > 0)
   const width = 920
   const height = hasSites ? 566 : 470
@@ -335,12 +348,13 @@ async function renderAcceptancePng(
 async function renderRefundEvidencePng(
   report: ProbeReport,
   lineName: string,
-  checks: FiveCheckItem[],
   siteResults: SiteCheckResult[] | undefined,
   healthSummary: LineHealthSummary | undefined,
   providerName: string | null | undefined,
   bi: (zh: string, en: string) => string,
 ): Promise<Blob> {
+  // Always enforce masked=true for exported evidence sheets regardless of UI privacy toggle.
+  const checks = buildFiveChecks(report, bi, true)
   const width = 940
   const height = 650
   const canvas = document.createElement('canvas')
@@ -577,7 +591,7 @@ export function PurityScorecard({
   const handleCopyImage = async () => {
     setExporting(true)
     try {
-      const blob = await renderAcceptancePng(report, lineName, checks, siteResults, bi)
+      const blob = await renderAcceptancePng(report, lineName, siteResults, bi)
       if ('ClipboardItem' in window && navigator.clipboard?.write) {
         await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
         onNotify('ok', bi('已复制脱敏五项验收体检图（自动隐藏 IP 后两段）', 'Copied redacted PNG acceptance card'))
@@ -594,7 +608,7 @@ export function PurityScorecard({
   const handleDownloadPng = async () => {
     setExporting(true)
     try {
-      const blob = await renderAcceptancePng(report, lineName, checks, siteResults, bi)
+      const blob = await renderAcceptancePng(report, lineName, siteResults, bi)
       const url = URL.createObjectURL(blob)
       const a = document.createElement('a')
       a.href = url
@@ -615,7 +629,6 @@ export function PurityScorecard({
       const blob = await renderRefundEvidencePng(
         report,
         lineName,
-        checks,
         siteResults,
         healthSummary,
         providerName,

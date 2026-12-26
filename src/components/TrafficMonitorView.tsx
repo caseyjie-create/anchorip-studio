@@ -18,11 +18,16 @@ import {
   Trash2,
 } from 'lucide-react'
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
-import { openExternal, verifyTargetRoute } from '../api'
+import { auditProcessBypasses, openExternal, verifyTargetRoute } from '../api'
 import { maskIpDisplay } from '../data/geo-places'
-import type { ConnectionRecord, DashboardState, RouteVerifyResult } from '../types'
+import type {
+  ConnectionRecord,
+  DashboardState,
+  ProcessBypassAudit,
+  RouteVerifyResult,
+} from '../types'
 
-type MonitorTab = 'trace' | 'hogs' | 'matrix'
+type MonitorTab = 'trace' | 'bypass' | 'hogs' | 'matrix'
 
 function formatBytes(n: number) {
   if (n < 1024) return `${n} B`
@@ -133,10 +138,27 @@ export function TrafficMonitorView({
     prevRef.current = { ts: now, up: totalUp, down: totalDown }
   }, [totalUp, totalDown, activeConns])
 
-  // "Am I walking the right IP?" route verifier
+  // "Am I walking the right IP?" 4-in-1 route verifier + OS process bypass auditor
   const [verifyDomain, setVerifyDomain] = useState<string>('claude.ai')
   const [verifyBusy, setVerifyBusy] = useState<boolean>(false)
   const [verifyResult, setVerifyResult] = useState<RouteVerifyResult | null>(null)
+  const [auditBusy, setAuditBusy] = useState<boolean>(false)
+  const [manualAudits, setManualAudits] = useState<ProcessBypassAudit[] | null>(null)
+  const bypassAudits = manualAudits ?? state.bypassAudits ?? []
+  const bypassLeakTotal = useMemo(
+    () => bypassAudits.reduce((sum, a) => sum + a.directBypassCount, 0),
+    [bypassAudits],
+  )
+
+  const handleRunBypassAudit = async () => {
+    setAuditBusy(true)
+    try {
+      const res = await auditProcessBypasses()
+      setManualAudits(res)
+    } finally {
+      setAuditBusy(false)
+    }
+  }
 
   const activeVerifyLine =
     (lineFilter !== 'all' ? config.lines.find((l) => l.id === lineFilter) : null) ??
@@ -427,7 +449,11 @@ export function TrafficMonitorView({
                         >
                           <span
                             className={`dot ${
-                              s.gateState === 'active' ? 'dot-ok' : 'dot-danger'
+                              s.gateState === 'active'
+                                ? 'dot-ok'
+                                : s.gateState === 'verifying'
+                                  ? 'dot-warn'
+                                  : 'dot-danger'
                             }`}
                           />
                           <strong
@@ -471,11 +497,13 @@ export function TrafficMonitorView({
                           style={{
                             width: `${pct}%`,
                             background:
-                              s.gateState !== 'active'
-                                ? 'var(--gh-danger-fg)'
-                                : limitMb && pct >= 90
-                                  ? 'var(--gh-warn-fg)'
-                                  : undefined,
+                              s.gateState === 'verifying'
+                                ? 'var(--gh-warn-fg)'
+                                : s.gateState !== 'active'
+                                  ? 'var(--gh-danger-fg)'
+                                  : limitMb && pct >= 90
+                                    ? 'var(--gh-warn-fg)'
+                                    : undefined,
                           }}
                         />
                       </div>
@@ -584,6 +612,50 @@ export function TrafficMonitorView({
                 </div>
                 <div
                   style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+                    gap: 6,
+                    fontSize: 11,
+                  }}
+                >
+                  <div className="mono muted">
+                    ① {bi('规则', 'Rule')}:{' '}
+                    <strong style={{ color: 'var(--gh-fg)' }}>
+                      {verifyResult.bypassed
+                        ? bi(`省流直连 (${verifyResult.matchedBypassDomain})`, `Bypassed`)
+                        : verifyResult.pacMatched
+                          ? bi(`已绑定 (${verifyResult.matchedRuleDomain})`, `Bound`)
+                          : bi('未进 PAC 名单', 'Unbound')}
+                    </strong>
+                  </div>
+                  <div className="mono muted">
+                    ② {bi('远端实测', 'Remote Exit')}:{' '}
+                    <strong style={{ color: verifyResult.matchesExpectedExit ? 'var(--gh-success-fg)' : 'var(--gh-danger-fg)' }}>
+                      {verifyResult.observedExitIp
+                        ? `${maskIpDisplay(verifyResult.observedExitIp, masked)} (${verifyResult.latencyMs ?? 0}ms${verifyResult.witnessConsistent === false ? ' · 多源分歧!' : ''})`
+                        : bi('未连出', 'Failed')}
+                    </strong>
+                  </div>
+                  <div className="mono muted">
+                    ③ {bi('60秒真走流', '60s Gateway Hits')}:{' '}
+                    <strong style={{ color: (verifyResult.recentGatewayHits60s ?? 0) > 0 ? 'var(--gh-success-fg)' : 'var(--gh-fg)' }}>
+                      {(verifyResult.recentGatewayHits60s ?? 0) > 0
+                        ? bi(
+                            `${verifyResult.recentGatewayHits60s} 条 (${(verifyResult.recentProcesses ?? []).join(', ') || 'local'})`,
+                            `${verifyResult.recentGatewayHits60s} hits`,
+                          )
+                        : bi('近 60 秒 0 连接（刷新目标页后复测）', '0 hits in 60s')}
+                    </strong>
+                  </div>
+                  <div className="mono muted">
+                    ④ {bi('旁路审计', 'OS Bypass')}:{' '}
+                    <strong style={{ color: (verifyResult.bypassLeakCount ?? 0) > 0 ? 'var(--gh-danger-fg)' : 'var(--gh-fg)' }}>
+                      {verifyResult.bypassSummary || bi('0 旁路泄漏', '0 Leaks')}
+                    </strong>
+                  </div>
+                </div>
+                <div
+                  style={{
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'space-between',
@@ -592,12 +664,10 @@ export function TrafficMonitorView({
                   }}
                 >
                   <span className="mono muted" style={{ fontSize: 11 }}>
-                    {verifyResult.observedExitIp
-                      ? bi(
-                          `出口: ${maskIpDisplay(verifyResult.observedExitIp, masked)} · :${masked ? '••••' : verifyResult.localPort ?? '—'} · ${verifyResult.latencyMs ?? 0}ms`,
-                          `Exit: ${maskIpDisplay(verifyResult.observedExitIp, masked)} · :${masked ? '••••' : verifyResult.localPort ?? '—'}`,
-                        )
-                      : bi('请先检查专线连通性', 'Check line status first')}
+                    {bi(
+                      `端口 :${masked ? '••••' : verifyResult.localPort ?? '—'} · 哨兵新鲜度 ${verifyResult.probeAgeSecs != null ? `${verifyResult.probeAgeSecs}s` : '—'}`,
+                      `Port :${masked ? '••••' : verifyResult.localPort ?? '—'} · Age ${verifyResult.probeAgeSecs != null ? `${verifyResult.probeAgeSecs}s` : '—'}`,
+                    )}
                   </span>
                   {!verifyResult.pacMatched && !verifyResult.bypassed && verifyResult.lineId && (
                     <button
@@ -653,6 +723,28 @@ export function TrafficMonitorView({
             </button>
             <button
               type="button"
+              className={`gh-underline-tab ${activeTab === 'bypass' ? 'active' : ''}`}
+              onClick={() => setActiveTab('bypass')}
+            >
+              {bypassLeakTotal > 0 ? (
+                <ShieldAlert size={13} color="var(--gh-danger-fg)" />
+              ) : (
+                <ShieldCheck size={13} color="var(--gh-success-fg)" />
+              )}
+              <span>{bi('OS 进程旁路审计', 'Process Bypass Audit')}</span>
+              <span
+                className="gh-counter"
+                style={
+                  bypassLeakTotal > 0
+                    ? { background: 'var(--gh-danger-bg)', color: 'var(--gh-danger-fg)' }
+                    : undefined
+                }
+              >
+                {bypassLeakTotal > 0 ? `${bypassLeakTotal}!` : bypassAudits.length}
+              </span>
+            </button>
+            <button
+              type="button"
               className={`gh-underline-tab ${activeTab === 'hogs' ? 'active' : ''}`}
               onClick={() => setActiveTab('hogs')}
             >
@@ -704,6 +796,18 @@ export function TrafficMonitorView({
                   {bi('清空已结束', 'Clear')}
                 </button>
               </>
+            )}
+
+            {activeTab === 'bypass' && (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={auditBusy}
+                onClick={() => void handleRunBypassAudit()}
+              >
+                <RefreshCw size={11} />
+                {auditBusy ? bi('只读审计中…', 'Auditing…') : bi('立即 OS 级只读审计', 'Run OS Audit Now')}
+              </button>
             )}
 
             {activeTab === 'matrix' && activeVerifyLine && (
@@ -845,6 +949,8 @@ export function TrafficMonitorView({
                       const probe = probes[c.lineId]
                       const isBlocked = c.inboundProtocol === 'blocked'
                       const hasErr = Boolean(c.error)
+                      const dialFailed = !isBlocked && hasErr && c.bytesDown === 0
+                      const hasVerifiedProbe = Boolean(probe?.ok && probe?.exitIp)
                       const expanded = expandedConnId === c.id
                       const verifiedIp = maskIpDisplay(probe?.exitIp ?? line?.lockedIp, masked)
                       const cc = probe?.countryCode ?? line?.lockedCountryCode
@@ -943,8 +1049,44 @@ export function TrafficMonitorView({
                                     fontSize: 11.5,
                                   }}
                                 >
-                                  {bi('未放行（防漂移物理切断）', 'Cut by Kill-Switch')}
+                                  {bi('未放行（防漏闸门拦截）', 'Cut by Fail-Closed Gate')}
                                 </span>
+                              ) : dialFailed ? (
+                                <span
+                                  style={{
+                                    color: 'var(--gh-warn-fg)',
+                                    fontWeight: 600,
+                                    fontSize: 11.5,
+                                  }}
+                                >
+                                  {bi('未连出（代理拨号失败）', 'Dial Failed')}
+                                </span>
+                              ) : !hasVerifiedProbe ? (
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
+                                  <span
+                                    style={{
+                                      fontWeight: 600,
+                                      fontSize: 11.5,
+                                      color: 'var(--gh-warn-fg)',
+                                      overflow: 'hidden',
+                                      textOverflow: 'ellipsis',
+                                      whiteSpace: 'nowrap',
+                                    }}
+                                  >
+                                    {bi('待体检核实出口', 'Exit Unverified')}
+                                  </span>
+                                  <span
+                                    className="muted"
+                                    style={{
+                                      fontSize: 10.5,
+                                      overflow: 'hidden',
+                                      textOverflow: 'ellipsis',
+                                      whiteSpace: 'nowrap',
+                                    }}
+                                  >
+                                    {c.lineName}
+                                  </span>
+                                </div>
                               ) : (
                                 <div style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
                                   <span
@@ -952,7 +1094,10 @@ export function TrafficMonitorView({
                                     style={{
                                       fontWeight: 600,
                                       fontSize: 11.5,
-                                      color: hasErr ? 'var(--gh-warn-fg)' : 'var(--gh-success-fg)',
+                                      color:
+                                        hasErr || probe?.rotationDetected
+                                          ? 'var(--gh-warn-fg)'
+                                          : 'var(--gh-success-fg)',
                                       overflow: 'hidden',
                                       textOverflow: 'ellipsis',
                                       whiteSpace: 'nowrap',
@@ -1059,7 +1204,112 @@ export function TrafficMonitorView({
           </>
         )}
 
-        {/* TAB 2: Top-5 Traffic Hogs */}
+        {/* TAB 2: OS-Level Read-Only Process Bypass Audit */}
+        {activeTab === 'bypass' && (
+          <div className="gh-box-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div className="muted" style={{ fontSize: 12 }}>
+              {bi(
+                '纯只读调用系统 Socket 表（零虚拟网卡驱动、无需管理员权限），核查已启动的隔离浏览器、终端与绑定软件是否 100% 走分配的 :1810x 端口；一旦发现绕过端口直连公网 IPv4/IPv6 或误连 Clash/v2rayN 端口立即标红报警。',
+                'Strictly read-only OS TCP IPv4/IPv6 socket inspection (zero TUN driver, zero elevation). Verifies tracked workspaces & bound apps route 100% via :1810x with zero direct public or other-proxy leaks.',
+              )}
+            </div>
+            {bypassAudits.length === 0 ? (
+              <div className="empty-state">
+                {bi(
+                  '当前暂无运行中的隔离工作空间或绑定桌面软件进程。从「分流与场景」启动隔离浏览器 / 终端后，这里会实时展示 OS 级 0 旁路实证结果。',
+                  'No running tracked workspaces or bound desktop app processes yet. Launch an isolated browser/terminal to see live zero-bypass proof.',
+                )}
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {bypassAudits.map((a) => {
+                  const hasLeak = a.directBypassCount > 0
+                  const verified = a.status === 'verified_zero_bypass'
+                  return (
+                    <div
+                      key={`${a.source}:${a.pid}:${a.expectedPort}`}
+                      style={{
+                        borderRadius: 10,
+                        padding: '10px 12px',
+                        border: `1px solid ${
+                          hasLeak
+                            ? 'var(--gh-danger-border)'
+                            : verified
+                              ? 'var(--gh-success-border)'
+                              : 'var(--gh-border-muted)'
+                        }`,
+                        background: hasLeak
+                          ? 'var(--gh-danger-bg)'
+                          : verified
+                            ? 'var(--gh-success-tint)'
+                            : 'var(--gh-subtle)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <strong>{a.label}</strong>
+                          <span className="gh-label mono">
+                            {a.processName} · PID {a.pid}
+                          </span>
+                          <span className="gh-label mono">
+                            {a.lineName} (:{masked ? '••••' : a.expectedPort})
+                          </span>
+                        </div>
+                        {hasLeak ? (
+                          <span className="pill pill-error">
+                            🔴 {bi(`发现 ${a.directBypassCount} 条旁路泄漏`, `${a.directBypassCount} Bypass Leak(s)`)}
+                          </span>
+                        ) : verified ? (
+                          <span className="pill pill-ok">
+                            🛡️ {bi(`0 旁路实证 · ${a.viaGatewayCount} 条经网关`, `Zero Bypass · ${a.viaGatewayCount} via Gateway`)}
+                          </span>
+                        ) : (
+                          <span className="pill">
+                            🟡 {bi('进程在线 · 暂无活跃外联', 'Alive · Idle')}
+                          </span>
+                        )}
+                      </div>
+                      {a.leaks.length > 0 && (
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, fontSize: 11.5 }}>
+                          {a.leaks.map((lk, idx) => (
+                            <span
+                              key={idx}
+                              className="gh-label gh-label-danger mono"
+                              title={
+                                lk.kind === 'other_local_proxy'
+                                  ? bi('绕过 AnchorIP 端口连到了其他本地代理工具', 'Bypassed to another local proxy port')
+                                  : bi('绕过代理直连了公网地址', 'Direct public IP bypass')
+                              }
+                            >
+                              {lk.protocol.toUpperCase()} → {maskIpDisplay(lk.remoteAddr, masked)}:{lk.remotePort} (
+                              {lk.kind === 'other_local_proxy'
+                                ? bi('其他本地代理', 'Other Proxy')
+                                : bi('公网直连泄漏', 'Direct Public')}
+                              )
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* TAB 3: Top-5 Traffic Hogs */}
         {activeTab === 'hogs' && (
           <div className="gh-box-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div className="muted" style={{ fontSize: 12 }}>

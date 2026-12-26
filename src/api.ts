@@ -17,6 +17,7 @@ import type {
   LineRuntimeSnapshot,
   LocalRoutingPresetsResponse,
   ProbeReport,
+  ProcessBypassAudit,
   ProtectionMode,
   ProviderCatalog,
   ProxyEndpoint,
@@ -51,6 +52,7 @@ export async function saveStudioSettings(patch: {
   theme?: string
   guardEnabled?: boolean
   guardIntervalSecs?: number
+  sentinelIntervalSecs?: number
   minimizeToTray?: boolean
   launchAtLogin?: boolean
   startMinimized?: boolean
@@ -505,7 +507,7 @@ export async function previewTelemetryPayload(): Promise<L2TelemetryPayload> {
       schemaVersion: 2,
       deviceHash: '9f84c2a17e0d5b31a6c8e412',
       installCohortDate: '2026-12-25',
-      appVersion: '1.0.0',
+      appVersion: '1.1.0',
       buildChannel: 'official',
       os: 'windows',
       arch: 'x86_64',
@@ -578,6 +580,22 @@ export async function recordPartnerClick(targetId: string): Promise<void> {
     return
   }
   return invoke<void>('record_partner_click', { targetId })
+}
+
+export async function downloadAndInstallUpdate(params: {
+  version: string
+  downloadUrl: string
+  expectedSha256?: string | null
+}): Promise<string> {
+  if (!isTauri()) {
+    window.open(params.downloadUrl, '_blank', 'noopener,noreferrer')
+    return `预览模式：已打开 v${params.version} 安装包下载链接`
+  }
+  return invoke<string>('download_and_install_update', {
+    version: params.version,
+    downloadUrl: params.downloadUrl,
+    expectedSha256: params.expectedSha256 ?? null,
+  })
 }
 
 export async function detectAntidetectBrowsers(
@@ -753,6 +771,12 @@ export async function verifyTargetRoute(
       expectedExitIp: exitIp,
       observedExitIp: exitIp,
       matchesExpectedExit: true,
+      witnessConsistent: true,
+      probeAgeSecs: 14,
+      recentGatewayHits60s: 3,
+      recentProcesses: ['chrome.exe'],
+      bypassLeakCount: 0,
+      bypassSummary: '🛡️ 0 旁路实证（1 个受监控进程全部严格走 :18101）',
       targetReachable: true,
       targetHttpStatus: 200,
       latencyMs: probe?.latencyMs ?? 172,
@@ -760,6 +784,13 @@ export async function verifyTargetRoute(
     }
   }
   return invoke<RouteVerifyResult>('verify_target_route', { target, lineId })
+}
+
+export async function auditProcessBypasses(): Promise<ProcessBypassAudit[]> {
+  if (!isTauri()) {
+    return previewState.bypassAudits ?? []
+  }
+  return invoke<ProcessBypassAudit[]>('audit_process_bypasses')
 }
 
 export async function checkLanFirewallStatus(port: number): Promise<LanFirewallStatus> {

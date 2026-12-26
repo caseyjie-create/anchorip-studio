@@ -133,14 +133,65 @@ function showMsg(text, isErr = false) {
   el.className = isErr ? 'msg err' : 'msg'
 }
 
-function notifyBackground(type) {
+function notifyBackground(type, extra = {}) {
   try {
-    chrome.runtime.sendMessage({ type }, () => {
+    chrome.runtime.sendMessage({ type, ...extra }, () => {
       void chrome.runtime.lastError
     })
   } catch {
     // Ignore when service worker inactive
   }
+}
+
+async function getProxySovereignty() {
+  if (!chrome.proxy?.settings?.get) {
+    return { levelOfControl: 'unknown', ownedByUs: false, hijackedByOther: false }
+  }
+  return new Promise((resolve) => {
+    chrome.proxy.settings.get({ incognito: false }, (details) => {
+      if (chrome.runtime.lastError || !details) {
+        resolve({ levelOfControl: 'unknown', ownedByUs: false, hijackedByOther: false })
+        return
+      }
+      const loc = details.levelOfControl || 'unknown'
+      resolve({
+        levelOfControl: loc,
+        ownedByUs: loc === 'controlled_by_this_extension',
+        hijackedByOther: loc === 'controlled_by_other_extensions' || loc === 'not_controllable',
+      })
+    })
+  })
+}
+
+async function getWebrtcPolicy() {
+  if (!chrome.privacy?.network?.webRTCIPHandlingPolicy?.get) {
+    return { value: null, hijacked: false, ownedByUs: false }
+  }
+  return new Promise((resolve) => {
+    chrome.privacy.network.webRTCIPHandlingPolicy.get({}, (details) => {
+      if (chrome.runtime.lastError || !details) {
+        resolve({ value: null, hijacked: false, ownedByUs: false })
+        return
+      }
+      const loc = details.levelOfControl || 'unknown'
+      resolve({
+        value: details.value || null,
+        ownedByUs: loc === 'controlled_by_this_extension',
+        hijacked: loc === 'controlled_by_other_extensions' || loc === 'not_controllable',
+      })
+    })
+  })
+}
+
+function formatProbeAge(probe) {
+  if (!probe) return '未体检'
+  const raw = probe.sentinelCheckedAt || probe.probedAt
+  const ts = raw ? Date.parse(raw) : NaN
+  if (!Number.isFinite(ts)) return '未体检'
+  const secs = Math.max(0, Math.floor((Date.now() - ts) / 1000))
+  if (secs < 60) return `${secs}秒前核验`
+  if (secs < 3600) return `${Math.floor(secs / 60)}分钟前核验`
+  return `${Math.floor(secs / 3600)}小时前（待复核）`
 }
 
 async function loadStorage() {
@@ -179,6 +230,11 @@ async function applyChromePac(pacScript, pacHash) {
   })
   updatePacBadge()
   notifyBackground('SYNC_NOW')
+  const sov = await getProxySovereignty()
+  if (sov.hijackedByOther) {
+    void refreshAll()
+    throw new Error('代理控制权正被其他扩展（如 SwitchyOmega）或系统策略占用，请先停用冲突扩展！')
+  }
 }
 
 async function clearChromePac() {
@@ -216,15 +272,43 @@ async function refreshAll() {
   }
 
   try {
-    const [tabs, status] = await Promise.all([
+    const [tabs, status, sovereignty, webrtcVal] = await Promise.all([
       chrome.tabs.query({ active: true, currentWindow: true }),
       apiFetch('/api/v1/status'),
+      getProxySovereignty(),
+      getWebrtcPolicy(),
     ])
-    latestStatus = status
-    await chrome.storage.local.set({ lastStatus: status })
+      latestStatus = status
+    await chrome.storage.local.set({
+      lastStatus: status,
+      proxySovereignty: sovereignty,
+      studioOnline: true,
+    })
     $('pair-box').classList.add('hidden')
     $('main-box').classList.remove('hidden')
     $('status-sub').textContent = `已连接 Studio v${status.version} · ${status.lines.length} 条专线`
+
+    const sovPill = $('sovereignty-pill')
+    if (sovPill) {
+      if (sovereignty.hijackedByOther) {
+        sovPill.textContent = '🔴 代理权被其他扩展抢占！'
+      } else if (cfg.pacEnabled && sovereignty.ownedByUs) {
+        sovPill.textContent = '🛡️ 代理控制权：AnchorIP 独占'
+      } else {
+        sovPill.textContent = '⚪ 代理控制权：待启用 PAC'
+      }
+    }
+
+    const webrtcBtn = $('webrtc-toggle')
+    if (webrtcBtn) {
+      const locked = webrtcVal?.value === 'disable_non_proxied_udp' && !webrtcVal?.hijacked
+      webrtcBtn.dataset.locked = locked ? '1' : '0'
+      webrtcBtn.textContent = webrtcVal?.hijacked
+        ? '🔴 WebRTC 被其他扩展占用'
+        : locked
+          ? '🛡️ WebRTC 防漏：已锁'
+          : '⚠️ 开启 WebRTC 防漏'
+    }
 
     const activeUrl = tabs?.[0]?.url || ''
     try {
@@ -272,7 +356,13 @@ async function refreshAll() {
     if (currentDomain) {
       const obs = await apiFetch(`/api/v1/observe?domain=${encodeURIComponent(currentDomain)}`)
       const matched = obs.matchedRule
-      if (obs.bypassedBy) {
+      if (cfg.pacEnabled && sovereignty.hijackedByOther) {
+        verdictCard.className = 'card verdict-err'
+        $('cur-match').textContent = '🔴 代理控制权被其他扩展抢占（当前未走固定 IP！）'
+        lockAlert.textContent =
+          '🔴 严重警告：检测到 SwitchyOmega / ZeroOmega / 其他代理扩展或系统策略接管了浏览器代理设置，AnchorIP PAC 当前无法生效！请停用冲突的代理扩展后重新启用。'
+        lockAlert.classList.remove('hidden')
+      } else if (obs.bypassedBy) {
         verdictCard.className = 'card verdict-warn'
         if (obs.overriddenPacRule) {
           $('cur-match').textContent = `⚠️ 直连覆盖：已被省流规则 (${obs.bypassedBy}) 置顶改为直连`
@@ -285,11 +375,19 @@ async function refreshAll() {
         const line = status.lines.find((l) => l.id === matched.lineId)
         const probe = line ? status.probes?.[line.id] : null
         const snap = line ? (status.snapshots || []).find((s) => s.lineId === line.id) : null
+        const conns = obs.connections || []
+        const probeRawTs = probe?.sentinelCheckedAt || probe?.probedAt
+        const ageSecs = probeRawTs ? Math.max(0, Math.floor((Date.now() - Date.parse(probeRawTs)) / 1000)) : Infinity
         if (line) select.value = matched.lineId
         if (snap?.gateState === 'pausedByLock') {
           verdictCard.className = 'card verdict-err'
           $('cur-match').textContent = `🔴 已触发防漂移断网拦截：${line?.name || ''}`
           lockAlert.textContent = `🔴 专线「${line?.name || ''}」已触发防漂移物理熔断，已拦截流量！请在 AnchorIP Studio 确认更换出口后恢复。`
+          lockAlert.classList.remove('hidden')
+        } else if (snap?.gateState === 'verifying') {
+          verdictCard.className = 'card verdict-warn'
+          $('cur-match').textContent = `🟡 零真空复核中（放行前核验出口一致性）：${line?.name || ''}`
+          lockAlert.textContent = `🟡 专线「${line?.name || ''}」正在开机/唤醒复核中，核验通过前暂不放行连接（约 1~2 秒）。`
           lockAlert.classList.remove('hidden')
         } else if (!line || !line.enabled || !snap?.listening) {
           verdictCard.className = 'card verdict-err'
@@ -301,12 +399,23 @@ async function refreshAll() {
           $('cur-match').textContent = `🟠 专线「${line.name}」手动暂停中`
           lockAlert.textContent = `🟠 专线「${line.name}」当前处于手动暂停状态，已阻断连接。`
           lockAlert.classList.remove('hidden')
-        } else if (!cfg.pacEnabled) {
+        } else if (!cfg.pacEnabled || !sovereignty.ownedByUs) {
           verdictCard.className = 'card verdict-warn'
           $('cur-match').textContent = `⚠️ 已绑定「${line.name}」，但尚未开启下方 PAC 分流开关！`
+        } else if (probe?.rotationDetected) {
+          verdictCard.className = 'card verdict-err'
+          $('cur-match').textContent = `🔴 疑似伪静态/轮换出口：${probe.exitIp || ''} · ${line.name}`
+          lockAlert.textContent = `🔴 检测到该线路多源/二次建连吐出多个出口 IP，疑似轮换代理，请勿用于高敏账号！`
+          lockAlert.classList.remove('hidden')
+        } else if (!probe?.ok || ageSecs > 300) {
+          verdictCard.className = 'card verdict-warn'
+          $('cur-match').textContent = `🟡 待复核（${formatProbeAge(probe)}）：${probe?.exitIp || line.lockedIp || '—'} · ${line.name}`
+        } else if (conns.length > 0) {
+          verdictCard.className = 'card verdict-ok'
+          $('cur-match').textContent = `🟢 网关已实证：${probe.exitIp || line.lockedIp} [${probe.countryCode || 'IP'}] · ${formatProbeAge(probe)}`
         } else {
           verdictCard.className = 'card verdict-ok'
-          $('cur-match').textContent = `✅ 已走固定 IP：${probe?.exitIp || line.lockedIp || '在线'}${probe?.countryCode ? ' [' + probe.countryCode + ']' : ''} · ${line.name} (:${line.localPort})`
+          $('cur-match').textContent = `🔵 规则已就绪（${formatProbeAge(probe)}）：${probe.exitIp || line.lockedIp} · 刷新页面产生实测命中`
         }
       } else {
         $('cur-match').textContent = '⚪ 未绑定固定专线（沿用原网络）'
@@ -440,6 +549,25 @@ $('pac-toggle').addEventListener('click', async () => {
   } catch (err) {
     showMsg(err.message, true)
   }
+})
+
+$('webrtc-toggle')?.addEventListener('click', () => {
+  const btn = $('webrtc-toggle')
+  const next = btn?.dataset.locked !== '1'
+  chrome.runtime.sendMessage({ type: 'SET_WEBRTC_LOCK', enabled: next }, (res) => {
+    if (chrome.runtime.lastError || !res?.ok) {
+      showMsg(
+        res?.hijacked
+          ? 'WebRTC 策略当前被其他浏览器扩展或企业策略抢占，请先停用冲突扩展'
+          : '无法修改浏览器 WebRTC 策略（可能被其他扩展或系统策略锁定）',
+        true,
+      )
+      void refreshAll()
+    } else {
+      showMsg(next ? '已锁定 WebRTC 防泄漏（禁止非代理 UDP 直连）' : '已恢复浏览器默认 WebRTC 策略')
+      void refreshAll()
+    }
+  })
 })
 
 $('check-btn').addEventListener('click', () => {

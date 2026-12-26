@@ -125,8 +125,10 @@ export async function verifyLineForRun({
   targetLocalPort = null,
   targetLineName = null,
   fetchImpl = fetch,
+  retryDelayMs = 750,
+  maxVerifyingRetries = 4,
 }) {
-  const status = await fetchStudioStatus({ port, token, fetchImpl })
+  let status = await fetchStudioStatus({ port, token, fetchImpl })
   const lines = status.lines || []
   if (lines.length === 0) {
     const err = new Error('AnchorIP Studio 当前未配置任何固定专线')
@@ -167,7 +169,23 @@ export async function verifyLineForRun({
     throw err
   }
 
-  const snap = (status.snapshots || []).find((s) => s.lineId === matched.id) || null
+  let snap = (status.snapshots || []).find((s) => s.lineId === matched.id) || null
+  let attempts = 0
+  while (snap?.gateState === 'verifying' && attempts < maxVerifyingRetries) {
+    attempts += 1
+    await new Promise((resolve) => setTimeout(resolve, retryDelayMs))
+    status = await fetchStudioStatus({ port, token, fetchImpl })
+    snap = (status.snapshots || []).find((s) => s.lineId === matched.id) || null
+  }
+
+  if (snap && snap.gateState === 'verifying') {
+    const err = new Error(
+      `[零真空复核中] 专线「${matched.name}」(:${matched.localPort}) 正在执行固定出口一致性复核（${snap.pauseReason || '核验通过前暂不放行'}），请稍候 1~2 秒重试`,
+    )
+    err.exitCode = 2
+    throw err
+  }
+
   if (snap && snap.gateState !== 'active') {
     const err = new Error(
       `[Fail-Closed 阻断] 专线「${matched.name}」(:${matched.localPort}) 当前处于 ${snap.gateState} 状态：${snap.pauseReason || '已触发防漂移熔断'}，已拒绝执行命令以防暴露真实 IP`,

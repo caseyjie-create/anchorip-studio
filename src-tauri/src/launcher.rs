@@ -183,6 +183,8 @@ pub fn build_chromium_args(
         format!("--user-data-dir={}", profile_dir.display()),
         format!("--proxy-server={proxy_http}"),
         "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".to_owned(),
+        "--disable-quic".to_owned(),
+        "--disable-features=AsyncDns,DnsOverHttps".to_owned(),
         "--no-first-run".to_owned(),
         "--no-default-browser-check".to_owned(),
     ];
@@ -293,7 +295,7 @@ pub fn launch_workspace(
     ws: &WorkspaceConfig,
     line: &FixedLineConfig,
     probe: Option<&ProbeReport>,
-) -> Result<String> {
+) -> Result<(Option<u32>, String)> {
     let proxy_http = format!("http://127.0.0.1:{}", line.local_port);
     let proxy_socks = format!("socks5h://127.0.0.1:{}", line.local_port);
 
@@ -372,22 +374,41 @@ pub fn launch_workspace(
                     tz_note = format!("，时区 {tz_val}");
                 }
             }
-            cmd.spawn()
+            let profile_lock_hint = !is_gecko
+                && (profile_dir.join("SingletonLock").exists()
+                    || profile_dir.join("lockfile").exists());
+            let child = cmd
+                .spawn()
                 .with_context(|| format!("启动浏览器失败: {}", browser_exe))?;
+            let spawned_pid = Some(child.id());
 
             let webrtc_note = if ws.block_webrtc_leak {
-                "、已阻断 WebRTC 泄漏"
+                "、已阻断 WebRTC/QUIC/DoH 泄漏"
             } else {
-                ""
+                "、已禁用 QUIC/DoH 绕过"
             };
             let cdp_note = if !is_gecko && ws.cdp_enabled {
                 format!("、CDP :{}", ws.cdp_port.filter(|&p| p >= 1024).unwrap_or(9222))
             } else {
                 String::new()
             };
-            Ok(format!(
-                "已启动独立 {} 工作空间（固定端口 :{}，已隔离 Cookie/DNS{}{}{}）",
-                browser_name, line.local_port, webrtc_note, tz_note, cdp_note
+            let reuse_warn = if profile_lock_hint {
+                "；检测到该隔离目录可能已有旧窗口在运行，请确认新窗口在监控页产生 :1810x 流量"
+            } else {
+                ""
+            };
+            Ok((
+                spawned_pid,
+                format!(
+                    "已启动独立 {} 工作空间（PID {}，固定端口 :{}，已隔离 Cookie/DNS{}{}{}{}）",
+                    browser_name,
+                    child.id(),
+                    line.local_port,
+                    webrtc_note,
+                    tz_note,
+                    cdp_note,
+                    reuse_warn
+                ),
             ))
         }
         WorkspaceKind::Terminal => {
@@ -430,10 +451,14 @@ pub fn launch_workspace(
                     .env("NO_PROXY", "127.0.0.1,localhost")
                     .env("ANCHOR_IP_LINE", &line.name)
                     .env("ANCHOR_IP_PORT", line.local_port.to_string());
-                cmd.spawn().context("启动独立终端失败")?;
-                Ok(format!(
-                    "已打开专属固定 IP 终端（已自动注入 HTTP_PROXY / ALL_PROXY -> :{}）",
-                    line.local_port
+                let child = cmd.spawn().context("启动独立终端失败")?;
+                Ok((
+                    Some(child.id()),
+                    format!(
+                        "已打开专属固定 IP 终端（PID {}，已自动注入 HTTP_PROXY / ALL_PROXY -> :{}）",
+                        child.id(),
+                        line.local_port
+                    ),
                 ))
             }
 
@@ -447,8 +472,8 @@ pub fn launch_workspace(
                 let path = profiles_dir()?.join(format!("{}.command", ws.id));
                 fs::write(&path, script)?;
                 let _ = Command::new("chmod").arg("+x").arg(&path).status();
-                Command::new("open").arg(&path).spawn()?;
-                Ok(format!("已打开专属终端（:{}）", line.local_port))
+                let child = Command::new("open").arg(&path).spawn()?;
+                Ok((Some(child.id()), format!("已打开专属终端（:{}）", line.local_port)))
             }
         }
         WorkspaceKind::App => {
@@ -480,11 +505,16 @@ pub fn launch_workspace(
                 .env("ALL_PROXY", &proxy_socks)
                 .env("NO_PROXY", "127.0.0.1,localhost")
                 .arg(format!("--proxy-server={proxy_http}"));
-            cmd.spawn()
+            let child = cmd
+                .spawn()
                 .with_context(|| format!("启动应用失败: {exe}"))?;
-            Ok(format!(
-                "已通过固定专线 :{} 启动应用（所有子进程将自动继承代理环境变量）",
-                line.local_port
+            Ok((
+                Some(child.id()),
+                format!(
+                    "已通过固定专线 :{} 启动应用（PID {}，所有子进程将自动继承代理环境变量）",
+                    line.local_port,
+                    child.id()
+                ),
             ))
         }
     }
@@ -520,6 +550,10 @@ pub fn build_workspace_runtime_info(
             profile_dir: None,
             effective_timezone,
             effective_lang,
+            active_pid: None,
+            gateway_hits: 0,
+            bypass_leaks: 0,
+            receipt_state: "not_running".to_owned(),
         };
     }
     let (profile_exists, profile_size_bytes, profile_dir) =
@@ -531,6 +565,10 @@ pub fn build_workspace_runtime_info(
         profile_dir,
         effective_timezone,
         effective_lang,
+        active_pid: None,
+        gateway_hits: 0,
+        bypass_leaks: 0,
+        receipt_state: "not_running".to_owned(),
     }
 }
 
@@ -801,6 +839,10 @@ mod tests {
             exit_ip: Some("203.0.113.10".to_owned()),
             secondary_ip: Some("203.0.113.10".to_owned()),
             dual_source_match: true,
+            witness_count: 3,
+            witness_ips: vec!["203.0.113.10".to_owned()],
+            rotation_detected: false,
+            sentinel_checked_at: Some(Utc::now()),
             latency_ms: Some(120),
             country: Some("United States".to_owned()),
             country_code: Some("US".to_owned()),
@@ -838,6 +880,8 @@ mod tests {
         let (args, tz) = build_chromium_args(Path::new("/tmp/ws_test"), &ws, &line, Some(&probe));
 
         assert!(args.iter().any(|a| a == "--proxy-server=http://127.0.0.1:18101"));
+        assert!(args.iter().any(|a| a == "--disable-quic"));
+        assert!(args.iter().any(|a| a == "--disable-features=AsyncDns,DnsOverHttps"));
         assert!(args.iter().any(|a| a == "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"));
         assert!(args.iter().any(|a| a == "--lang=en-US"));
         assert!(args.iter().any(|a| a == "--remote-debugging-port=9225"));

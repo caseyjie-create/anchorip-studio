@@ -1,7 +1,7 @@
 export type ProxyProtocol = 'http' | 'socks5'
 export type ChainMode = 'direct' | 'upstreamChain' | 'jumpChain'
 export type ProtectionMode = 'alertOnly' | 'regionLock' | 'exactIpLock'
-export type LineGateState = 'active' | 'pausedByLock' | 'pausedManual' | 'stopped'
+export type LineGateState = 'active' | 'pausedByLock' | 'pausedManual' | 'stopped' | 'verifying'
 export type WorkspaceKind = 'browser' | 'terminal' | 'app'
 export type BrowserKind = 'chrome' | 'edge' | 'brave' | 'firefox' | 'camoufox' | 'custom'
 
@@ -78,6 +78,34 @@ export interface WorkspaceRuntimeInfo {
   profileDir?: string | null
   effectiveTimezone?: string | null
   effectiveLang?: string | null
+  activePid?: number | null
+  gatewayHits?: number
+  bypassLeaks?: number
+  receiptState?: 'verified_traffic' | 'waiting_traffic' | 'bypass_alert' | 'not_running' | string
+}
+
+export interface BypassSocketLeak {
+  protocol: string
+  remoteAddr: string
+  remotePort: number
+  kind: 'direct_public' | 'other_local_proxy' | string
+}
+
+export interface ProcessBypassAudit {
+  targetId?: string | null
+  label: string
+  source: 'workspace' | 'app_route' | string
+  pid: number
+  matchedPids?: number[]
+  processName: string
+  lineId: string
+  lineName: string
+  expectedPort: number
+  viaGatewayCount: number
+  directBypassCount: number
+  leaks: BypassSocketLeak[]
+  status: 'verified_zero_bypass' | 'bypass_detected' | 'idle_no_sockets' | string
+  auditedAt: string
 }
 
 export interface PacRule {
@@ -142,6 +170,7 @@ export interface StudioConfig {
   theme: string
   guardEnabled: boolean
   guardIntervalSecs: number
+  sentinelIntervalSecs?: number
   minimizeToTray: boolean
   launchAtLogin: boolean
   startMinimized: boolean
@@ -191,6 +220,10 @@ export interface ProbeReport {
   exitIp?: string | null
   secondaryIp?: string | null
   dualSourceMatch: boolean
+  witnessCount?: number
+  witnessIps?: string[]
+  rotationDetected?: boolean
+  sentinelCheckedAt?: string | null
   latencyMs?: number | null
   country?: string | null
   countryCode?: string | null
@@ -343,6 +376,7 @@ export interface L2TelemetryPayload {
 }
 
 export interface DashboardState {
+  appVersion?: string
   config: StudioConfig
   snapshots: LineRuntimeSnapshot[]
   upstreamHealth?: UpstreamHealth | null
@@ -358,6 +392,7 @@ export interface DashboardState {
   browsers: InstalledBrowser[]
   starPrompt?: StarPromptStatus | null
   dailyTrafficBytes?: Record<string, number>
+  bypassAudits?: ProcessBypassAudit[]
 }
 
 export interface AssociationRiskCheck {
@@ -444,6 +479,10 @@ export interface ProviderCategory {
 export interface LatestReleaseInfo {
   version: string
   url: string
+  downloadUrl?: string | null
+  macosDownloadUrl?: string | null
+  sha256?: string | null
+  mandatory?: boolean
   notes?: string | null
   notesEn?: string | null
   publishedAt?: string | null
@@ -503,6 +542,12 @@ export interface RouteVerifyResult {
   expectedExitIp?: string | null
   observedExitIp?: string | null
   matchesExpectedExit: boolean
+  witnessConsistent?: boolean
+  probeAgeSecs?: number | null
+  recentGatewayHits60s?: number
+  recentProcesses?: string[]
+  bypassLeakCount?: number
+  bypassSummary?: string
   targetReachable: boolean
   targetHttpStatus?: number | null
   latencyMs?: number | null

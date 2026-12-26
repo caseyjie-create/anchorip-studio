@@ -55,6 +55,9 @@ test('MCP server handles initialize, tools/list, list_lines, observe_domain, and
   assert.equal(parsed.upstreamReachable, true)
   assert.equal(parsed.totalLines, 1)
   assert.equal(parsed.pausedByLockCount, 0)
+  assert.equal(parsed.verifyingCount, 0)
+  assert.equal(parsed.pausedManualCount, 0)
+  assert.deepEqual(parsed.rotatingLines, [])
 
   const obs = await handle({
     jsonrpc: '2.0',
