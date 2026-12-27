@@ -143,38 +143,10 @@ pub fn pac_script_hash(script: &str) -> String {
 
 /// Normalizes a user-supplied PAC routing target:
 /// - IPv4 CIDR (`203.0.113.0/24`) -> canonical `203.0.113.0/24`
-/// - Single IP (`203.0.113.5`) -> `203.0.113.5`
+/// - Single IPv4 or IPv6 (`203.0.113.5`, `[2001:db8::1]:443`) -> `203.0.113.5`, `2001:db8::1`
 /// - URL or wildcard domain (`https://claude.ai/chat`, `*.openai.com`) -> `claude.ai`, `openai.com`
 pub fn normalize_domain(raw: &str) -> String {
-    let trimmed = raw
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-
-    // Preserve valid IPv4 CIDR notation like 203.0.113.0/24
-    if let Some((ip_part, prefix_part)) = trimmed.split_once('/')
-        && !prefix_part.contains('/')
-        && let Ok(v4) = ip_part.trim().parse::<Ipv4Addr>()
-        && let Ok(prefix) = prefix_part.trim().parse::<u8>()
-        && prefix <= 32
-    {
-        return format!("{v4}/{prefix}");
-    }
-
-    trimmed
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .trim_start_matches("*.")
-        .trim_start_matches('.')
-        .to_ascii_lowercase()
+    anchor_gateway::domain_guard::normalize_rule_pattern(raw)
 }
 
 fn ipv4_cidr_to_pac_expr(target: &str) -> Option<String> {
@@ -235,7 +207,15 @@ pub fn find_matching_bypass_domain(config: &StudioConfig, host: &str) -> Option<
 /// to their dedicated AnchorIP Studio local fixed-IP ports while leaving unbound traffic untouched (`DIRECT`).
 /// FAIL-CLOSED INVARIANT: Rules bound to a disabled or deleted line NEVER fall back to `DIRECT`;
 /// they point to the stopped local port (or closed loopback `:9`) so connections fail closed.
+#[cfg(test)]
 pub fn render_pac_script(config: &StudioConfig) -> String {
+    render_pac_script_with_temp(config, &[])
+}
+
+pub fn render_pac_script_with_temp(
+    config: &StudioConfig,
+    temp_routes: &[anchor_gateway::SmartRouteRule],
+) -> String {
     let mut rules_js = Vec::new();
     let mut bypass_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     if config.bypass_heavy_domains {
@@ -249,14 +229,40 @@ pub fn render_pac_script(config: &StudioConfig) -> String {
             bypass_set.insert(clean);
         }
     }
+
+    let now = Utc::now();
+    let mut has_ipwho_rule = bypass_set.contains("ipwho.is");
+    let mut primary_active_pac_port: Option<u16> = None;
+    let mut fallback_enabled_pac_port: Option<u16> = None;
+
+    // Temporary 15-min overrides from browser extension sit ABOVE bypass & permanent PAC rules
+    // (100% aligned with Smart Router `:18100` precedence in `evaluate_smart_route`).
+    for tr in temp_routes {
+        if tr.expires_at.is_some_and(|exp| exp <= now) {
+            continue;
+        }
+        let target = normalize_domain(&tr.pattern);
+        if target.is_empty() {
+            continue;
+        }
+        let matched_line = config
+            .lines
+            .iter()
+            .find(|l| l.id == tr.line_id && !l.standby && l.local_port > 0);
+        let target_port = matched_line
+            .map(|l| l.local_port)
+            .filter(|&p| p > 0)
+            .unwrap_or(9);
+        let cond = pac_condition_for_rule(&target);
+        rules_js.push(format!(
+            "  if ({cond}) return 'PROXY 127.0.0.1:{target_port}'; // temp override"
+        ));
+    }
+
     for target in &bypass_set {
         let cond = pac_condition_for_rule(target);
         rules_js.push(format!("  if ({cond}) return 'DIRECT';"));
     }
-
-    let mut has_ipwho_rule = bypass_set.contains("ipwho.is");
-    let mut primary_active_pac_port: Option<u16> = None;
-    let mut fallback_enabled_pac_port: Option<u16> = None;
 
     for rule in &config.pac_rules {
         if !rule.enabled {
@@ -449,10 +455,19 @@ async fn handle_http_request(
         }
     }
 
+    let is_exact_loopback_origin = |orig: &str, prefix: &str| -> bool {
+        let Some(rest) = orig.strip_prefix(prefix) else {
+            return false;
+        };
+        rest.is_empty()
+            || (rest.starts_with(':')
+                && rest.len() > 1
+                && rest[1..].bytes().all(|b| b.is_ascii_digit()))
+    };
     let cors_origin = if origin.starts_with("chrome-extension://")
         || origin.starts_with("moz-extension://")
-        || origin.starts_with("http://127.0.0.1")
-        || origin.starts_with("http://localhost")
+        || is_exact_loopback_origin(&origin, "http://127.0.0.1")
+        || is_exact_loopback_origin(&origin, "http://localhost")
     {
         origin.clone()
     } else {
@@ -466,7 +481,9 @@ async fn handle_http_request(
 
     // Public loopback-only PAC endpoint
     if method == "GET" && path == "/proxy.pac" {
-        let pac = render_pac_script(&state.config.read());
+        let cfg = state.config.read().clone();
+        let active_temp = state.active_temp_routes();
+        let pac = render_pac_script_with_temp(&cfg, &active_temp);
         write_response(
             socket,
             200,
@@ -478,12 +495,39 @@ async fn handle_http_request(
         return Ok(());
     }
 
-    // Loopback-only in-browser Exit IP + WebRTC + Timezone/Locale Anti-Correlation Verification Page
+    // Loopback-only in-browser Exit IP + WebRTC + IPv6 + Timezone/Locale Anti-Correlation Verification Page (v2)
     if method == "GET" && path == "/verify" {
         let expected_port = extract_query_param(query, "port")
             .and_then(|p| p.parse::<u16>().ok())
             .unwrap_or(0);
-        let html = render_browser_verify_html(expected_port);
+        let (exp_cc, exp_tz) = {
+            let cfg = state.config.read();
+            let line = cfg
+                .lines
+                .iter()
+                .find(|l| !l.standby && expected_port > 0 && l.local_port == expected_port);
+            if let Some(l) = line {
+                let p = state.probes.read().get(&l.id).cloned();
+                (
+                    p.as_ref()
+                        .and_then(|r| r.country_code.clone())
+                        .or_else(|| l.locked_country_code.clone()),
+                    p.and_then(|r| r.timezone),
+                )
+            } else {
+                (None, None)
+            }
+        };
+        let mut html = render_browser_verify_html(expected_port);
+        let v2_card = crate::leak_doctor::build_verify_v2_extra_section(
+            exp_cc.as_deref(),
+            exp_tz.as_deref(),
+        );
+        if let Some(pos) = html.rfind("</body>") {
+            html.insert_str(pos, &v2_card);
+        } else {
+            html.push_str(&v2_card);
+        }
         write_response(socket, 200, "text/html; charset=utf-8", &html, "").await?;
         return Ok(());
     }
@@ -545,7 +589,8 @@ async fn handle_http_request(
         }
         ("GET", "/api/v1/status") => {
             let cfg = state.config.read().clone();
-            let pac_script = render_pac_script(&cfg);
+            let active_temp = state.active_temp_routes();
+            let pac_script = render_pac_script_with_temp(&cfg, &active_temp);
             let safe_lines: Vec<serde_json::Value> = cfg
                 .lines
                 .iter()
@@ -554,12 +599,14 @@ async fn handle_http_request(
                     serde_json::json!({
                         "id": l.id,
                         "name": l.name,
+                        "regionTag": l.region_tag,
                         "localPort": l.local_port,
                         "enabled": l.enabled,
                         "chainMode": l.chain_mode,
                         "protectionMode": l.protection_mode,
                         "lockedIp": l.locked_ip,
                         "lockedCountryCode": l.locked_country_code,
+                        "tags": l.tags,
                     })
                 })
                 .collect();
@@ -572,20 +619,25 @@ async fn handle_http_request(
                         "name": w.name,
                         "kind": w.kind,
                         "lineId": w.line_id,
+                        "browser": w.browser,
                         "cdpEnabled": w.cdp_enabled,
                         "cdpPort": w.cdp_port,
                     })
                 })
                 .collect();
             let pac_hash = pac_script_hash(&pac_script);
+            let safe_upstream =
+                redact_upstream_health_for_status(state.upstream_health.read().clone());
             let payload = serde_json::json!({
                 "version": env!("CARGO_PKG_VERSION"),
-                "upstreamHealth": state.upstream_health.read().clone(),
+                "upstreamHealth": safe_upstream,
                 "lines": safe_lines,
                 "workspaces": safe_workspaces,
                 "snapshots": state.gateway.snapshots(),
+                "smartRouter": state.gateway.smart_router_snapshot(),
                 "probes": state.probes.read().clone(),
                 "pacRules": cfg.pac_rules,
+                "tempRoutes": active_temp,
                 "bypassHeavyDomains": cfg.bypass_heavy_domains,
                 "bypassDomains": cfg.bypass_domains,
                 "domainGuardEnabled": cfg.domain_guard_enabled,
@@ -603,32 +655,196 @@ async fn handle_http_request(
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(0);
             let cfg = state.config.read().clone();
-            let bypassed_by = find_matching_bypass_domain(&cfg, &domain);
+            let active_temp = state.active_temp_routes();
+            let matched_temp = (!domain.is_empty()).then(|| {
+                active_temp
+                    .iter()
+                    .find(|r| domain_matches(&domain, &r.pattern))
+                    .cloned()
+            }).flatten();
+            let bypassed_by = if matched_temp.is_some() {
+                None
+            } else {
+                find_matching_bypass_domain(&cfg, &domain)
+            };
             let underlying_pac_rule = (!domain.is_empty()).then(|| {
                 cfg.pac_rules
                     .iter()
                     .find(|r| r.enabled && domain_matches(&domain, &r.domain))
             }).flatten();
-            // Bypass rules sit above PAC proxy rules, so an active bypass overrides `matchedRule`.
-            let effective_matched = if bypassed_by.is_some() {
+            // Temp overrides sit above bypass & permanent PAC rules (matching Smart Router `:18100`).
+            let effective_matched = if matched_temp.is_some() || bypassed_by.is_some() {
                 None
             } else {
                 underlying_pac_rule
             };
+            let rule_attribution = if let Some(ref tr) = matched_temp {
+                let lname = cfg
+                    .lines
+                    .iter()
+                    .find(|l| l.id == tr.line_id)
+                    .map(|l| l.name.clone());
+                serde_json::json!({
+                    "source": "temp_override",
+                    "ruleDomain": tr.pattern,
+                    "lineId": tr.line_id,
+                    "lineName": lname,
+                    "expiresAt": tr.expires_at,
+                })
+            } else if let Some(ref b) = bypassed_by {
+                serde_json::json!({
+                    "source": "bypass",
+                    "ruleDomain": b,
+                    "lineId": serde_json::Value::Null,
+                    "lineName": "直连省流排除",
+                    "expiresAt": serde_json::Value::Null,
+                })
+            } else if let Some(r) = underlying_pac_rule {
+                let lname = cfg
+                    .lines
+                    .iter()
+                    .find(|l| l.id == r.line_id)
+                    .map(|l| l.name.clone());
+                serde_json::json!({
+                    "source": "pac_rule",
+                    "ruleDomain": r.domain,
+                    "lineId": r.line_id,
+                    "lineName": lname,
+                    "expiresAt": serde_json::Value::Null,
+                })
+            } else {
+                serde_json::json!({
+                    "source": "unmatched",
+                    "ruleDomain": serde_json::Value::Null,
+                    "lineId": serde_json::Value::Null,
+                    "lineName": serde_json::Value::Null,
+                    "expiresAt": serde_json::Value::Null,
+                })
+            };
             let conns = filter_observed_connections(
-                state.gateway.recent_connections(120),
+                state
+                    .gateway
+                    .recent_connections(anchor_gateway::manager::MAX_RECENT_CONNECTIONS),
                 &domain,
                 since_ms,
             );
             let payload = serde_json::json!({
                 "domain": domain,
                 "matchedRule": effective_matched,
+                "tempOverride": matched_temp,
+                "ruleAttribution": rule_attribution,
                 "overriddenPacRule": bypassed_by.as_ref().and(underlying_pac_rule),
                 "bypassedBy": bypassed_by,
                 "connections": conns,
                 "observedAt": Utc::now().timestamp_millis(),
             });
             write_json(socket, 200, &payload, &cors_origin).await?;
+        }
+        ("POST", "/api/v1/temp-route") => {
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            let domain = parsed
+                .get("domain")
+                .and_then(|v| v.as_str())
+                .map(normalize_domain)
+                .unwrap_or_default();
+            let line_id = parsed
+                .get("lineId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let ttl_mins = parsed
+                .get("ttlMins")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(15)
+                .clamp(1, 120);
+            if domain.is_empty() || line_id.is_empty() {
+                write_json(
+                    socket,
+                    400,
+                    &serde_json::json!({ "error": "domain and lineId are required" }),
+                    &cors_origin,
+                )
+                .await?;
+                return Ok(());
+            }
+            let expires_at = Utc::now() + chrono::Duration::minutes(ttl_mins);
+            {
+                let mut guard = state.temp_routes.write();
+                guard.retain(|r| !r.pattern.eq_ignore_ascii_case(&domain));
+                guard.push(anchor_gateway::SmartRouteRule {
+                    pattern: domain.clone(),
+                    line_id,
+                    is_temp_override: true,
+                    expires_at: Some(expires_at),
+                });
+            }
+            state.sync_smart_router_rules_in_place();
+            let cfg = state.config.read().clone();
+            let active_temp = state.active_temp_routes();
+            let pac_script = render_pac_script_with_temp(&cfg, &active_temp);
+            let pac_hash = pac_script_hash(&pac_script);
+            write_json(
+                socket,
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "domain": domain,
+                    "expiresAt": expires_at,
+                    "tempRoutes": active_temp,
+                    "pacScript": pac_script,
+                    "pacHash": pac_hash,
+                }),
+                &cors_origin,
+            )
+            .await?;
+        }
+        ("DELETE", "/api/v1/temp-route") => {
+            let raw_domain = extract_query_param(query, "domain");
+            let clear_all = raw_domain.as_deref().is_none_or(|s| s.trim().is_empty());
+            let domain = raw_domain
+                .as_deref()
+                .map(normalize_domain)
+                .unwrap_or_default();
+            if !clear_all && domain.is_empty() {
+                write_json(
+                    socket,
+                    400,
+                    &serde_json::json!({ "ok": false, "error": "invalid domain parameter" }),
+                    &cors_origin,
+                )
+                .await?;
+                return Ok(());
+            }
+            {
+                let mut guard = state.temp_routes.write();
+                if clear_all {
+                    guard.clear();
+                } else {
+                    guard.retain(|r| !r.pattern.eq_ignore_ascii_case(&domain));
+                }
+            }
+            state.sync_smart_router_rules_in_place();
+            let cfg = state.config.read().clone();
+            let active_temp = state.active_temp_routes();
+            let pac_script = render_pac_script_with_temp(&cfg, &active_temp);
+            let pac_hash = pac_script_hash(&pac_script);
+            write_json(
+                socket,
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "tempRoutes": active_temp,
+                    "pacScript": pac_script,
+                    "pacHash": pac_hash,
+                }),
+                &cors_origin,
+            )
+            .await?;
+        }
+        ("GET", "/api/v1/doctor/deep") => {
+            let report = crate::build_deep_doctor_report_live(&state).await;
+            write_json(socket, 200, &serde_json::json!(report), &cors_origin).await?;
         }
         ("POST", "/api/v1/workspaces/launch") => {
             let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
@@ -748,8 +964,14 @@ async fn handle_http_request(
                     }
                 }
                 let _ = storage::save_config(&guard);
-                (applied, guard.pac_rules.clone(), render_pac_script(&guard))
+                let active_temp = state.active_temp_routes();
+                (
+                    applied,
+                    guard.pac_rules.clone(),
+                    render_pac_script_with_temp(&guard, &active_temp),
+                )
             };
+            state.sync_smart_router_rules_in_place();
             crate::maybe_auto_push_sync_dir(&state);
             let pac_hash = pac_script_hash(&pac_script);
             write_json(
@@ -809,8 +1031,13 @@ async fn handle_http_request(
                     });
                 }
                 let _ = storage::save_config(&guard);
-                (guard.pac_rules.clone(), render_pac_script(&guard))
+                let active_temp = state.active_temp_routes();
+                (
+                    guard.pac_rules.clone(),
+                    render_pac_script_with_temp(&guard, &active_temp),
+                )
             };
+            state.sync_smart_router_rules_in_place();
             crate::maybe_auto_push_sync_dir(&state);
             let pac_hash = pac_script_hash(&pac_script);
             write_json(
@@ -856,9 +1083,15 @@ async fn handle_http_request(
                         changed = true;
                     }
                 }
-                (guard.pac_rules.clone(), render_pac_script(&guard), changed)
+                let active_temp = state.active_temp_routes();
+                (
+                    guard.pac_rules.clone(),
+                    render_pac_script_with_temp(&guard, &active_temp),
+                    changed,
+                )
             };
             if did_change {
+                state.sync_smart_router_rules_in_place();
                 crate::maybe_auto_push_sync_dir(&state);
             }
             let pac_hash = pac_script_hash(&pac_script);
@@ -875,6 +1108,217 @@ async fn handle_http_request(
                 &cors_origin,
             )
             .await?;
+        }
+        ("GET", "/api/v1/agent/preflight") => {
+            let line_id = extract_query_param(query, "lineId").unwrap_or_default();
+            if line_id.trim().is_empty() {
+                write_json(
+                    socket,
+                    400,
+                    &serde_json::json!({ "error": "lineId query parameter is required" }),
+                    &cors_origin,
+                )
+                .await?;
+                return Ok(());
+            }
+            let cfg = state.config.read().clone();
+            let Some(line) = cfg.lines.iter().find(|l| l.id == line_id && !l.standby) else {
+                write_json(
+                    socket,
+                    404,
+                    &serde_json::json!({ "error": "line not found or in standby pool" }),
+                    &cors_origin,
+                )
+                .await?;
+                return Ok(());
+            };
+            let snap = state
+                .gateway
+                .snapshots()
+                .into_iter()
+                .find(|s| s.line_id == line.id);
+            let probe = state.probes.read().get(&line.id).cloned();
+            let requires_verified_probe = !matches!(
+                line.protection_mode,
+                crate::model::ProtectionMode::AlertOnly
+            );
+            let probe_healthy = match probe.as_ref() {
+                Some(p) => p.ok && !p.lock_triggered && !p.rotation_detected,
+                None => !requires_verified_probe,
+            };
+            let ready = line.enabled
+                && !line.manual_paused
+                && !line.quota_paused
+                && probe_healthy
+                && snap
+                    .as_ref()
+                    .is_some_and(|s| s.listening && s.gate_state == anchor_gateway::LineGateState::Active);
+            let ledger_snap = state.traffic_ledger.read().snapshot();
+            let daily_used_bytes = ledger_snap
+                .daily
+                .by_line
+                .iter()
+                .find(|e| e.key == line.id)
+                .map(|e| e.total_bytes)
+                .unwrap_or(0);
+            let daily_limit_bytes = line
+                .daily_traffic_limit_mb
+                .filter(|&mb| mb > 0)
+                .map(|mb| mb.saturating_mul(1024 * 1024));
+            let daily_remaining_bytes =
+                daily_limit_bytes.map(|lim| lim.saturating_sub(daily_used_bytes));
+            write_json(
+                socket,
+                200,
+                &serde_json::json!({
+                    "lineId": line.id,
+                    "lineName": line.name,
+                    "localPort": line.local_port,
+                    "ready": ready,
+                    "gateState": snap.as_ref().map(|s| s.gate_state),
+                    "pauseReason": snap.as_ref().and_then(|s| s.pause_reason.clone()),
+                    "exitIp": probe.as_ref().and_then(|p| p.exit_ip.clone()),
+                    "countryCode": probe.as_ref().and_then(|p| p.country_code.clone()),
+                    "timezone": probe.as_ref().and_then(|p| p.timezone.clone()),
+                    "grade": probe.as_ref().map(|p| p.grade.clone()),
+                    "score": probe.as_ref().map(|p| p.score),
+                    "dailyLimitMb": line.daily_traffic_limit_mb,
+                    "dailyUsedBytes": daily_used_bytes,
+                    "dailyRemainingBytes": daily_remaining_bytes,
+                }),
+                &cors_origin,
+            )
+            .await?;
+        }
+        ("POST", "/api/v1/agent/lease") => {
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            let ws_id = parsed
+                .get("workspaceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let purpose = parsed
+                .get("purpose")
+                .and_then(|v| v.as_str())
+                .unwrap_or("MCP Agent Task")
+                .trim()
+                .to_owned();
+            let budget_mb = parse_u64_or_ceil_float(parsed.get("budgetMb"));
+            let ttl_mins = parse_u64_or_ceil_float(parsed.get("ttlMins"));
+            let allowed_domains: Vec<String> = parsed
+                .get("allowedDomains")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            match crate::lease_workspace_internal(
+                &state,
+                &ws_id,
+                purpose,
+                budget_mb,
+                allowed_domains,
+                ttl_mins,
+                true,
+            )
+            .await
+            {
+                Ok(rec) => {
+                    write_json(socket, 200, &serde_json::json!(rec), &cors_origin).await?;
+                }
+                Err((status, msg)) => {
+                    write_json(
+                        socket,
+                        status,
+                        &serde_json::json!({ "error": msg }),
+                        &cors_origin,
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("GET", "/api/v1/agent/lease") => {
+            let lease_id = extract_query_param(query, "leaseId").unwrap_or_default();
+            if lease_id.trim().is_empty() {
+                let list = state.agent_leases.list(&state.gateway);
+                write_json(socket, 200, &serde_json::json!({ "leases": list }), &cors_origin)
+                    .await?;
+            } else if let Some(rec) = state.agent_leases.get(&lease_id, &state.gateway) {
+                write_json(socket, 200, &serde_json::json!(rec), &cors_origin).await?;
+            } else {
+                write_json(
+                    socket,
+                    404,
+                    &serde_json::json!({ "error": "lease not found" }),
+                    &cors_origin,
+                )
+                .await?;
+            }
+        }
+        ("POST", "/api/v1/agent/handoff") => {
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            let lease_id = parsed
+                .get("leaseId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let reason = parsed
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("需要人工介入处理验证码或登录")
+                .trim()
+                .to_owned();
+            if let Some(rec) = state.agent_leases.request_handoff(lease_id, reason.clone()) {
+                let ev = GuardEvent {
+                    id: Uuid::new_v4().to_string(),
+                    ts: Utc::now(),
+                    line_id: Some(rec.line_id.clone()),
+                    line_name: rec.workspace_name.clone(),
+                    kind: "agent_handoff".to_owned(),
+                    severity: "warn".to_owned(),
+                    message: format!(
+                        "AI Agent 请求人工接管「{}」：{reason}",
+                        rec.workspace_name
+                    ),
+                    detail: Some(rec.lease_id.clone()),
+                };
+                state.maybe_dispatch_alert(&ev);
+                state.push_event(ev);
+                state.focus_main_window();
+                write_json(socket, 200, &serde_json::json!(rec), &cors_origin).await?;
+            } else {
+                write_json(
+                    socket,
+                    404,
+                    &serde_json::json!({ "error": "lease not found" }),
+                    &cors_origin,
+                )
+                .await?;
+            }
+        }
+        ("POST", "/api/v1/agent/release") => {
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            let lease_id = parsed
+                .get("leaseId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if let Some(rec) = state.agent_leases.release(lease_id, &state.gateway) {
+                state.tracked_workspaces.write().remove(&rec.workspace_id);
+                write_json(socket, 200, &serde_json::json!(rec), &cors_origin).await?;
+            } else {
+                write_json(
+                    socket,
+                    404,
+                    &serde_json::json!({ "error": "lease not found" }),
+                    &cors_origin,
+                )
+                .await?;
+            }
         }
         ("POST", "/api/v1/rule-suggestions") => {
             let cfg_enabled = state.config.read().rule_suggestions_enabled;
@@ -961,7 +1405,9 @@ async fn handle_http_request(
 
             let mut forwarded = false;
             for proxy_opt in proxy_attempts {
-                let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(8));
+                let mut builder = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(8))
+                    .user_agent(format!("AnchorIP-Studio/{}", env!("CARGO_PKG_VERSION")));
                 if let Some(ref ep) = proxy_opt {
                     let Ok(px) = crate::alerts::build_reqwest_proxy(ep) else {
                         continue;
@@ -1090,7 +1536,7 @@ pub(crate) fn match_observed_browser_ip(
     let probes = state.probes.read().clone();
     let snapshots = state.gateway.snapshots();
     let cutoff_30s = Utc::now() - chrono::Duration::seconds(30);
-    let recent_conns = state.gateway.recent_connections(80);
+    let recent_conns = state.gateway.recent_connections(320);
 
     // Prefer exact port match first if `expected_port > 0`, otherwise match any active line whose
     // verified, non-drifted exit IP matches the browser's self-observed public IP.
@@ -1501,6 +1947,43 @@ pub fn domain_matches(host: &str, rule_domain: &str) -> bool {
     h == r || h.ends_with(&format!(".{r}"))
 }
 
+fn redact_endpoint_creds(ep: &mut Option<anchor_gateway::ProxyEndpoint>) {
+    if let Some(e) = ep.as_mut() {
+        e.username = None;
+        e.password = None;
+    }
+}
+
+fn redact_upstream_health_for_status(
+    raw: Option<crate::model::UpstreamHealth>,
+) -> Option<crate::model::UpstreamHealth> {
+    let mut up = raw?;
+    redact_endpoint_creds(&mut up.effective_primary);
+    redact_endpoint_creds(&mut up.effective_backup);
+    redact_endpoint_creds(&mut up.detected_os_proxy.endpoint);
+    if let Some(r) = up.detected_os_proxy.raw.take() {
+        up.detected_os_proxy.raw = Some(crate::leak_doctor::redact_proxy_env_url(&r));
+    }
+    if let Some(ip) = up.exit_ip.take() {
+        let parts: Vec<&str> = ip.trim().split('.').collect();
+        up.exit_ip = Some(if parts.len() == 4 {
+            format!("{}.{}.*.*", parts[0], parts[1])
+        } else {
+            "***".to_owned()
+        });
+    }
+    Some(up)
+}
+
+fn parse_u64_or_ceil_float(val: Option<&serde_json::Value>) -> Option<u64> {
+    let v = val?;
+    v.as_u64().or_else(|| {
+        v.as_f64()
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .map(|f| f.ceil() as u64)
+    })
+}
+
 fn extract_query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=')
@@ -1584,6 +2067,7 @@ mod tests {
             enabled: false, // Disabled line MUST still fail closed in PAC, never fall back to DIRECT!
             chain_mode: ChainMode::Direct,
             jump: None,
+            ssh_jump: None,
             exit: ProxyEndpoint {
                 protocol: ProxyProtocol::Socks5,
                 host: "1.2.3.4".to_owned(),
@@ -1610,6 +2094,10 @@ mod tests {
             tags: Vec::new(),
             standby: false,
             domain_guard: anchor_gateway::LineDomainGuard::default(),
+            sticky_session: None,
+            auto_failover_standby: false,
+            failover_consecutive_threshold: 3,
+            created_at: None,
             note: String::new(),
         });
         cfg.bypass_domains.push("video-cdn.example.com".to_owned());
@@ -1740,6 +2228,8 @@ mod tests {
             client_process: None,
             bytes_up: 100,
             bytes_down: 200,
+            up_bps: 0,
+            down_bps: 0,
             started_at: Utc::now(),
             closed_at: None,
             active: true,
@@ -1765,6 +2255,7 @@ mod tests {
             enabled: true,
             chain_mode: ChainMode::Direct,
             jump: None,
+            ssh_jump: None,
             exit: ProxyEndpoint {
                 protocol: ProxyProtocol::Socks5,
                 host: "1.2.3.4".to_owned(),
@@ -1791,6 +2282,10 @@ mod tests {
             tags: Vec::new(),
             standby: true,
             domain_guard: anchor_gateway::LineDomainGuard::default(),
+            sticky_session: None,
+            auto_failover_standby: false,
+            failover_consecutive_threshold: 3,
+            created_at: None,
             note: String::new(),
         });
         cfg.pac_rules.push(PacRule {
@@ -1804,5 +2299,50 @@ mod tests {
         assert!(pac.contains("return 'PROXY 127.0.0.1:9';"));
         assert!(!pac.contains("18105"));
         assert!(!pac.contains("ipwho.is"));
+
+        // Redacted `/api/v1/status` upstreamHealth strips all credentials and masks exit IP
+        let raw_up = crate::model::UpstreamHealth {
+            detected_os_proxy: crate::model::DetectedOsProxy {
+                enabled: true,
+                endpoint: Some(ProxyEndpoint {
+                    protocol: ProxyProtocol::Http,
+                    host: "127.0.0.1".to_owned(),
+                    port: 7897,
+                    username: Some("corp_user".to_owned()),
+                    password: Some("top_secret_pw".to_owned()),
+                }),
+                raw: Some("http://corp_user:top_secret_pw@127.0.0.1:7897".to_owned()),
+                source: "env-readonly".to_owned(),
+            },
+            effective_primary: Some(ProxyEndpoint {
+                protocol: ProxyProtocol::Http,
+                host: "127.0.0.1".to_owned(),
+                port: 7897,
+                username: Some("corp_user".to_owned()),
+                password: Some("top_secret_pw".to_owned()),
+            }),
+            effective_backup: None,
+            active_slot: Some("primary".to_owned()),
+            reachable: true,
+            direct_online: true,
+            direct_country_code: Some("JP".to_owned()),
+            direct_latency_ms: Some(40),
+            probe_source: Some("cloudflare".to_owned()),
+            exit_ip: Some("198.51.100.77".to_owned()),
+            country: Some("Japan".to_owned()),
+            country_code: Some("JP".to_owned()),
+            city: Some("Tokyo".to_owned()),
+            latency_ms: Some(55),
+            region_drifted: false,
+            previous_country_code: None,
+            checked_at: Utc::now(),
+            error: None,
+        };
+        let safe_up = redact_upstream_health_for_status(Some(raw_up)).unwrap();
+        let up_json = serde_json::to_string(&safe_up).unwrap();
+        assert!(!up_json.contains("top_secret_pw"));
+        assert!(!up_json.contains("corp_user"));
+        assert!(!up_json.contains("198.51.100.77"));
+        assert_eq!(safe_up.exit_ip.as_deref(), Some("198.51.*.*"));
     }
 }

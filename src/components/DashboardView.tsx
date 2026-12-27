@@ -2,19 +2,23 @@ import {
   Activity,
   Copy,
   ExternalLink,
+  Flame,
   Globe,
   Layers,
   Lock,
+  Network,
   Play,
   Radar,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  Smartphone,
+  Sparkles,
   Trash2,
 } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { openExternal } from '../api'
-import { maskIpDisplay, resolveRouteGeo } from '../data/geo-places'
+import { maskFreeTextIpsAndPorts, maskIpDisplay, resolveRouteGeo } from '../data/geo-places'
 import {
   evaluateSitePresetStatus,
   SITE_ROUTING_PRESETS,
@@ -29,6 +33,7 @@ import {
   RouteHopTrack,
 } from './GlobalRouteMap'
 import { OnboardingGuide } from './OnboardingGuide'
+import { formatProbeVerdict } from './PurityScorecard'
 
 function formatBytes(n: number) {
   if (n < 1024) return `${n} B`
@@ -37,9 +42,7 @@ function formatBytes(n: number) {
 }
 
 function maskTextIps(text: string | null | undefined, masked: boolean): string {
-  if (!text) return ''
-  if (!masked) return text
-  return text.replace(/\b(\d{1,3}\.\d{1,3})\.\d{1,3}\.\d{1,3}\b/g, '$1.•••.•••')
+  return maskFreeTextIpsAndPorts(text, masked)
 }
 
 function formatFreshness(
@@ -82,6 +85,9 @@ export function DashboardView({
   onGoRoutingSites,
   onGoRoutingIsolated,
   onGoLines,
+  onRunScene,
+  onLaunchSandbox,
+  onGoSettingsSection,
 }: {
   state: DashboardState
   sitePresets?: SiteRoutingPreset[]
@@ -107,6 +113,9 @@ export function DashboardView({
   onGoRoutingSites: () => void
   onGoRoutingIsolated: () => void
   onGoLines: (lineId?: string) => void
+  onRunScene?: (sceneId: string) => void
+  onLaunchSandbox?: (lineId: string) => void
+  onGoSettingsSection?: (section: string) => void
 }) {
   const { config, snapshots, upstreamHealth, probes, events, dailyTrafficBytes } = state
   const isEn = config.language === 'en'
@@ -339,7 +348,7 @@ export function DashboardView({
                 <span className="mono muted">
                   ({a.processName} PID {a.pid})
                 </span>{' '}
-                — {bi(`发现 ${a.directBypassCount} 条绕过 :${a.expectedPort} 的直连/其他代理连接`, `${a.directBypassCount} socket(s) bypassed :${a.expectedPort}`)}
+                — {bi(`发现 ${a.directBypassCount} 条绕过 :${masked ? '••••' : a.expectedPort} 的直连/其他代理连接`, `${a.directBypassCount} socket(s) bypassed :${masked ? '••••' : a.expectedPort}`)}
               </div>
             ))}
           </div>
@@ -726,7 +735,7 @@ export function DashboardView({
                               : 'var(--gh-success-fg)',
                           }}
                         >
-                          {activeProbe.verdict}
+                          {formatProbeVerdict(activeProbe, bi)}
                         </div>
                       )}
                     </div>
@@ -823,8 +832,8 @@ export function DashboardView({
                         onCopyText(
                           `socks5://127.0.0.1:${activeLine.localPort}`,
                           bi(
-                            `已复制本地代理地址 socks5://127.0.0.1:${activeLine.localPort}`,
-                            `Copied socks5://127.0.0.1:${activeLine.localPort}`,
+                            `已复制本地代理地址 socks5://127.0.0.1:${masked ? '••••' : activeLine.localPort}`,
+                            `Copied socks5://127.0.0.1:${masked ? '••••' : activeLine.localPort}`,
                           ),
                         )
                       }
@@ -884,6 +893,123 @@ export function DashboardView({
         </div>
       </section>
 
+      {/* Compact Quick-Start & System Capability Bar */}
+      {activePoolLines.length > 0 && (
+        <div className="slim-strip">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
+            <Sparkles size={13} color="var(--gh-accent)" />
+            <span className="muted" style={{ fontSize: 11.5, fontWeight: 600 }}>
+              {bi('快捷开工：', 'Quick Start:')}
+            </span>
+            {(config.scenes ?? []).slice(0, 3).map((scene) => (
+              <button
+                key={scene.id}
+                type="button"
+                className="btn btn-sm"
+                style={{ minHeight: 24, padding: '2px 8px', fontSize: 11.5 }}
+                disabled={busy !== null}
+                onClick={() => (onRunScene ? onRunScene(scene.id) : onGoRoutingIsolated())}
+                title={bi(
+                  `一键开工：按序核验启动 ${scene.workspaceIds.length} 个工作空间`,
+                  `Run scene (${scene.workspaceIds.length} workspace(s))`,
+                )}
+              >
+                <Play size={10} />
+                {scene.name}
+              </button>
+            ))}
+            {(config.scenes ?? []).length === 0 && (
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                style={{ minHeight: 24, padding: '2px 7px', fontSize: 11.5 }}
+                onClick={onGoRoutingIsolated}
+              >
+                {bi('+ 编排场景', '+ Scene Routine')}
+              </button>
+            )}
+            {activeLine &&
+              activeLine.enabled &&
+              activeSnap?.listening &&
+              activeSnap?.gateState === 'active' &&
+              onLaunchSandbox && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                style={{ minHeight: 24, padding: '2px 8px', fontSize: 11.5 }}
+                disabled={busy !== null}
+                onClick={() => onLaunchSandbox(activeLine.id)}
+                title={bi(
+                  `使用 ${activeLine.name} 启动阅后即焚临时隔离浏览器（关闭瞬间销毁 Cookie 与缓存）`,
+                  `Launch burn-after-use ephemeral sandbox on ${activeLine.name}`,
+                )}
+              >
+                <Flame size={11} color="var(--amber)" />
+                {bi('临时沙盒', 'Sandbox')}
+              </button>
+            )}
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', flexShrink: 0 }}>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              style={{ minHeight: 24, padding: '2px 7px', fontSize: 11.5 }}
+              onClick={onGoRoutingSites}
+              title={bi('前往配置单端口智能分流总口', 'Configure Smart Router')}
+            >
+              <Network
+                size={11}
+                color={state.smartRouterStatus?.listening ? 'var(--gh-success-fg)' : 'var(--gh-fg-muted)'}
+              />
+              <span className="mono">
+                :{masked ? '••••' : config.smartRouter?.listenPort || 18100}
+              </span>
+              <span>
+                {state.smartRouterStatus?.listening
+                  ? bi('总口在线', 'Router Live')
+                  : bi('智能总口', 'Smart Router')}
+              </span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              style={{ minHeight: 24, padding: '2px 7px', fontSize: 11.5 }}
+              onClick={() => (onGoSettingsSection ? onGoSettingsSection('remote') : onGoMonitor())}
+              title={bi('管理手机局域网遥控面板与全局急停热键', 'Manage Mobile LAN Remote & Panic Hotkey')}
+            >
+              <Smartphone
+                size={11}
+                color={state.remotePanelListening ? 'var(--gh-success-fg)' : 'var(--gh-fg-muted)'}
+              />
+              <span>
+                {state.remotePanelListening
+                  ? bi(`遥控 :${masked ? '••••' : config.remotePanel?.listenPort || 18198}`, `Remote :${masked ? '••••' : config.remotePanel?.listenPort || 18198}`)
+                  : bi('手机遥控', 'Remote Panel')}
+              </span>
+            </button>
+            {(state.roiSummary?.zombieCount ?? 0) > 0 && (
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                style={{
+                  minHeight: 24,
+                  padding: '2px 7px',
+                  fontSize: 11.5,
+                  color: 'var(--gh-warn-fg)',
+                }}
+                onClick={onGoProviders}
+              >
+                {bi(
+                  `发现 ${state.roiSummary!.zombieCount} 条闲置可省 $${state.roiSummary!.zombieMonthlyWasteUsd.toFixed(2)}/月 →`,
+                  `${state.roiSummary!.zombieCount} idle ($${state.roiSummary!.zombieMonthlyWasteUsd.toFixed(2)}/mo) →`,
+                )}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Bottom Clean 2-Column Workspace: Quick-Launch Spaces | Routed Sites & Guard Activity */}
       <div className="grid-2">
         <section className="gh-box">
@@ -914,6 +1040,8 @@ export function DashboardView({
                   const snap = line ? activeSnapshots.find((s) => s.lineId === line.id) : undefined
                   const paused =
                     snap?.gateState === 'pausedByLock' || snap?.gateState === 'pausedManual'
+                  const unavailable =
+                    !line || !line.enabled || !snap?.listening || snap.gateState !== 'active'
                   const engineLabel =
                     ws.kind === 'terminal'
                       ? 'CLI'
@@ -921,9 +1049,11 @@ export function DashboardView({
                         ? 'APP'
                         : ws.browser === 'camoufox'
                           ? 'Camoufox'
-                          : ws.browser === 'custom'
-                            ? bi('自定义', 'Custom')
-                            : (ws.browser ?? 'chrome').toUpperCase()
+                          : ws.browser === 'cloakBrowser'
+                            ? 'CloakBrowser'
+                            : ws.browser === 'custom'
+                              ? bi('自定义', 'Custom')
+                              : (ws.browser ?? 'chrome').toUpperCase()
                   return (
                     <div key={ws.id} className="ws-mini-row">
                       <div
@@ -965,9 +1095,10 @@ export function DashboardView({
                             {ws.kind === 'browser' &&
                               ws.browser !== 'camoufox' &&
                               ws.browser !== 'firefox' &&
+                              !(ws.browser === 'custom' && /firefox|camoufox/i.test(ws.customBrowserPath ?? '')) &&
                               ws.cdpEnabled && (
                                 <span className="pill mono" style={{ fontSize: 10, padding: '0 6px' }}>
-                                  CDP :{ws.cdpPort || 9222}
+                                  CDP :{masked ? '••••' : (ws.cdpPort || 19222)}
                                 </span>
                               )}
                           </div>
@@ -982,14 +1113,14 @@ export function DashboardView({
                             }}
                             title={
                               line
-                                ? `${line.name} (:${line.localPort})`
+                                ? `${line.name} (:${masked ? '••••' : line.localPort})`
                                 : rawLine?.standby
                                   ? `${rawLine.name} (${bi('热备池', 'Standby')})`
                                   : undefined
                             }
                           >
                             {line
-                              ? `${line.name} · :${masked ? '••••' : line.localPort}`
+                              ? `${line.name} · :${masked ? '••••' : line.localPort}${!line.enabled ? bi(' · 已停用', ' · Disabled') : paused ? bi(' · 已暂停', ' · Paused') : ''}`
                               : rawLine?.standby
                                 ? bi(`${rawLine.name} · 热备池`, `${rawLine.name} · Standby`)
                                 : bi('专线缺失', 'No line')}
@@ -1000,7 +1131,7 @@ export function DashboardView({
                         type="button"
                         className="btn btn-emerald btn-sm"
                         style={{ flexShrink: 0 }}
-                        disabled={busy !== null || !line || paused}
+                        disabled={busy !== null || unavailable}
                         onClick={() => onLaunchWorkspace(ws.id)}
                       >
                         <Play size={11} />
@@ -1070,7 +1201,7 @@ export function DashboardView({
                   ))}
                   {activeSiteSummary.customRules.slice(0, 6).map((r) => (
                     <span key={r.id} className="gh-site-chip ip mono">
-                      {r.domain}
+                      {maskFreeTextIpsAndPorts(r.domain, masked)}
                     </span>
                   ))}
                   {activeSiteSummary.customRules.length > 6 && (

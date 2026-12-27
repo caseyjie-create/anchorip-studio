@@ -1,10 +1,12 @@
+use crate::domain_guard::{is_loopback_host, normalize_target_host, validate_socks_domain};
 use crate::types::{ChainMode, LineSpec, ProxyEndpoint, ProxyProtocol, UpstreamConfig};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
-use std::net::IpAddr;
-use std::time::Duration;
+use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, lookup_host};
 use tokio::time::timeout;
 
 const HOP_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
@@ -12,6 +14,415 @@ const HOP_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 pub struct DialOutcome {
     pub stream: TcpStream,
     pub via_upstream: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HopTimingSegment {
+    pub role: String,
+    pub label: String,
+    pub connect_ms: u64,
+    pub handshake_ms: u64,
+    pub total_ms: u64,
+}
+
+pub struct TimedDialOutcome {
+    pub stream: TcpStream,
+    pub via_upstream: Option<String>,
+    pub segments: Vec<HopTimingSegment>,
+}
+
+/// LoopGuard invariant: rejects any proxy endpoint that points back to one of AnchorIP Studio's
+/// own local listening ports (preventing infinite recursion / FD exhaustion deadlocks),
+/// including `localhost.`, `*.localhost`, `[::ffff:127.0.0.1]`, `0.0.0.0`, and `::`.
+pub fn ensure_no_self_loop(endpoint: &ProxyEndpoint, reserved_local_ports: &[u16]) -> Result<()> {
+    let norm = normalize_target_host(&endpoint.host);
+    if is_loopback_host(&norm) && reserved_local_ports.contains(&endpoint.port) {
+        bail!(
+            "检测到代理自环配置 ({})：上游或出口不能指向 AnchorIP Studio 自身监听端口",
+            endpoint.redacted_label()
+        );
+    }
+    Ok(())
+}
+
+fn is_non_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_non_public_ip(IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // RFC 4193 ULA
+                || (seg0 & 0xffc0) == 0xfe80 // Link-local
+        }
+    }
+}
+
+fn is_loopback_or_unspecified_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.is_loopback() || v4.is_unspecified()
+            } else {
+                v6.is_loopback() || v6.is_unspecified()
+            }
+        }
+    }
+}
+
+/// Dials a non-residential fallback destination via user's local upstream proxy (if configured)
+fn is_non_canonical_numeric_ipv4(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.');
+    if h.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = h.split('.').collect();
+    if parts.len() > 4 || parts.iter().any(|p| p.is_empty()) {
+        return false;
+    }
+    let all_numeric_parts = parts.iter().all(|p| {
+        if let Some(hex) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
+            !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        } else {
+            p.bytes().all(|b| b.is_ascii_digit())
+        }
+    });
+    if !all_numeric_parts {
+        return false;
+    }
+    // Canonical dotted-quad IPv4 has 4 decimal parts with no leading-zero octal ambiguity.
+    if parts.len() != 4 {
+        return true;
+    }
+    parts.iter().any(|p| {
+        p.starts_with("0x")
+            || p.starts_with("0X")
+            || (p.len() > 1 && p.starts_with('0'))
+    }) || h.parse::<std::net::Ipv4Addr>().is_err()
+}
+
+/// Dials a target via the local upstream proxy (primary -> backup failover) when configured,
+/// or direct TCP when no local upstream exists (used strictly by Smart Router unmatched/bypass traffic).
+/// Enforces LoopGuard + non-canonical numeric IPv4 + private-LAN SSRF checks on BOTH upstream and direct paths.
+pub async fn dial_upstream_or_direct(
+    upstream: &UpstreamConfig,
+    reserved_local_ports: &[u16],
+    target_host: &str,
+    target_port: u16,
+    allow_private_lan: bool,
+) -> Result<DialOutcome> {
+    let clean_host = target_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+
+    if is_non_canonical_numeric_ipv4(clean_host) {
+        bail!(
+            "安全拦截：拒绝非规范数字/八进制/十六进制 IPv4 目标 ({target_host}:{target_port}) 以防止回环与内网绕过"
+        );
+    }
+    let norm_host = crate::domain_guard::normalize_target_host(clean_host);
+    if crate::domain_guard::is_loopback_host(&norm_host) {
+        bail!(
+            "安全拦截：默认分流目标 ({target_host}:{target_port}) 指向本机回环地址，已拒绝穿透"
+        );
+    }
+    if let Ok(ip) = clean_host.parse::<IpAddr>() {
+        if is_loopback_or_unspecified_ip(ip) {
+            bail!(
+                "安全拦截：默认分流目标 ({target_host}:{target_port}) 指向本机回环地址，已拒绝穿透"
+            );
+        }
+        if !allow_private_lan && is_non_public_ip(ip) {
+            bail!(
+                "安全拦截：外部局域网 / SNI 嗅探请求禁止穿透内网或保留地址 ({ip})"
+            );
+        }
+    }
+
+    let candidates: Vec<(&str, &ProxyEndpoint)> = [
+        upstream.primary.as_ref().map(|e| ("primary", e)),
+        upstream.backup.as_ref().map(|e| ("backup", e)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    if !candidates.is_empty() {
+        let mut last_err = None;
+        for (slot, up) in candidates {
+            ensure_no_self_loop(up, reserved_local_ports)?;
+            match dial_hops(std::slice::from_ref(up), target_host, target_port).await {
+                Ok(stream) => {
+                    return Ok(DialOutcome {
+                        stream,
+                        via_upstream: Some(format!("{slot}:{}", up.redacted_label())),
+                    });
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+        return Err(last_err.unwrap_or_else(|| anyhow!("默认分流上游代理连接失败")));
+    }
+
+    let resolved: Vec<SocketAddr> = timeout(
+        HOP_CONNECT_TIMEOUT,
+        lookup_host((clean_host, target_port)),
+    )
+    .await
+    .with_context(|| format!("默认直连域名解析超时: {target_host}:{target_port}"))?
+    .with_context(|| format!("默认直连域名解析失败: {target_host}:{target_port}"))?
+    .collect();
+
+    if resolved.is_empty() {
+        bail!("默认直连未解析到任何目标地址: {target_host}:{target_port}");
+    }
+
+    for sa in &resolved {
+        if is_loopback_or_unspecified_ip(sa.ip()) {
+            bail!(
+                "安全拦截：默认分流目标 ({target_host}:{target_port} -> {}) 解析至本机回环地址，已拒绝穿透",
+                sa.ip()
+            );
+        }
+        if reserved_local_ports.contains(&sa.port()) && is_loopback_or_unspecified_ip(sa.ip()) {
+            bail!("检测到自环目标端口: {}", sa.port());
+        }
+        if !allow_private_lan && is_non_public_ip(sa.ip()) {
+            bail!(
+                "安全拦截：外部局域网 / SNI 嗅探请求禁止直连内网或保留地址 ({})",
+                sa.ip()
+            );
+        }
+    }
+
+    let mut last_conn_err = None;
+    for sa in resolved {
+        match timeout(HOP_CONNECT_TIMEOUT, TcpStream::connect(sa)).await {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(DialOutcome {
+                    stream,
+                    via_upstream: Some("direct".to_owned()),
+                });
+            }
+            Ok(Err(e)) => last_conn_err = Some(anyhow!(e)),
+            Err(_) => last_conn_err = Some(anyhow!("直连超时: {sa}")),
+        }
+    }
+    Err(last_conn_err.unwrap_or_else(|| anyhow!("默认直连失败: {target_host}:{target_port}")))
+}
+
+fn check_line_self_loop(spec: &LineSpec, upstream: &UpstreamConfig) -> Result<()> {
+    if spec.local_port == 0 {
+        return Ok(());
+    }
+    let own = [spec.local_port];
+    ensure_no_self_loop(&spec.exit, &own)?;
+    if let Some(ref j) = spec.jump {
+        ensure_no_self_loop(j, &own)?;
+    }
+    let uses_upstream = match spec.chain_mode {
+        ChainMode::Direct => false,
+        ChainMode::UpstreamChain => true,
+        ChainMode::JumpChain => spec
+            .jump
+            .as_ref()
+            .is_none_or(|j| !is_loopback_host(&normalize_target_host(&j.host))),
+    };
+    if uses_upstream {
+        if let Some(ref p) = upstream.primary {
+            ensure_no_self_loop(p, &own)?;
+        }
+        if let Some(ref b) = upstream.backup {
+            ensure_no_self_loop(b, &own)?;
+        }
+    }
+    Ok(())
+}
+
+/// Dials through the strict proxy chain for a line while recording per-hop connect & handshake timings.
+pub async fn dial_for_line_timed(
+    spec: &LineSpec,
+    upstream: &UpstreamConfig,
+    target_host: &str,
+    target_port: u16,
+) -> Result<TimedDialOutcome> {
+    check_line_self_loop(spec, upstream)?;
+    match spec.chain_mode {
+        ChainMode::Direct => {
+            let hops = vec![("exit".to_owned(), spec.exit.clone())];
+            let (stream, segments) = dial_hops_timed(&hops, target_host, target_port).await?;
+            Ok(TimedDialOutcome {
+                stream,
+                via_upstream: None,
+                segments,
+            })
+        }
+        ChainMode::UpstreamChain => {
+            let candidates: Vec<(&str, &ProxyEndpoint)> = [
+                upstream.primary.as_ref().map(|e| ("primary", e)),
+                upstream.backup.as_ref().map(|e| ("backup", e)),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if candidates.is_empty() {
+                bail!("未配置上游本地代理，已阻断连接以防直连泄漏");
+            }
+            let mut last_err = None;
+            for (slot, up) in candidates {
+                let hops = vec![
+                    ("upstream".to_owned(), up.clone()),
+                    ("exit".to_owned(), spec.exit.clone()),
+                ];
+                match dial_hops_timed(&hops, target_host, target_port).await {
+                    Ok((stream, segments)) => {
+                        return Ok(TimedDialOutcome {
+                            stream,
+                            via_upstream: Some(format!("{slot}:{}", up.redacted_label())),
+                            segments,
+                        });
+                    }
+                    Err(err) => last_err = Some(err),
+                }
+            }
+            Err(last_err.unwrap_or_else(|| anyhow!("上游本地代理连接失败")))
+        }
+        ChainMode::JumpChain => {
+            let jump = spec
+                .jump
+                .as_ref()
+                .ok_or_else(|| anyhow!("三跳模式缺少跳板代理配置"))?;
+            // CRITICAL INVARIANT: When `jump` is a local loopback bridge (such as `SshJumpSupervisor`
+            // on `127.0.0.1:<bridge_port>`, which already handles `via_local_proxy` upstream routing
+            // internally), NEVER dial `127.0.0.1:<bridge_port>` through `upstream.primary`/`backup`!
+            let jump_is_loopback = is_loopback_host(&normalize_target_host(&jump.host));
+            type TimedJumpCandidate = (Option<String>, Vec<(String, ProxyEndpoint)>);
+            let mut candidates: Vec<TimedJumpCandidate> = Vec::new();
+            if !jump_is_loopback {
+                if let Some(p) = &upstream.primary {
+                    candidates.push((
+                        Some(format!("primary:{}", p.redacted_label())),
+                        vec![
+                            ("upstream".to_owned(), p.clone()),
+                            ("jump".to_owned(), jump.clone()),
+                            ("exit".to_owned(), spec.exit.clone()),
+                        ],
+                    ));
+                }
+                if let Some(b) = &upstream.backup {
+                    candidates.push((
+                        Some(format!("backup:{}", b.redacted_label())),
+                        vec![
+                            ("upstream".to_owned(), b.clone()),
+                            ("jump".to_owned(), jump.clone()),
+                            ("exit".to_owned(), spec.exit.clone()),
+                        ],
+                    ));
+                }
+            }
+            if candidates.is_empty() {
+                candidates.push((
+                    None,
+                    vec![
+                        ("jump".to_owned(), jump.clone()),
+                        ("exit".to_owned(), spec.exit.clone()),
+                    ],
+                ));
+            }
+            let mut last_err = None;
+            for (via, hops) in candidates {
+                match dial_hops_timed(&hops, target_host, target_port).await {
+                    Ok((stream, segments)) => {
+                        return Ok(TimedDialOutcome {
+                            stream,
+                            via_upstream: via,
+                            segments,
+                        });
+                    }
+                    Err(err) => last_err = Some(err),
+                }
+            }
+            Err(last_err.unwrap_or_else(|| anyhow!("三跳链路连接失败")))
+        }
+    }
+}
+
+pub async fn dial_hops_timed(
+    hops: &[(String, ProxyEndpoint)],
+    target_host: &str,
+    target_port: u16,
+) -> Result<(TcpStream, Vec<HopTimingSegment>)> {
+    if hops.is_empty() {
+        bail!("proxy hop chain cannot be empty");
+    }
+    let first = &hops[0].1;
+    let tcp_started = Instant::now();
+    let mut stream = timeout(
+        HOP_CONNECT_TIMEOUT,
+        TcpStream::connect((first.dial_host(), first.port)),
+    )
+    .await
+    .with_context(|| format!("连接首跳代理超时: {}", first.redacted_label()))?
+    .with_context(|| format!("连接首跳代理失败: {}", first.redacted_label()))?;
+    let first_tcp_ms = tcp_started.elapsed().as_millis() as u64;
+    let _ = stream.set_nodelay(true);
+
+    let mut segments = Vec::with_capacity(hops.len());
+    for (idx, (role, hop)) in hops.iter().enumerate() {
+        let (next_host, next_port) = if idx + 1 < hops.len() {
+            (hops[idx + 1].1.dial_host(), hops[idx + 1].1.port)
+        } else {
+            (target_host, target_port)
+        };
+        let hs_started = Instant::now();
+        timeout(
+            HOP_CONNECT_TIMEOUT,
+            handshake_hop(&mut stream, hop, next_host, next_port),
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "代理握手超时 ({} -> {next_host}:{next_port})",
+                hop.redacted_label()
+            )
+        })?
+        .with_context(|| {
+            format!(
+                "代理握手失败 ({} -> {next_host}:{next_port})",
+                hop.redacted_label()
+            )
+        })?;
+        let hs_ms = hs_started.elapsed().as_millis() as u64;
+        let conn_ms = if idx == 0 { first_tcp_ms } else { 0 };
+        segments.push(HopTimingSegment {
+            role: role.clone(),
+            label: hop.redacted_label(),
+            connect_ms: conn_ms,
+            handshake_ms: hs_ms,
+            total_ms: conn_ms.saturating_add(hs_ms),
+        });
+    }
+    Ok((stream, segments))
 }
 
 /// Dials through the strict proxy chain for a line.
@@ -22,6 +433,7 @@ pub async fn dial_for_line(
     target_host: &str,
     target_port: u16,
 ) -> Result<DialOutcome> {
+    check_line_self_loop(spec, upstream)?;
     match spec.chain_mode {
         ChainMode::Direct => {
             let hops = [spec.exit.clone()];
@@ -67,18 +479,21 @@ pub async fn dial_for_line(
                 .as_ref()
                 .ok_or_else(|| anyhow!("三跳模式缺少跳板代理配置"))?;
 
+            let jump_is_loopback = is_loopback_host(&normalize_target_host(&jump.host));
             let mut candidates: Vec<(Option<String>, Vec<ProxyEndpoint>)> = Vec::new();
-            if let Some(p) = &upstream.primary {
-                candidates.push((
-                    Some(format!("primary:{}", p.redacted_label())),
-                    vec![p.clone(), jump.clone(), spec.exit.clone()],
-                ));
-            }
-            if let Some(b) = &upstream.backup {
-                candidates.push((
-                    Some(format!("backup:{}", b.redacted_label())),
-                    vec![b.clone(), jump.clone(), spec.exit.clone()],
-                ));
+            if !jump_is_loopback {
+                if let Some(p) = &upstream.primary {
+                    candidates.push((
+                        Some(format!("primary:{}", p.redacted_label())),
+                        vec![p.clone(), jump.clone(), spec.exit.clone()],
+                    ));
+                }
+                if let Some(b) = &upstream.backup {
+                    candidates.push((
+                        Some(format!("backup:{}", b.redacted_label())),
+                        vec![b.clone(), jump.clone(), spec.exit.clone()],
+                    ));
+                }
             }
             if candidates.is_empty() {
                 candidates.push((None, vec![jump.clone(), spec.exit.clone()]));
@@ -115,7 +530,7 @@ pub async fn dial_hops(
     let first = &hops[0];
     let mut stream = timeout(
         HOP_CONNECT_TIMEOUT,
-        TcpStream::connect((first.host.trim(), first.port)),
+        TcpStream::connect((first.dial_host(), first.port)),
     )
     .await
     .with_context(|| format!("连接首跳代理超时: {}", first.redacted_label()))?
@@ -125,7 +540,7 @@ pub async fn dial_hops(
 
     for (idx, hop) in hops.iter().enumerate() {
         let (next_host, next_port) = if idx + 1 < hops.len() {
-            (hops[idx + 1].host.trim(), hops[idx + 1].port)
+            (hops[idx + 1].dial_host(), hops[idx + 1].port)
         } else {
             (target_host, target_port)
         };
@@ -170,6 +585,10 @@ async fn socks5_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     dest_host: &str,
     dest_port: u16,
 ) -> Result<()> {
+    let clean_dest = dest_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
     let has_auth = hop
         .username
         .as_deref()
@@ -216,9 +635,9 @@ async fn socks5_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     }
 
     // CONNECT request
-    let mut req = Vec::with_capacity(6 + dest_host.len() + 2);
+    let mut req = Vec::with_capacity(6 + clean_dest.len() + 2);
     req.extend_from_slice(&[0x05, 0x01, 0x00]);
-    if let Ok(ip) = dest_host.parse::<IpAddr>() {
+    if let Ok(ip) = clean_dest.parse::<IpAddr>() {
         match ip {
             IpAddr::V4(v4) => {
                 req.push(0x01);
@@ -230,7 +649,9 @@ async fn socks5_handshake<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     } else {
-        let host_bytes = dest_host.as_bytes();
+        let valid_domain = validate_socks_domain(clean_dest)
+            .map_err(|e| anyhow!("目标域名包含非法字符 ({e}): {dest_host}"))?;
+        let host_bytes = valid_domain.as_bytes();
         if host_bytes.is_empty() || host_bytes.len() > 255 {
             bail!("目标域名无效: {dest_host}");
         }
@@ -277,10 +698,24 @@ async fn http_connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     dest_host: &str,
     dest_port: u16,
 ) -> Result<()> {
-    let authority = if dest_host.contains(':') && !dest_host.starts_with('[') {
-        format!("[{dest_host}]:{dest_port}")
+    let clean_dest = dest_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if clean_dest.is_empty()
+        || clean_dest.bytes().any(|b| {
+            b <= 0x20 || b >= 0x7f || matches!(b, b'@' | b'/' | b'\\' | b'?' | b'#' | b'[' | b']')
+        })
+    {
+        bail!("拒绝非法 HTTP CONNECT 目标主机名: {dest_host}");
+    }
+    let authority = if clean_dest.contains(':') {
+        if clean_dest.parse::< std::net::Ipv6Addr >().is_err() {
+            bail!("拒绝非法冒号主机名: {dest_host}");
+        }
+        format!("[{clean_dest}]:{dest_port}")
     } else {
-        format!("{dest_host}:{dest_port}")
+        format!("{clean_dest}:{dest_port}")
     };
 
     let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");

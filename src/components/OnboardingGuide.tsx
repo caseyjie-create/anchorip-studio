@@ -23,7 +23,7 @@ import {
   SITE_ROUTING_PRESETS,
   type SiteRoutingPreset,
 } from '../data/routing-presets'
-import { maskIpDisplay } from '../data/geo-places'
+import { maskFreeTextIpsAndPorts, maskIpDisplay } from '../data/geo-places'
 import { BrandIcon, WORKSPACE_PRESETS } from '../data/workspace-presets'
 import type {
   ChainMode,
@@ -469,7 +469,10 @@ export function OnboardingGuide({
                 className="input mono"
                 value={rawProxy}
                 onChange={(e) => setRawProxy(e.target.value)}
-                placeholder="socks5://user:pass@203.0.113.18:12321 或 ip:port:user:pass"
+                placeholder={bi(
+                  'socks5://user:pass@203.0.113.18:12321 或 ip:port:user:pass',
+                  'socks5://user:pass@203.0.113.18:12321 or ip:port:user:pass',
+                )}
               />
             </div>
             <button
@@ -499,8 +502,8 @@ export function OnboardingGuide({
                   <span className="pill pill-ok">
                     <CheckCircle2 size={11} />
                     {bi(
-                      `已识别：${parsed.protocol.toUpperCase()} · IP ${parsed.host} · 端口 ${parsed.port} · ${parsed.username ? `账号 ${parsed.username}` : '无账密（白名单型）'}`,
-                      `Parsed: ${parsed.protocol.toUpperCase()} · ${parsed.host}:${parsed.port} · ${parsed.username ? `user ${parsed.username}` : 'no auth (whitelist)'}`,
+                      `已识别：${parsed.protocol.toUpperCase()} · IP ${maskIpDisplay(parsed.host, masked)} · 端口 ${masked ? '••••' : parsed.port} · ${parsed.username ? `账号 ${parsed.username}` : '无账密（白名单型）'}`,
+                      `Parsed: ${parsed.protocol.toUpperCase()} · ${maskIpDisplay(parsed.host, masked)}:${masked ? '••••' : parsed.port} · ${parsed.username ? `user ${parsed.username}` : 'no auth (whitelist)'}`,
                     )}
                   </span>
                   <button
@@ -585,7 +588,7 @@ export function OnboardingGuide({
               }}
             >
               <AlertTriangle size={14} style={{ flexShrink: 0 }} />
-              <span>{step2Issue}</span>
+              <span>{maskFreeTextIpsAndPorts(step2Issue, masked)}</span>
             </div>
           )}
 

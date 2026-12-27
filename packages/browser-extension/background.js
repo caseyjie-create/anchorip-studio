@@ -17,11 +17,12 @@ function parseIpv4Uint(ip) {
 }
 
 function domainMatches(host, ruleDomain) {
-  const h = String(host || '').trim().replace(/^\[|\]$/g, '').toLowerCase()
-  const r = String(ruleDomain || '').trim().replace(/^\*\./, '').replace(/^\.+/, '').toLowerCase()
+  const h = String(host || '').trim().replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase()
+  const r = String(ruleDomain || '').trim().replace(/^\*\./, '').replace(/^\.+|\.+$/g, '').toLowerCase()
   if (!h || !r) return false
   if (r.includes('/')) {
     const [netStr, prefixStr] = r.split('/')
+    if (!/^\d{1,2}$/.test(prefixStr || '')) return false
     const netInt = parseIpv4Uint(netStr)
     const hostInt = parseIpv4Uint(h)
     const prefix = Number(prefixStr)
@@ -29,6 +30,7 @@ function domainMatches(host, ruleDomain) {
       const mask = prefix === 0 ? 0 : (~0 << (32 - prefix)) >>> 0
       return ((hostInt & mask) >>> 0) === ((netInt & mask) >>> 0)
     }
+    return false
   }
   return h === r || h.endsWith(`.${r}`)
 }
@@ -37,7 +39,7 @@ function extractHostname(url) {
   try {
     const parsed = new URL(url || '')
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return ''
-    return parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+    return parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase()
   } catch {
     return ''
   }
@@ -57,6 +59,21 @@ function isBypassedHost(hostname, status) {
     ...(Array.isArray(status?.bypassDomains) ? status.bypassDomains : []),
   ]
   return pool.some((d) => domainMatches(hostname, d))
+}
+
+function findActiveTempRoute(hostname, status) {
+  if (!hostname || !Array.isArray(status?.tempRoutes)) return null
+  const now = Date.now()
+  return (
+    status.tempRoutes.find((r) => {
+      if (!r?.pattern || !r?.lineId) return false
+      if (r.expiresAt) {
+        const exp = Date.parse(r.expiresAt)
+        if (Number.isFinite(exp) && exp <= now) return false
+      }
+      return domainMatches(hostname, r.pattern)
+    }) || null
+  )
 }
 
 async function checkProxySovereignty() {
@@ -129,13 +146,18 @@ function computeTabBadge(
   recentHitCount = 0,
   studioOnline = true,
 ) {
-  if (!hostname || !status || !Array.isArray(status.pacRules)) {
+  if (!hostname || !status) {
     return { text: '', color: '#059669' }
   }
-  if (isBypassedHost(hostname, status)) {
+  const tempMatched = findActiveTempRoute(hostname, status)
+  if (!tempMatched && isBypassedHost(hostname, status)) {
     return { text: '', color: '#64748b' }
   }
-  const matched = status.pacRules.find((r) => r.enabled && domainMatches(hostname, r.domain))
+  const matched = tempMatched
+    ? { domain: tempMatched.pattern, lineId: tempMatched.lineId }
+    : Array.isArray(status.pacRules)
+      ? status.pacRules.find((r) => r.enabled && domainMatches(hostname, r.domain))
+      : null
   if (!matched) {
     return { text: '', color: '#059669' }
   }
@@ -227,7 +249,8 @@ async function updateBadgeForTab(tab) {
     host &&
     stored.pacEnabled &&
     sovereignty.ownedByUs &&
-    stored.lastStatus?.pacRules?.some((r) => r.enabled && domainMatches(host, r.domain))
+    (findActiveTempRoute(host, stored.lastStatus) ||
+      stored.lastStatus?.pacRules?.some((r) => r.enabled && domainMatches(host, r.domain)))
   ) {
     recentHits = await fetchRecentGatewayHits(host, stored.studioPort, stored.studioToken)
   }

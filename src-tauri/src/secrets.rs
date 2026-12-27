@@ -252,8 +252,20 @@ pub fn seal_config_for_disk(cfg: &StudioConfig) -> StudioConfig {
         if let Some(j) = line.jump.as_mut() {
             seal_endpoint(j);
         }
+        if let Some(ssh) = line.ssh_jump.as_mut() {
+            seal_opt(&mut ssh.secret);
+            seal_opt(&mut ssh.key_passphrase);
+        }
+        if let Some(sticky) = line.sticky_session.as_mut()
+            && !sticky.template_username.is_empty()
+            && let Ok(s) = seal_secret(&sticky.template_username)
+        {
+            sticky.template_username = s;
+        }
         seal_opt(&mut line.lan_password);
     }
+    seal_opt(&mut out.smart_router.lan_password);
+    seal_opt(&mut out.remote_panel.signing_secret);
     seal_opt(&mut out.proxycheck_api_key);
     seal_opt(&mut out.ipqs_api_key);
     seal_opt(&mut out.sync_dir.passphrase);
@@ -273,6 +285,8 @@ pub fn unseal_config_from_disk(mut cfg: StudioConfig) -> StudioConfig {
     unseal_opt(&mut cfg.proxycheck_api_key);
     unseal_opt(&mut cfg.ipqs_api_key);
     unseal_opt(&mut cfg.sync_dir.passphrase);
+    unseal_opt(&mut cfg.smart_router.lan_password);
+    unseal_opt(&mut cfg.remote_panel.signing_secret);
     if let Some(p) = cfg.upstream.primary.as_mut() {
         unseal_endpoint(p);
     }
@@ -283,6 +297,15 @@ pub fn unseal_config_from_disk(mut cfg: StudioConfig) -> StudioConfig {
         unseal_endpoint(&mut line.exit);
         if let Some(j) = line.jump.as_mut() {
             unseal_endpoint(j);
+        }
+        if let Some(ssh) = line.ssh_jump.as_mut() {
+            unseal_opt(&mut ssh.secret);
+            unseal_opt(&mut ssh.key_passphrase);
+        }
+        if let Some(sticky) = line.sticky_session.as_mut()
+            && !sticky.template_username.is_empty()
+        {
+            sticky.template_username = unseal_secret(&sticky.template_username);
         }
         unseal_opt(&mut line.lan_password);
     }
@@ -322,6 +345,7 @@ mod tests {
             enabled: true,
             chain_mode: ChainMode::UpstreamChain,
             jump: None,
+            ssh_jump: None,
             exit: ProxyEndpoint {
                 protocol: ProxyProtocol::Socks5,
                 host: "203.0.113.10".to_owned(),
@@ -348,7 +372,32 @@ mod tests {
             tags: Vec::new(),
             standby: false,
             domain_guard: anchor_gateway::LineDomainGuard::default(),
+            sticky_session: Some(crate::model::StickySessionConfig {
+                enabled: true,
+                template_username: "user_secret_tpl-session-{session}".to_owned(),
+                ttl_mins: 30,
+                target_min_grade: "A".to_owned(),
+                max_roll_attempts: 6,
+                current_session_id: Some("abc123".to_owned()),
+                started_at: None,
+            }),
+            auto_failover_standby: false,
+            failover_consecutive_threshold: 3,
+            created_at: None,
             note: String::new(),
+        });
+        cfg.smart_router.lan_password = Some("smart_lan_pw_999".to_owned());
+        cfg.remote_panel.signing_secret = Some("panel_hmac_secret_666".to_owned());
+        cfg.lines[0].ssh_jump = Some(crate::model::SshJumpConfig {
+            host: "203.0.113.50".to_owned(),
+            port: 22,
+            username: "root".to_owned(),
+            auth_method: crate::model::SshAuthMethod::Password,
+            secret: Some("ssh_jump_secret_888".to_owned()),
+            key_path: None,
+            key_passphrase: Some("ssh_key_pass_777".to_owned()),
+            via_local_proxy: true,
+            expected_host_fingerprint: None,
         });
 
         let sealed = seal_config_for_disk(&cfg);
@@ -357,12 +406,46 @@ mod tests {
         assert!(!serialized.contains("ast_super_secret_token"));
         assert!(!serialized.contains("proxypass_999"));
         assert!(!serialized.contains("lan_pass_xyz"));
+        assert!(!serialized.contains("smart_lan_pw_999"));
+        assert!(!serialized.contains("panel_hmac_secret_666"));
+        assert!(!serialized.contains("user_secret_tpl"));
+        assert!(!serialized.contains("ssh_jump_secret_888"));
+        assert!(!serialized.contains("ssh_key_pass_777"));
         assert!(!serialized.contains("hook/secret123"));
         assert!(!serialized.contains("-100987654321"));
         assert!(serialized.contains("enc:"));
 
         let restored = unseal_config_from_disk(sealed);
         assert_eq!(restored.api_token, "ast_super_secret_token");
+        assert_eq!(
+            restored.smart_router.lan_password.as_deref(),
+            Some("smart_lan_pw_999")
+        );
+        assert_eq!(
+            restored.remote_panel.signing_secret.as_deref(),
+            Some("panel_hmac_secret_666")
+        );
+        assert_eq!(
+            restored.lines[0]
+                .sticky_session
+                .as_ref()
+                .map(|s| s.template_username.as_str()),
+            Some("user_secret_tpl-session-{session}")
+        );
+        assert_eq!(
+            restored.lines[0]
+                .ssh_jump
+                .as_ref()
+                .and_then(|s| s.secret.as_deref()),
+            Some("ssh_jump_secret_888")
+        );
+        assert_eq!(
+            restored.lines[0]
+                .ssh_jump
+                .as_ref()
+                .and_then(|s| s.key_passphrase.as_deref()),
+            Some("ssh_key_pass_777")
+        );
         assert_eq!(
             restored.alerts.webhook_url,
             "https://open.feishu.cn/open-apis/bot/v2/hook/secret123"

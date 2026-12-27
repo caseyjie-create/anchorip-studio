@@ -1,6 +1,84 @@
-use anchor_gateway::{ChainMode, LineDomainGuard, ProxyEndpoint};
+use anchor_gateway::{
+    ChainMode, DEFAULT_SMART_ROUTER_PORT, LineDomainGuard, ProxyEndpoint, SmartFallbackMode,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SshAuthMethod {
+    #[default]
+    Password,
+    PrivateKey,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshJumpConfig {
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    #[serde(default = "default_ssh_user")]
+    pub username: String,
+    #[serde(default)]
+    pub auth_method: SshAuthMethod,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    /// Machine-local private key file path (excluded from cross-machine sync_dir).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_passphrase: Option<String>,
+    #[serde(default = "default_true")]
+    pub via_local_proxy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_host_fingerprint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartRouterSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_smart_router_port")]
+    pub listen_port: u16,
+    #[serde(default)]
+    pub fallback_mode: SmartFallbackMode,
+    #[serde(default)]
+    pub allow_wsl_docker_bridge: bool,
+    #[serde(default)]
+    pub lan_share: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_password: Option<String>,
+}
+
+impl Default for SmartRouterSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen_port: DEFAULT_SMART_ROUTER_PORT,
+            fallback_mode: SmartFallbackMode::UpstreamOrDirect,
+            allow_wsl_docker_bridge: false,
+            lan_share: false,
+            lan_username: None,
+            lan_password: None,
+        }
+    }
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+fn default_ssh_user() -> String {
+    "root".to_owned()
+}
+
+fn default_smart_router_port() -> u16 {
+    DEFAULT_SMART_ROUTER_PORT
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -9,6 +87,65 @@ pub enum ProtectionMode {
     AlertOnly,
     RegionLock,
     ExactIpLock,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StickySessionConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    pub template_username: String,
+    #[serde(default = "default_sticky_ttl_mins")]
+    pub ttl_mins: u32,
+    #[serde(default = "default_sticky_min_grade")]
+    pub target_min_grade: String,
+    #[serde(default = "default_sticky_max_attempts")]
+    pub max_roll_attempts: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
+}
+
+fn default_sticky_ttl_mins() -> u32 {
+    30
+}
+
+fn default_sticky_min_grade() -> String {
+    "A".to_owned()
+}
+
+fn default_sticky_max_attempts() -> u8 {
+    6
+}
+
+fn default_failover_threshold() -> u8 {
+    3
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemotePanelSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_remote_panel_port")]
+    pub listen_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_secret: Option<String>,
+}
+
+impl Default for RemotePanelSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen_port: default_remote_panel_port(),
+            signing_secret: None,
+        }
+    }
+}
+
+fn default_remote_panel_port() -> u16 {
+    18198
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,6 +162,8 @@ pub struct FixedLineConfig {
     pub chain_mode: ChainMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jump: Option<ProxyEndpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_jump: Option<SshJumpConfig>,
     pub exit: ProxyEndpoint,
     #[serde(default)]
     pub lan_share: bool,
@@ -64,6 +203,14 @@ pub struct FixedLineConfig {
     pub standby: bool,
     #[serde(default)]
     pub domain_guard: LineDomainGuard,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticky_session: Option<StickySessionConfig>,
+    #[serde(default)]
+    pub auto_failover_standby: bool,
+    #[serde(default = "default_failover_threshold")]
+    pub failover_consecutive_threshold: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub note: String,
 }
@@ -111,7 +258,69 @@ pub enum BrowserKind {
     Brave,
     Firefox,
     Camoufox,
+    CloakBrowser,
     Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpControlSettings {
+    /// Security invariant: defaults OFF so existing read-only MCP contract never silently unlocks writes.
+    #[serde(default)]
+    pub allow_browser_orchestration: bool,
+    #[serde(default)]
+    pub allowed_workspace_ids: Vec<String>,
+    #[serde(default = "default_agent_budget_mb")]
+    pub default_budget_mb: u64,
+    #[serde(default = "default_agent_ttl_mins")]
+    pub default_ttl_mins: u64,
+    #[serde(default = "default_true")]
+    pub require_preflight_pass: bool,
+}
+
+impl Default for McpControlSettings {
+    fn default() -> Self {
+        Self {
+            allow_browser_orchestration: false,
+            allowed_workspace_ids: Vec::new(),
+            default_budget_mb: default_agent_budget_mb(),
+            default_ttl_mins: default_agent_ttl_mins(),
+            require_preflight_pass: true,
+        }
+    }
+}
+
+fn default_agent_budget_mb() -> u64 {
+    100
+}
+
+fn default_agent_ttl_mins() -> u64 {
+    60
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SceneRoutine {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub icon: String,
+    #[serde(default)]
+    pub workspace_ids: Vec<String>,
+    #[serde(default = "default_scene_stagger")]
+    pub stagger_secs: u64,
+    #[serde(default = "default_true")]
+    pub preflight_all_lines: bool,
+    #[serde(default = "default_scene_close_action")]
+    pub close_action: String, // "pause_non_bg" | "keep_lines"
+}
+
+fn default_scene_stagger() -> u64 {
+    2
+}
+
+fn default_scene_close_action() -> String {
+    "pause_non_bg".to_owned()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,6 +346,8 @@ pub struct WorkspaceConfig {
     pub preflight_check: bool,
     #[serde(default = "default_true")]
     pub block_webrtc_leak: bool,
+    #[serde(default = "default_true")]
+    pub disable_quic: bool,
     #[serde(default = "default_true")]
     pub align_timezone_lang: bool,
     #[serde(default)]
@@ -300,6 +511,18 @@ pub struct StudioConfig {
     pub rule_suggestions_enabled: bool,
     #[serde(default)]
     pub sync_dir: SyncDirSettings,
+    #[serde(default)]
+    pub smart_router: SmartRouterSettings,
+    #[serde(default)]
+    pub mcp_control: McpControlSettings,
+    #[serde(default)]
+    pub scenes: Vec<SceneRoutine>,
+    #[serde(default)]
+    pub remote_panel: RemotePanelSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panic_hotkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roi_baseline_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxycheck_api_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -341,6 +564,12 @@ impl Default for StudioConfig {
             domain_guard_enabled: false,
             rule_suggestions_enabled: true,
             sync_dir: SyncDirSettings::default(),
+            smart_router: SmartRouterSettings::default(),
+            mcp_control: McpControlSettings::default(),
+            scenes: Vec::new(),
+            remote_panel: RemotePanelSettings::default(),
+            panic_hotkey: None,
+            roi_baseline_at: None,
             proxycheck_api_key: None,
             ipqs_api_key: None,
             upstream: UpstreamSettings::default(),
@@ -372,6 +601,14 @@ pub struct UpstreamHealth {
     pub effective_backup: Option<ProxyEndpoint>,
     pub active_slot: Option<String>,
     pub reachable: bool,
+    #[serde(default)]
+    pub direct_online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_country_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_source: Option<String>,
     pub exit_ip: Option<String>,
     pub country: Option<String>,
     pub country_code: Option<String>,
@@ -448,6 +685,10 @@ pub struct SiteCheckResult {
     pub http_status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlock_tier: Option<String>,
     pub detail: String,
     pub checked_at: DateTime<Utc>,
 }
@@ -610,6 +851,19 @@ mod tests {
         assert!(line.tags.is_empty());
         assert_eq!(line.domain_guard.mode, DomainGuardMode::Off);
         assert!(!line.domain_guard.block_heavy_updates);
+        assert!(!cfg.smart_router.enabled, "Smart Router must default OFF on upgrade");
+        assert_eq!(cfg.smart_router.listen_port, DEFAULT_SMART_ROUTER_PORT);
+        assert!(!cfg.smart_router.allow_wsl_docker_bridge);
+        assert!(!cfg.mcp_control.allow_browser_orchestration);
+        assert!(cfg.scenes.is_empty());
+        assert!(line.ssh_jump.is_none());
+        assert!(line.sticky_session.is_none());
+        assert!(!line.auto_failover_standby, "Auto standby failover MUST default OFF");
+        assert_eq!(line.failover_consecutive_threshold, 3);
+        assert!(line.created_at.is_none());
+        assert!(!cfg.remote_panel.enabled, "Remote LAN panel MUST default OFF");
+        assert_eq!(cfg.remote_panel.listen_port, 18198);
+        assert!(cfg.panic_hotkey.is_none());
         assert!(line.billing_cycle_limit_gb.is_none());
         assert!(line.pause_on_cycle_limit);
     }

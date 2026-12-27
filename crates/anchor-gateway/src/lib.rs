@@ -1,30 +1,77 @@
 pub mod dial;
 pub mod domain_guard;
+pub mod lease_proxy;
 pub mod manager;
 pub mod process;
 pub mod protocol;
+pub mod smart_router;
+pub mod sni;
 pub mod types;
 
+pub use dial::{
+    HopTimingSegment, TimedDialOutcome, dial_for_line_timed, dial_hops_timed, ensure_no_self_loop,
+};
 pub use domain_guard::{
     DEFAULT_GATEWAY_HEAVY_UPDATE_DOMAINS, DomainGuardDecision, DomainGuardMode,
     DomainGuardPolicies, LineDomainGuard,
 };
+pub use lease_proxy::LeaseProxySnapshot;
 pub use manager::GatewayManager;
 pub use process::{audit_processes_for_bypasses, is_pid_alive};
+pub use smart_router::{
+    DEFAULT_SMART_ROUTER_PORT, SMART_FALLBACK_LINE_ID, SMART_FALLBACK_LINE_NAME,
+    SmartFallbackMode, SmartRouteDecision, SmartRouteRule, SmartRouterPolicy,
+    SmartRouterSnapshot, detect_wsl_docker_subnets, evaluate_smart_route,
+};
 pub use types::{
     AuditTarget, BypassSocketLeak, ChainMode, ConnectionRecord, LineGateState,
     LineRuntimeSnapshot, LineSpec, ProcessBypassAudit, ProxyEndpoint, ProxyProtocol,
     UpstreamConfig,
 };
 
-/// Best-effort local primary LAN IPv4 discovery (UDP connect without sending packets).
-pub fn detect_lan_ipv4() -> Option<String> {
-    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("8.8.8.8:80").ok()?;
-    match sock.local_addr().ok()?.ip() {
-        std::net::IpAddr::V4(v4) if !v4.is_loopback() => Some(v4.to_string()),
-        _ => None,
+fn is_usable_lan_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    if v4.is_loopback() || v4.is_unspecified() || v4.is_link_local() || v4.is_multicast() || v4.is_broadcast() {
+        return false;
     }
+    // Exclude RFC 2544 benchmark / Clash & Mihomo TUN fake-ip range (198.18.0.0/15)
+    if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
+        return false;
+    }
+    // Exclude RFC 6598 CGNAT / Tailscale virtual range (100.64.0.0/10)
+    if o[0] == 100 && (64..=127).contains(&o[1]) {
+        return false;
+    }
+    true
+}
+
+/// Best-effort local physical/Wi-Fi LAN IPv4 discovery (UDP connect without sending packets).
+/// Filters out virtual TUN (`198.18.0.0/15`) and Tailscale/CGNAT (`100.64.0.0/10`) interfaces
+/// so mobile pairing QR codes remain reachable on local Wi-Fi even when a local TUN client is active.
+pub fn detect_lan_ipv4() -> Option<String> {
+    let probe_targets = [
+        "192.168.1.1:80",
+        "192.168.0.1:80",
+        "10.0.0.1:80",
+        "172.16.0.1:80",
+        "8.8.8.8:80",
+    ];
+    // Try default route first (`8.8.8.8:80`); if a TUN adapter hijacks the default route,
+    // probe RFC 1918 LAN targets which bypass non-LAN TUN routes on most setups.
+    for target in ["8.8.8.8:80", "192.168.1.1:80", "192.168.0.1:80", "10.0.0.1:80", "172.16.0.1:80"] {
+        let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
+        if sock.connect(target).is_ok()
+            && let Ok(local) = sock.local_addr()
+            && let std::net::IpAddr::V4(v4) = local.ip()
+            && is_usable_lan_ipv4(v4)
+        {
+            let _ = probe_targets;
+            return Some(v4.to_string());
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -684,5 +731,444 @@ mod tests {
             Some(LineGateState::PausedByLock),
             "PausedByLock must NEVER be overwritten or unlatched by concurrent Verifying transitions"
         );
+    }
+
+    #[tokio::test]
+    async fn active_tunnel_exposes_live_bytes_and_manual_close_terminates_without_pausing_line() {
+        let hold_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let hold_port = hold_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = hold_listener.accept().await {
+                let _ = s.write_all(b"LIVE_STREAM_PAYLOAD_24B!").await;
+                let mut buf = [0u8; 64];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let exit_proxy_port = spawn_mock_http_proxy(None).await;
+        let probe = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let local_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let gw = GatewayManager::new();
+        gw.sync_lines(vec![LineSpec {
+            id: "live-1".to_owned(),
+            name: "Live Monitor Line".to_owned(),
+            local_port,
+            enabled: true,
+            chain_mode: ChainMode::Direct,
+            jump: None,
+            exit: ProxyEndpoint {
+                protocol: ProxyProtocol::Http,
+                host: "127.0.0.1".to_owned(),
+                port: exit_proxy_port,
+                username: None,
+                password: None,
+            },
+            lan_share: false,
+            lan_username: None,
+            lan_password: None,
+        }])
+        .await
+        .unwrap();
+
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
+            .await
+            .unwrap();
+        client
+            .write_all(
+                format!("CONNECT 127.0.0.1:{hold_port} HTTP/1.1\r\nHost: 127.0.0.1:{hold_port}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut head = [0u8; 39];
+        client.read_exact(&mut head).await.unwrap();
+        let mut payload = [0u8; 24];
+        client.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"LIVE_STREAM_PAYLOAD_24B!");
+        client.write_all(b"CLIENT_PING_12").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        let conns = gw.recent_connections(10);
+        assert_eq!(conns.len(), 1);
+        assert!(conns[0].active, "connection must still be active");
+        assert!(
+            conns[0].bytes_down >= 24 && conns[0].bytes_up >= 14,
+            "active connection must report live bytes before closing (got up={}, down={})",
+            conns[0].bytes_up,
+            conns[0].bytes_down
+        );
+
+        let conn_id = conns[0].id.clone();
+        // Regression invariant: calling `resume_line` on an already-Active line must NOT orphan
+        // the active tunnel's cancellation token (subsequent `pause_line` would still sever it).
+        gw.resume_line("live-1");
+        assert!(gw.close_connection(&conn_id));
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        let after = gw.recent_connections(10);
+        assert!(!after[0].active, "manual close must mark connection closed");
+        assert!(
+            after[0].error.is_none(),
+            "manual close must not mark connection as a lock/dial error"
+        );
+        assert_eq!(
+            gw.gate_state_of("live-1"),
+            Some(LineGateState::Active),
+            "closing a single connection must leave the line gate Active"
+        );
+    }
+
+    /// Spawns a mock HTTP CONNECT proxy that intercepts any requested host and always routes
+    /// to `redirect_port`, tagging the response banner with `tag` so tests can prove WHICH exit
+    /// proxy handled a domain (even synthetic domains like `claude.ai` or `fallback.test`).
+    async fn spawn_tagged_mock_http_proxy(tag: &'static [u8]) -> u16 {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut b = [0u8; 1];
+                    while !buf.ends_with(b"\r\n\r\n") {
+                        if s.read(&mut b).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        buf.push(b[0]);
+                    }
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await;
+                    let mut payload = [0u8; 512];
+                    let n = s.read(&mut payload).await.unwrap_or(0);
+                    let _ = s.write_all(tag).await;
+                    let _ = s.write_all(&payload[..n]).await;
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn smart_router_in_process_fail_closed_sni_and_quota_accounting() {
+        let us_exit_port = spawn_tagged_mock_http_proxy(b"US_LINE:").await;
+        let fallback_up_port = spawn_tagged_mock_http_proxy(b"FALLBACK:").await;
+
+        let p1 = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let us_local_port = p1.local_addr().unwrap().port();
+        drop(p1);
+        let p2 = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let smart_port = p2.local_addr().unwrap().port();
+        drop(p2);
+
+        let gw = GatewayManager::new();
+        gw.set_upstream(UpstreamConfig {
+            primary: Some(ProxyEndpoint {
+                protocol: ProxyProtocol::Http,
+                host: "127.0.0.1".to_owned(),
+                port: fallback_up_port,
+                username: None,
+                password: None,
+            }),
+            backup: None,
+        });
+        gw.sync_lines(vec![LineSpec {
+            id: "us-1".to_owned(),
+            name: "US Fixed".to_owned(),
+            local_port: us_local_port,
+            enabled: true,
+            chain_mode: ChainMode::Direct,
+            jump: None,
+            exit: ProxyEndpoint {
+                protocol: ProxyProtocol::Http,
+                host: "127.0.0.1".to_owned(),
+                port: us_exit_port,
+                username: None,
+                password: None,
+            },
+            lan_share: false,
+            lan_username: None,
+            lan_password: None,
+        }])
+        .await
+        .unwrap();
+
+        gw.sync_smart_router(SmartRouterPolicy {
+            enabled: true,
+            listen_port: smart_port,
+            fallback_mode: SmartFallbackMode::UpstreamOrDirect,
+            bypass_heavy_domains: true,
+            routes: vec![SmartRouteRule {
+                pattern: "claude.ai".to_owned(),
+                line_id: "us-1".to_owned(),
+                is_temp_override: false,
+                expires_at: None,
+            }],
+            reserved_local_ports: vec![smart_port, us_local_port],
+            ..SmartRouterPolicy::default()
+        })
+        .await
+        .unwrap();
+
+        // 1. Bound domain via Smart Router HTTP CONNECT -> routed IN-PROCESS to `us-1` and billed to `us-1`
+        let smart_http = ProxyEndpoint {
+            protocol: ProxyProtocol::Http,
+            host: "127.0.0.1".to_owned(),
+            port: smart_port,
+            username: None,
+            password: None,
+        };
+        let mut c1 = dial_hops(std::slice::from_ref(&smart_http), "api.claude.ai", 443)
+            .await
+            .expect("claude.ai should route through us-1");
+        c1.write_all(b"hi").await.unwrap();
+        let mut r1 = [0u8; 10];
+        c1.read_exact(&mut r1).await.unwrap();
+        assert_eq!(&r1, b"US_LINE:hi");
+        drop(c1);
+
+        // 2. Unmatched domain + heavy update domain -> routed to fallback, NOT charged to `us-1`
+        let mut c2 = dial_hops(std::slice::from_ref(&smart_http), "dl.google.com", 443)
+            .await
+            .expect("heavy update domain should go to fallback");
+        c2.write_all(b"up").await.unwrap();
+        let mut r2 = [0u8; 11];
+        c2.read_exact(&mut r2).await.unwrap();
+        assert_eq!(&r2, b"FALLBACK:up");
+        drop(c2);
+
+        // 3. SOCKS5 raw IP:443 with TLS ClientHello SNI=`claude.ai` -> routes to `us-1` and replays ClientHello intact!
+        let smart_socks = ProxyEndpoint {
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".to_owned(),
+            port: smart_port,
+            username: None,
+            password: None,
+        };
+        let hello = crate::sni::build_test_client_hello("claude.ai");
+        let mut c3 = dial_hops(std::slice::from_ref(&smart_socks), "198.51.100.77", 443)
+            .await
+            .expect("SOCKS5 IP:443 should accept for SNI peek");
+        c3.write_all(&hello).await.unwrap();
+        let mut r3 = vec![0u8; 8 + hello.len()];
+        c3.read_exact(&mut r3).await.unwrap();
+        assert_eq!(&r3[..8], b"US_LINE:");
+        assert_eq!(&r3[8..], hello.as_slice());
+        drop(c3);
+
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let snap_before = gw.snapshots();
+        assert!(
+            snap_before[0].bytes_up >= (2 + hello.len()) as u64,
+            "us-1 must credit in-process Smart Router bytes directly"
+        );
+
+        // 4. FAIL-CLOSED: Pause `us-1` -> bound domain MUST fail closed and NEVER fall back to upstream!
+        gw.pause_line("us-1", LineGateState::PausedByLock, "IP drifted".to_owned());
+        let blocked_http = dial_hops(std::slice::from_ref(&smart_http), "claude.ai", 443).await;
+        assert!(
+            blocked_http.is_err(),
+            "paused line via Smart Router MUST fail closed, never fall back"
+        );
+
+        // 5. FAIL-CLOSED via SNI peek: SOCKS5 raw IP:443 sending SNI=`claude.ai` gets dropped with 0 bytes echoed!
+        let mut c5 = dial_hops(&[smart_socks], "198.51.100.77", 443)
+            .await
+            .unwrap();
+        c5.write_all(&hello).await.unwrap();
+        let mut probe_resp = [0u8; 8];
+        let n5 = c5.read(&mut probe_resp).await.unwrap_or(0);
+        assert_eq!(n5, 0, "SNI pointing to paused line MUST drop with 0 bytes leaked");
+
+        // 6. LoopGuard: pointing directly to reserved proxy port is rejected
+        assert!(dial_hops(&[smart_http], "127.0.0.1", smart_port).await.is_err());
+
+        gw.shutdown_all();
+    }
+
+    #[tokio::test]
+    async fn dial_hops_timed_records_per_hop_segments_and_rejects_self_loop() {
+        let up_port = spawn_mock_http_proxy(None).await;
+        let exit_port = spawn_mock_http_proxy(None).await;
+        let echo_port = spawn_echo_server(b"OK:").await;
+
+        let bad_ep = ProxyEndpoint {
+            protocol: ProxyProtocol::Http,
+            host: "127.0.0.1".to_owned(),
+            port: 18100,
+            username: None,
+            password: None,
+        };
+        assert!(ensure_no_self_loop(&bad_ep, &[18100, 18101]).is_err());
+
+        let hops = vec![
+            (
+                "upstream".to_owned(),
+                ProxyEndpoint {
+                    protocol: ProxyProtocol::Http,
+                    host: "127.0.0.1".to_owned(),
+                    port: up_port,
+                    username: None,
+                    password: None,
+                },
+            ),
+            (
+                "exit".to_owned(),
+                ProxyEndpoint {
+                    protocol: ProxyProtocol::Http,
+                    host: "127.0.0.1".to_owned(),
+                    port: exit_port,
+                    username: None,
+                    password: None,
+                },
+            ),
+        ];
+        let (mut stream, segments) = dial_hops_timed(&hops, "127.0.0.1", echo_port)
+            .await
+            .expect("timed two-hop dial must succeed");
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].role, "upstream");
+        assert_eq!(segments[1].role, "exit");
+        stream.write_all(b"hi").await.unwrap();
+        let mut resp = [0u8; 5];
+        stream.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"OK:hi");
+    }
+
+    #[tokio::test]
+    async fn lease_proxy_enforces_domain_sandbox_and_inline_byte_budget_without_disturbing_main_port() {
+        // Spawn a streaming mock proxy that sends 64 KiB on request
+        let big_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let big_proxy_port = big_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = big_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut b = [0u8; 1];
+                    while !buf.ends_with(b"\r\n\r\n") {
+                        if s.read(&mut b).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        buf.push(b[0]);
+                    }
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await;
+                    let chunk = vec![b'X'; 8192];
+                    for _ in 0..16 {
+                        if s.write_all(&chunk).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let p = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let main_port = p.local_addr().unwrap().port();
+        drop(p);
+
+        let gw = GatewayManager::new();
+        gw.sync_lines(vec![LineSpec {
+            id: "us-agent".to_owned(),
+            name: "US Agent".to_owned(),
+            local_port: main_port,
+            enabled: true,
+            chain_mode: ChainMode::Direct,
+            jump: None,
+            exit: ProxyEndpoint {
+                protocol: ProxyProtocol::Http,
+                host: "127.0.0.1".to_owned(),
+                port: big_proxy_port,
+                username: None,
+                password: None,
+            },
+            lan_share: false,
+            lan_username: None,
+            lan_password: None,
+        }])
+        .await
+        .unwrap();
+
+        // Issue a Per-Lease sandbox: 20 KiB hard budget, ONLY `allowed.example.com` allowed
+        let lease_snap = gw
+            .open_lease_proxy(
+                "lease-1".to_owned(),
+                "ws-1".to_owned(),
+                "us-agent".to_owned(),
+                20 * 1024,
+                vec!["allowed.example.com".to_owned()],
+            )
+            .await
+            .unwrap();
+        let lease_ep = ProxyEndpoint {
+            protocol: ProxyProtocol::Http,
+            host: "127.0.0.1".to_owned(),
+            port: lease_snap.listen_port,
+            username: None,
+            password: None,
+        };
+        let main_ep = ProxyEndpoint {
+            protocol: ProxyProtocol::Http,
+            host: "127.0.0.1".to_owned(),
+            port: main_port,
+            username: None,
+            password: None,
+        };
+
+        // 1. Disallowed domain blocked on lease port, while main port stays completely unaffected!
+        assert!(
+            dial_hops(std::slice::from_ref(&lease_ep), "evil.example.net", 443)
+                .await
+                .is_err(),
+            "lease domain sandbox must block non-whitelisted host"
+        );
+        let mut main_ok = dial_hops(std::slice::from_ref(&main_ep), "evil.example.net", 443)
+            .await
+            .expect("main line port must NOT be restricted by Agent lease sandbox");
+        let mut tiny = [0u8; 16];
+        main_ok.read_exact(&mut tiny).await.unwrap();
+        drop(main_ok);
+
+        // 2. Allowed domain downloads until 20 KiB budget is exceeded -> inline hard cutoff <= 36 KiB!
+        let mut agent_stream = dial_hops(std::slice::from_ref(&lease_ep), "api.allowed.example.com", 443)
+            .await
+            .expect("whitelisted domain must connect on lease port");
+        let mut received = Vec::new();
+        let _ = agent_stream.read_to_end(&mut received).await;
+        assert!(
+            received.len() <= 40 * 1024,
+            "inline budget guard must cut off stream near 20 KiB (got {} bytes)",
+            received.len()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let post = gw.lease_proxy_snapshot("lease-1").unwrap();
+        assert!(post.budget_exceeded, "lease must be marked budget_exceeded");
+
+        // 3. Subsequent request on exhausted lease port MUST be rejected, while main port still works!
+        assert!(
+            dial_hops(std::slice::from_ref(&lease_ep), "api.allowed.example.com", 443)
+                .await
+                .is_err()
+        );
+        assert!(
+            dial_hops(std::slice::from_ref(&main_ep), "api.allowed.example.com", 443)
+                .await
+                .is_ok()
+        );
+
+        gw.close_lease_proxy("lease-1");
+        gw.shutdown_all();
     }
 }

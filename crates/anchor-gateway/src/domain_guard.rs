@@ -44,8 +44,11 @@ impl LineDomainGuard {
             .any(|r| !normalize_rule_pattern(r).is_empty());
         match self.mode {
             DomainGuardMode::Off => self.block_heavy_updates,
-            DomainGuardMode::Blacklist | DomainGuardMode::StrictWhitelist => {
-                has_clean_rule || self.block_heavy_updates
+            DomainGuardMode::Blacklist => has_clean_rule || self.block_heavy_updates,
+            DomainGuardMode::StrictWhitelist => {
+                has_clean_rule
+                    || self.rules.iter().any(|r| !r.trim().is_empty())
+                    || self.block_heavy_updates
             }
         }
     }
@@ -133,9 +136,15 @@ impl DomainGuardPolicies {
                 DomainGuardDecision::Allow
             }
             DomainGuardMode::StrictWhitelist => {
-                // Fail-safe: if user enabled StrictWhitelist without any valid rule entries
-                // (e.g. hand-edited JSON), do not brick the whole line unless heavy-update block hits.
                 if clean_rules.is_empty() {
+                    // Fail-Closed if non-empty rules were configured but all failed syntax normalization
+                    // (e.g. unsupported IPv6 CIDR). Only fail-safe Allow when rules array is genuinely blank.
+                    if self_has_non_empty_raw_rules(&guard.rules) {
+                        return DomainGuardDecision::Block {
+                            reason: "专线严格白名单拦截：白名单规则格式无效，已按防漏策略阻断".to_owned(),
+                            matched_rule: None,
+                        };
+                    }
                     if guard.block_heavy_updates
                         && let Some(heavy) = match_heavy_update_domain(&host)
                     {
@@ -182,20 +191,69 @@ fn match_heavy_update_domain(host: &str) -> Option<&'static str> {
         .find(|d| rule_matches_host(host, d))
 }
 
+fn self_has_non_empty_raw_rules(rules: &[String]) -> bool {
+    rules.iter().any(|r| !r.trim().is_empty())
+}
+
+/// Validates a SOCKS5 `ATYP=0x03` domain name so userinfo (`@`), brackets (`[`), colons (`:`),
+/// slashes (`/`), or ASCII control/CRLF characters can never smuggle past host normalization.
+pub fn validate_socks_domain(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err("empty or oversized SOCKS5 domain");
+    }
+    if trimmed.bytes().any(|b| {
+        b <= 0x20
+            || b >= 0x7f
+            || matches!(b, b'@' | b'/' | b'\\' | b'?' | b'#' | b'[' | b']' | b':')
+    }) {
+        return Err("illegal character in SOCKS5 domain");
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Normalizes an inbound proxy target host (from SOCKS5 ATYP or HTTP CONNECT/URL)
-/// to defeat case, port-suffix, IPv6 bracket, IPv4-mapped IPv6 (`::ffff:x.x.x.x`), and
-/// trailing FQDN dot (`claude.ai.`) bypasses.
+/// to defeat case, port-suffix, IPv6 bracket, IPv4-mapped IPv6 (`::ffff:x.x.x.x`),
+/// trailing FQDN dot (`claude.ai.`), and bracket/colon truncation smuggling (`[claude.ai]@evil.com`).
 pub fn normalize_target_host(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|b| {
+            b <= 0x20 || b == 0x7f || matches!(b, b'@' | b'/' | b'\\' | b'?' | b'#')
+        })
+    {
         return String::new();
     }
     let unbracketed = if let Some(rest) = trimmed.strip_prefix('[') {
-        rest.split(']').next().unwrap_or(rest)
+        let Some((inner, after)) = rest.split_once(']') else {
+            return String::new();
+        };
+        if inner.parse::<Ipv6Addr>().is_err() {
+            return String::new();
+        }
+        if !after.is_empty() {
+            let Some(port_str) = after.strip_prefix(':') else {
+                return String::new();
+            };
+            if port_str.parse::<u16>().ok().filter(|p| *p > 0).is_none() {
+                return String::new();
+            }
+        }
+        inner
     } else if trimmed.parse::<IpAddr>().is_ok() {
         trimmed
+    } else if trimmed.contains('[') || trimmed.contains(']') {
+        return String::new();
+    } else if let Some((host_part, port_str)) = trimmed.split_once(':') {
+        if host_part.is_empty()
+            || port_str.contains(':')
+            || port_str.parse::<u16>().ok().filter(|p| *p > 0).is_none()
+        {
+            return String::new();
+        }
+        host_part
     } else {
-        trimmed.split(':').next().unwrap_or(trimmed)
+        trimmed
     };
     let candidate = unbracketed
         .trim()
@@ -212,23 +270,36 @@ pub fn normalize_target_host(raw: &str) -> String {
 
 /// Normalizes a user-configured rule entry (domain, wildcard `*.example.com`, URL, IP, or IPv4 CIDR).
 pub fn normalize_rule_pattern(raw: &str) -> String {
-    let trimmed = raw
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim();
-    if trimmed.is_empty() {
+    let s = raw.trim();
+    let without_scheme = if s.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
+        s[8..].trim()
+    } else if s.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
+        s[7..].trim()
+    } else {
+        s
+    };
+    if without_scheme.is_empty() {
         return String::new();
     }
-    if let Some((ip_part, prefix_part)) = trimmed.split_once('/')
-        && !prefix_part.contains('/')
-        && let Ok(v4) = ip_part.trim().parse::<Ipv4Addr>()
-        && let Ok(prefix) = prefix_part.trim().parse::<u8>()
-        && prefix <= 32
-    {
-        return format!("{v4}/{prefix}");
+    if let Some((ip_part, prefix_part)) = without_scheme.split_once('/') {
+        let bare_ip = ip_part
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        if !prefix_part.contains('/')
+            && let Ok(v4) = bare_ip.parse::<Ipv4Addr>()
+            && let Ok(prefix) = prefix_part.trim().parse::<u8>()
+            && prefix <= 32
+        {
+            return format!("{v4}/{prefix}");
+        }
+        // Reject unsupported IPv6 CIDR notation (`2001:db8::/32` or `[2001:db8::]/32`) instead of truncating to single IP,
+        // without rejecting `https://host:port/path` rules that contain a single port colon.
+        if bare_ip.parse::<std::net::Ipv6Addr>().is_ok() {
+            return String::new();
+        }
     }
-    let host_part = trimmed.split('/').next().unwrap_or("");
+    let host_part = without_scheme.split('/').next().unwrap_or("");
     normalize_target_host(host_part)
         .trim_start_matches("*.")
         .trim_start_matches('.')
@@ -241,7 +312,7 @@ pub fn is_loopback_host(normalized_host: &str) -> bool {
     }
     normalized_host
         .parse::<IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
+        .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
 }
 
 pub fn rule_matches_host(normalized_host: &str, normalized_rule: &str) -> bool {
@@ -435,5 +506,47 @@ mod tests {
             bl.evaluate("l1", "[::ffff:160.79.105.9]:443"),
             DomainGuardDecision::Block { .. }
         ));
+    }
+
+    #[test]
+    fn rejects_spoofed_bracket_authority_and_fails_closed_when_whitelist_rules_invalid() {
+        let wl = policies_with(
+            "l1",
+            LineDomainGuard {
+                mode: DomainGuardMode::StrictWhitelist,
+                rules: vec!["claude.ai".to_owned()],
+                block_heavy_updates: false,
+            },
+            true,
+        );
+        assert!(matches!(
+            wl.evaluate("l1", "[claude.ai]@evil.com:443"),
+            DomainGuardDecision::Block { .. }
+        ));
+        assert!(matches!(
+            wl.evaluate("l1", "claude.ai:443\r\nHost: evil.com"),
+            DomainGuardDecision::Block { .. }
+        ));
+        assert!(validate_socks_domain("[claude.ai]@evil.com").is_err());
+
+        // StrictWhitelist with non-empty but malformed rules (e.g. IPv6 CIDR) must fail closed, never open!
+        let malformed_wl = policies_with(
+            "l1",
+            LineDomainGuard {
+                mode: DomainGuardMode::StrictWhitelist,
+                rules: vec!["[2001:db8::]/32".to_owned()],
+                block_heavy_updates: false,
+            },
+            true,
+        );
+        assert!(matches!(
+            malformed_wl.evaluate("l1", "example.com"),
+            DomainGuardDecision::Block { .. }
+        ));
+        // Valid `host:port/path` URL rules must NOT be dropped by the IPv6 CIDR guard!
+        assert_eq!(
+            normalize_rule_pattern("https://app.example.com:8443/login"),
+            "app.example.com"
+        );
     }
 }

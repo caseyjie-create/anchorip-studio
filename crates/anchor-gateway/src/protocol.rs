@@ -1,18 +1,23 @@
 use crate::dial::dial_for_line;
-use crate::domain_guard::DomainGuardDecision;
+use crate::domain_guard::{DomainGuardDecision, normalize_target_host, validate_socks_domain};
 use crate::manager::LineRuntime;
 use crate::process::lookup_local_process;
 use crate::types::{ConnectionRecord, LineGateState, LineSpec, UpstreamConfig};
 use anyhow::{Result, bail};
 use base64::Engine;
 use chrono::Utc;
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+pub(crate) const INBOUND_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub async fn handle_inbound_client(
     client: TcpStream,
@@ -63,7 +68,11 @@ pub(crate) async fn handle_inbound_client_with_policy(
     }
 
     let mut first = [0u8; 1];
-    if client.peek(&mut first).await.is_err() {
+    let peek_ok = tokio::select! {
+        _ = tunnel_cancel.cancelled() => false,
+        res = timeout(INBOUND_HANDSHAKE_TIMEOUT, client.peek(&mut first)) => matches!(res, Ok(Ok(_))),
+    };
+    if !peek_ok {
         return;
     }
 
@@ -109,7 +118,7 @@ fn check_lan_credentials(spec: &LineSpec, user: &str, pass: &str) -> bool {
         && pass == expected_pass
 }
 
-fn verify_http_proxy_auth(spec: &LineSpec, raw_head: &str) -> bool {
+pub(crate) fn extract_basic_proxy_credentials(raw_head: &str) -> Option<(String, String)> {
     for line in raw_head.split("\r\n").skip(1) {
         if line.is_empty() {
             break;
@@ -118,18 +127,123 @@ fn verify_http_proxy_auth(spec: &LineSpec, raw_head: &str) -> bool {
             && k.trim().eq_ignore_ascii_case("proxy-authorization")
         {
             let trimmed = v.trim();
-            if let Some(b64) = trimmed
-                .strip_prefix("Basic ")
-                .or_else(|| trimmed.strip_prefix("basic "))
-                && let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64.trim())
+            if trimmed
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case("basic "))
+                && let Some(rest) = trimmed.get(6..)
+                && let Ok(decoded) =
+                    base64::engine::general_purpose::STANDARD.decode(rest.trim())
                 && let Ok(cred) = String::from_utf8(decoded)
                 && let Some((u, p)) = cred.split_once(':')
             {
-                return check_lan_credentials(spec, u, p);
+                return Some((u.to_owned(), p.to_owned()));
             }
         }
     }
-    false
+    None
+}
+
+fn verify_http_proxy_auth(spec: &LineSpec, raw_head: &str) -> bool {
+    extract_basic_proxy_credentials(raw_head)
+        .is_some_and(|(u, p)| check_lan_credentials(spec, &u, &p))
+}
+
+/// Rewrites a plain-HTTP proxy request (`GET http://host/path HTTP/1.1`) into origin-form,
+/// rejecting bare-LF header smuggling, verifying `Host` consistency with request-target (RFC 9112 §3.2.2),
+/// stripping all `Proxy-*` / `Connection` / `Upgrade` headers regardless of key whitespace,
+/// and synthesizing a single canonical `Host` + `Connection: close`.
+pub(crate) fn rewrite_plain_http_request(
+    method: &str,
+    path_and_query: &str,
+    version: &str,
+    target_host: &str,
+    target_port: u16,
+    header_lines: std::str::Split<'_, &str>,
+) -> Result<String> {
+    if !version.eq_ignore_ascii_case("HTTP/1.1") && !version.eq_ignore_ascii_case("HTTP/1.0") {
+        bail!("unsupported HTTP version");
+    }
+    let expected_norm_host = normalize_target_host(target_host);
+    if expected_norm_host.is_empty() {
+        bail!("invalid request-target host");
+    }
+
+    let mut raw_headers: Vec<(&str, &str, &str)> = Vec::new();
+    let mut hop_by_hop: HashSet<String> = HashSet::new();
+
+    for line in header_lines {
+        if line.is_empty() {
+            break;
+        }
+        if line.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            bail!("bare CR/LF/NUL in HTTP header line");
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            bail!("malformed HTTP header line");
+        };
+        let key = k.trim();
+        if key.is_empty() || key.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+            bail!("invalid HTTP header name");
+        }
+        if key.eq_ignore_ascii_case("host") {
+            let Ok((client_host, _)) = parse_host_port(v.trim(), target_port) else {
+                bail!("invalid Host header");
+            };
+            if normalize_target_host(&client_host) != expected_norm_host {
+                bail!("Host header does not match request-target authority");
+            }
+        } else if key.eq_ignore_ascii_case("connection")
+            || key.eq_ignore_ascii_case("proxy-connection")
+        {
+            for tok in v.split(',') {
+                let clean_tok = tok.trim().to_ascii_lowercase();
+                if !clean_tok.is_empty() {
+                    hop_by_hop.insert(clean_tok);
+                }
+            }
+        }
+        raw_headers.push((line, key, v));
+    }
+
+    let clean_host = target_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let host_hdr = if clean_host.contains(':') {
+        if target_port == 80 {
+            format!("[{clean_host}]")
+        } else {
+            format!("[{clean_host}]:{target_port}")
+        }
+    } else if target_port == 80 {
+        clean_host.to_owned()
+    } else {
+        format!("{clean_host}:{target_port}")
+    };
+
+    let mut rebuilt = format!("{method} {path_and_query} {version}\r\nHost: {host_hdr}\r\n");
+    for (orig_line, key, _val) in raw_headers {
+        let low = key.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "host"
+                | "proxy-authorization"
+                | "proxy-authenticate"
+                | "proxy-connection"
+                | "connection"
+                | "keep-alive"
+                | "upgrade"
+                | "te"
+                | "trailer"
+        ) || hop_by_hop.contains(&low)
+        {
+            continue;
+        }
+        rebuilt.push_str(orig_line);
+        rebuilt.push_str("\r\n");
+    }
+    rebuilt.push_str("Connection: close\r\n\r\n");
+    Ok(rebuilt)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -143,85 +257,116 @@ async fn handle_socks5(
     client_process: Option<String>,
     require_auth: bool,
 ) -> Result<()> {
-    let mut head = [0u8; 2];
-    client.read_exact(&mut head).await?;
-    if head[0] != 0x05 {
-        bail!("invalid SOCKS version");
-    }
-    let mut methods = vec![0u8; head[1] as usize];
-    client.read_exact(&mut methods).await?;
+    let (target_host, target_port) = tokio::select! {
+        _ = tunnel_cancel.cancelled() => bail!("cancelled during SOCKS5 handshake"),
+        res = timeout(INBOUND_HANDSHAKE_TIMEOUT, async {
+            let mut head = [0u8; 2];
+            client.read_exact(&mut head).await?;
+            if head[0] != 0x05 {
+                bail!("invalid SOCKS version");
+            }
+            let mut methods = vec![0u8; head[1] as usize];
+            client.read_exact(&mut methods).await?;
 
-    if require_auth {
-        if !methods.contains(&0x02) {
-            let _ = client.write_all(&[0x05, 0xFF]).await;
-            bail!("LAN SOCKS5 client did not offer username/password auth");
-        }
-        client.write_all(&[0x05, 0x02]).await?;
+            if require_auth {
+                if !methods.contains(&0x02) {
+                    let _ = client.write_all(&[0x05, 0xFF]).await;
+                    bail!("LAN SOCKS5 client did not offer username/password auth");
+                }
+                client.write_all(&[0x05, 0x02]).await?;
 
-        // RFC 1929 Username/Password authentication subnegotiation
-        let mut ver_ulen = [0u8; 2];
-        client.read_exact(&mut ver_ulen).await?;
-        if ver_ulen[0] != 0x01 {
-            let _ = client.write_all(&[0x01, 0x01]).await;
-            bail!("invalid RFC 1929 auth version");
-        }
-        let mut ubuf = vec![0u8; ver_ulen[1] as usize];
-        client.read_exact(&mut ubuf).await?;
-        let mut plen = [0u8; 1];
-        client.read_exact(&mut plen).await?;
-        let mut pbuf = vec![0u8; plen[0] as usize];
-        client.read_exact(&mut pbuf).await?;
+                let mut ver_ulen = [0u8; 2];
+                client.read_exact(&mut ver_ulen).await?;
+                if ver_ulen[0] != 0x01 {
+                    let _ = client.write_all(&[0x01, 0x01]).await;
+                    bail!("invalid RFC 1929 auth version");
+                }
+                let mut ubuf = vec![0u8; ver_ulen[1] as usize];
+                client.read_exact(&mut ubuf).await?;
+                let mut plen = [0u8; 1];
+                client.read_exact(&mut plen).await?;
+                let mut pbuf = vec![0u8; plen[0] as usize];
+                client.read_exact(&mut pbuf).await?;
 
-        let user = String::from_utf8_lossy(&ubuf);
-        let pass = String::from_utf8_lossy(&pbuf);
-        if !check_lan_credentials(&spec, &user, &pass) {
-            let _ = client.write_all(&[0x01, 0x01]).await;
-            runtime.blocked_connections.fetch_add(1, Ordering::Relaxed);
-            runtime.record_blocked(&spec, client_pid, client_process, "局域网代理鉴权失败".to_owned());
-            bail!("LAN SOCKS5 authentication failed");
-        }
-        client.write_all(&[0x01, 0x00]).await?;
-    } else {
-        // Local loopback listener accepts No-Auth (0x00)
-        client.write_all(&[0x05, 0x00]).await?;
-    }
+                let user = String::from_utf8_lossy(&ubuf);
+                let pass = String::from_utf8_lossy(&pbuf);
+                if !check_lan_credentials(&spec, &user, &pass) {
+                    let _ = client.write_all(&[0x01, 0x01]).await;
+                    runtime.blocked_connections.fetch_add(1, Ordering::Relaxed);
+                    runtime.record_blocked(
+                        &spec,
+                        client_pid,
+                        client_process.clone(),
+                        "局域网代理鉴权失败".to_owned(),
+                    );
+                    bail!("LAN SOCKS5 authentication failed");
+                }
+                client.write_all(&[0x01, 0x00]).await?;
+            } else {
+                client.write_all(&[0x05, 0x00]).await?;
+            }
 
-    let mut req = [0u8; 4];
-    client.read_exact(&mut req).await?;
-    if req[0] != 0x05 || req[1] != 0x01 {
-        let _ = client
-            .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-            .await;
-        bail!("unsupported SOCKS5 command {}", req[1]);
-    }
+            let mut req = [0u8; 4];
+            client.read_exact(&mut req).await?;
+            if req[0] != 0x05 || req[1] != 0x01 {
+                let _ = client
+                    .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await;
+                bail!("unsupported SOCKS5 command {}", req[1]);
+            }
 
-    let target_host = match req[3] {
-        0x01 => {
-            let mut ip = [0u8; 4];
-            client.read_exact(&mut ip).await?;
-            Ipv4Addr::from(ip).to_string()
-        }
-        0x03 => {
-            let mut len = [0u8; 1];
-            client.read_exact(&mut len).await?;
-            let mut domain = vec![0u8; len[0] as usize];
-            client.read_exact(&mut domain).await?;
-            String::from_utf8_lossy(&domain).into_owned()
-        }
-        0x04 => {
-            let mut ip = [0u8; 16];
-            client.read_exact(&mut ip).await?;
-            Ipv6Addr::from(ip).to_string()
-        }
-        other => bail!("unsupported SOCKS5 atyp {other}"),
+            let host = match req[3] {
+                0x01 => {
+                    let mut ip = [0u8; 4];
+                    client.read_exact(&mut ip).await?;
+                    Ipv4Addr::from(ip).to_string()
+                }
+                0x03 => {
+                    let mut len = [0u8; 1];
+                    client.read_exact(&mut len).await?;
+                    let mut domain = vec![0u8; len[0] as usize];
+                    client.read_exact(&mut domain).await?;
+                    let raw_dom = std::str::from_utf8(&domain)
+                        .map_err(|_| anyhow::anyhow!("non-UTF8 SOCKS5 domain"))?;
+                    match validate_socks_domain(raw_dom) {
+                        Ok(valid) => valid,
+                        Err(e) => {
+                            let _ = client
+                                .write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                                .await;
+                            bail!("invalid SOCKS5 domain: {e}");
+                        }
+                    }
+                }
+                0x04 => {
+                    let mut ip = [0u8; 16];
+                    client.read_exact(&mut ip).await?;
+                    Ipv6Addr::from(ip).to_string()
+                }
+                other => bail!("unsupported SOCKS5 atyp {other}"),
+            };
+            let mut port_buf = [0u8; 2];
+            client.read_exact(&mut port_buf).await?;
+            Ok::<(String, u16), anyhow::Error>((host, u16::from_be_bytes(port_buf)))
+        }) => res.map_err(|_| anyhow::anyhow!("SOCKS5 handshake timed out"))??,
     };
-    let mut port_buf = [0u8; 2];
-    client.read_exact(&mut port_buf).await?;
-    let target_port = u16::from_be_bytes(port_buf);
 
     // Re-check Fail-Closed gate right before dialing outbound
     if runtime.gate_state() != LineGateState::Active {
         runtime.blocked_connections.fetch_add(1, Ordering::Relaxed);
+        let reason = runtime
+            .pause_reason
+            .read()
+            .clone()
+            .unwrap_or_else(|| "专线已暂停，连接已拦截".to_owned());
+        runtime.record_blocked_target(
+            &spec,
+            target_host,
+            target_port,
+            client_pid,
+            client_process,
+            reason,
+        );
         let _ = client
             .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             .await;
@@ -273,6 +418,8 @@ async fn handle_socks5(
                 client_process,
                 bytes_up: 0,
                 bytes_down: 0,
+                up_bps: 0,
+                down_bps: 0,
                 started_at,
                 closed_at: Some(Utc::now()),
                 active: false,
@@ -324,7 +471,12 @@ async fn handle_http(
     client_process: Option<String>,
     require_auth: bool,
 ) -> Result<()> {
-    let raw_head = read_request_header(&mut client).await?;
+    let raw_head = tokio::select! {
+        _ = tunnel_cancel.cancelled() => bail!("cancelled during HTTP header read"),
+        res = timeout(INBOUND_HANDSHAKE_TIMEOUT, read_request_header(&mut client)) => {
+            res.map_err(|_| anyhow::anyhow!("HTTP header read timed out"))??
+        }
+    };
     if require_auth && !verify_http_proxy_auth(&spec, &raw_head) {
         runtime.blocked_connections.fetch_add(1, Ordering::Relaxed);
         runtime.record_blocked(&spec, client_pid, client_process, "局域网 HTTP 代理鉴权失败".to_owned());
@@ -340,7 +492,7 @@ async fn handle_http(
     let target = parts.next().unwrap_or("");
     let version = parts.next().unwrap_or("HTTP/1.1");
 
-    if method.is_empty() || target.is_empty() {
+    if method.is_empty() || target.is_empty() || parts.next().is_some() {
         let _ = client
             .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
             .await;
@@ -363,49 +515,30 @@ async fn handle_http(
                 .await;
             return Ok(());
         };
-        let mut rebuilt = format!("{method} {path_and_query} {version}\r\n");
-        let mut has_host = false;
-        let mut has_upgrade = false;
-        for line in lines {
-            if line.is_empty() {
-                break;
-            }
-            let lower = line.to_ascii_lowercase();
-            if lower.starts_with("proxy-connection:")
-                || lower.starts_with("proxy-authorization:")
-                || lower.starts_with("connection:")
-            {
-                continue;
-            }
-            if lower.starts_with("upgrade:") {
-                has_upgrade = true;
-            }
-            if lower.starts_with("host:") {
-                has_host = true;
-            }
-            rebuilt.push_str(line);
-            rebuilt.push_str("\r\n");
-        }
-        if !has_host {
-            if p == 80 {
-                rebuilt.push_str(&format!("Host: {h}\r\n"));
-            } else {
-                rebuilt.push_str(&format!("Host: {h}:{p}\r\n"));
-            }
-        }
-        // SECURITY INVARIANT: Plain HTTP proxy requests rewrite only the first request header block
-        // before entering raw TCP relay; force `Connection: close` (unless WebSocket Upgrade) so a
-        // reused keep-alive socket can never misroute a second request or leak Proxy-Authorization.
-        if has_upgrade {
-            rebuilt.push_str("Connection: Upgrade\r\n\r\n");
-        } else {
-            rebuilt.push_str("Connection: close\r\n\r\n");
-        }
+        let Ok(rebuilt) = rewrite_plain_http_request(method, &path_and_query, version, &h, p, lines) else {
+            let _ = client
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            return Ok(());
+        };
         (h, p, Some(rebuilt))
     };
 
     if runtime.gate_state() != LineGateState::Active {
         runtime.blocked_connections.fetch_add(1, Ordering::Relaxed);
+        let reason = runtime
+            .pause_reason
+            .read()
+            .clone()
+            .unwrap_or_else(|| "专线已暂停，连接已拦截".to_owned());
+        runtime.record_blocked_target(
+            &spec,
+            target_host,
+            target_port,
+            client_pid,
+            client_process,
+            reason,
+        );
         let _ = client
             .write_all(b"HTTP/1.1 503 Service Unavailable\r\nX-AnchorIP-Block: lock-paused\r\nContent-Length: 0\r\n\r\n")
             .await;
@@ -459,6 +592,8 @@ async fn handle_http(
                 client_process,
                 bytes_up: 0,
                 bytes_down: 0,
+                up_bps: 0,
+                down_bps: 0,
                 started_at,
                 closed_at: Some(Utc::now()),
                 active: false,
@@ -475,15 +610,17 @@ async fn handle_http(
     *runtime.last_error.write() = None;
     *runtime.active_upstream.write() = outcome.via_upstream.clone();
 
+    let mut initial_up = 0u64;
     if is_connect {
         client
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;
     } else if let Some(req_bytes) = rewritten_req {
+        initial_up = req_bytes.len() as u64;
         outcome.stream.write_all(req_bytes.as_bytes()).await?;
     }
 
-    relay_and_track(
+    relay_and_track_with_options(
         client,
         outcome.stream,
         runtime,
@@ -497,6 +634,9 @@ async fn handle_http(
         outcome.via_upstream,
         started_at,
         tunnel_cancel,
+        None,
+        initial_up,
+        None,
     )
     .await;
 
@@ -504,7 +644,7 @@ async fn handle_http(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn relay_and_track(
+pub(crate) async fn relay_and_track(
     client: TcpStream,
     upstream: TcpStream,
     runtime: Arc<LineRuntime>,
@@ -519,8 +659,65 @@ async fn relay_and_track(
     started_at: chrono::DateTime<Utc>,
     tunnel_cancel: CancellationToken,
 ) {
+    relay_and_track_with_options(
+        client,
+        upstream,
+        runtime,
+        spec,
+        conn_id,
+        target_host,
+        target_port,
+        inbound_protocol,
+        client_pid,
+        client_process,
+        via_upstream,
+        started_at,
+        tunnel_cancel,
+        None,
+        0,
+        None,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn relay_and_track_with_options(
+    client: TcpStream,
+    upstream: TcpStream,
+    runtime: Arc<LineRuntime>,
+    spec: LineSpec,
+    conn_id: String,
+    target_host: String,
+    target_port: u16,
+    inbound_protocol: &str,
+    client_pid: Option<u32>,
+    client_process: Option<String>,
+    via_upstream: Option<String>,
+    started_at: chrono::DateTime<Utc>,
+    tunnel_cancel: CancellationToken,
+    extra_cancel: Option<CancellationToken>,
+    initial_bytes_up: u64,
+    lease_guard: Option<Arc<crate::lease_proxy::LeaseBudgetGuard>>,
+) {
     runtime.active_connections.fetch_add(1, Ordering::Relaxed);
     runtime.total_connections.fetch_add(1, Ordering::Relaxed);
+    if initial_bytes_up > 0 {
+        runtime
+            .bytes_up
+            .fetch_add(initial_bytes_up, Ordering::Relaxed);
+    }
+
+    let up_counter = Arc::new(AtomicU64::new(initial_bytes_up));
+    let down_counter = Arc::new(AtomicU64::new(0));
+    let conn_cancel = CancellationToken::new();
+    // INVARIANT: Register live counters in `active_tunnels` BEFORE inserting `active: true` into
+    // `connections` so concurrent readers never observe an active record without live byte counters.
+    runtime.register_active_tunnel(
+        &conn_id,
+        Arc::clone(&up_counter),
+        Arc::clone(&down_counter),
+        conn_cancel.clone(),
+    );
 
     runtime.push_connection(ConnectionRecord {
         id: conn_id.clone(),
@@ -531,8 +728,10 @@ async fn relay_and_track(
         inbound_protocol: inbound_protocol.to_owned(),
         client_pid,
         client_process: client_process.clone(),
-        bytes_up: 0,
+        bytes_up: initial_bytes_up,
         bytes_down: 0,
+        up_bps: 0,
+        down_bps: 0,
         started_at,
         closed_at: None,
         active: true,
@@ -540,28 +739,42 @@ async fn relay_and_track(
         error: None,
     });
 
-    let up_counter = Arc::new(AtomicU64::new(0));
-    let down_counter = Arc::new(AtomicU64::new(0));
-
     let (mut cr, mut cw) = client.into_split();
     let (mut ur, mut uw) = upstream.into_split();
 
     let rt_up = Arc::clone(&runtime);
     let c_up = Arc::clone(&up_counter);
+    let lg_up = lease_guard.clone();
     let rt_down = Arc::clone(&runtime);
     let c_down = Arc::clone(&down_counter);
+    let lg_down = lease_guard.clone();
 
     let c2u = async move {
         let mut buf = [0u8; 16 * 1024];
         loop {
-            let n = cr.read(&mut buf).await?;
+            let n = match cr.read(&mut buf).await {
+                Ok(n) => n,
+                Err(_) => {
+                    let _ = uw.shutdown().await;
+                    break;
+                }
+            };
             if n == 0 {
                 let _ = uw.shutdown().await;
                 break;
             }
-            uw.write_all(&buf[..n]).await?;
+            if uw.write_all(&buf[..n]).await.is_err() {
+                let _ = uw.shutdown().await;
+                break;
+            }
             c_up.fetch_add(n as u64, Ordering::Relaxed);
             rt_up.bytes_up.fetch_add(n as u64, Ordering::Relaxed);
+            if let Some(ref lg) = lg_up
+                && lg.record_chunk(n as u64)
+            {
+                let _ = uw.shutdown().await;
+                break;
+            }
         }
         Ok::<(), std::io::Error>(())
     };
@@ -569,39 +782,82 @@ async fn relay_and_track(
     let u2c = async move {
         let mut buf = [0u8; 16 * 1024];
         loop {
-            let n = ur.read(&mut buf).await?;
+            let n = match ur.read(&mut buf).await {
+                Ok(n) => n,
+                Err(_) => {
+                    let _ = cw.shutdown().await;
+                    break;
+                }
+            };
             if n == 0 {
                 let _ = cw.shutdown().await;
                 break;
             }
-            cw.write_all(&buf[..n]).await?;
+            if cw.write_all(&buf[..n]).await.is_err() {
+                let _ = cw.shutdown().await;
+                break;
+            }
             c_down.fetch_add(n as u64, Ordering::Relaxed);
             rt_down.bytes_down.fetch_add(n as u64, Ordering::Relaxed);
+            if let Some(ref lg) = lg_down
+                && lg.record_chunk(n as u64)
+            {
+                let _ = cw.shutdown().await;
+                break;
+            }
         }
         Ok::<(), std::io::Error>(())
     };
 
-    let killed = tokio::select! {
-        _ = tunnel_cancel.cancelled() => true,
-        _ = async {
-            let _ = tokio::join!(c2u, u2c);
-        } => false,
+    enum TunnelExit {
+        Natural,
+        GateKilled,
+        ManualClosed,
+    }
+
+    let extra_cancel_fut = async move {
+        if let Some(tok) = extra_cancel {
+            tok.cancelled().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
     };
 
+    let exit_kind = tokio::select! {
+        _ = tunnel_cancel.cancelled() => TunnelExit::GateKilled,
+        _ = conn_cancel.cancelled() => TunnelExit::ManualClosed,
+        _ = extra_cancel_fut => TunnelExit::ManualClosed,
+        _ = async {
+            let _ = tokio::join!(c2u, u2c);
+        } => TunnelExit::Natural,
+    };
+
+    let gate_err = match exit_kind {
+        TunnelExit::GateKilled => {
+            if runtime.gate_state() == LineGateState::Stopped {
+                None
+            } else {
+                Some(
+                    runtime
+                        .pause_reason
+                        .read()
+                        .clone()
+                        .unwrap_or_else(|| "已由精确锁定熔断中止".to_owned()),
+                )
+            }
+        }
+        TunnelExit::ManualClosed | TunnelExit::Natural => None,
+    };
     runtime.active_connections.fetch_sub(1, Ordering::Relaxed);
     runtime.finish_connection(
         &conn_id,
         up_counter.load(Ordering::Relaxed),
         down_counter.load(Ordering::Relaxed),
-        if killed {
-            Some("已由精确锁定熔断中止".to_owned())
-        } else {
-            None
-        },
+        gate_err,
     );
 }
 
-async fn read_request_header<S: AsyncRead + Unpin>(stream: &mut S) -> Result<String> {
+pub(crate) async fn read_request_header<S: AsyncRead + Unpin>(stream: &mut S) -> Result<String> {
     let mut buf = Vec::with_capacity(1024);
     let mut b = [0u8; 1];
     while buf.len() < 16 * 1024 {
@@ -669,13 +925,13 @@ pub(crate) fn parse_host_port(authority: &str, default_port: u16) -> Result<(Str
 
 pub(crate) fn parse_http_url(target: &str) -> Result<(String, u16, String)> {
     let trimmed = target.trim();
+    // SECURITY INVARIANT: Plain-HTTP proxy requests MUST NOT accept `https://` URLs (which would
+    // downgrade TLS requests into cleartext TCP over port 443); HTTPS requires `CONNECT`.
     let (rest, default_port) =
-        if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        if trimmed.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
             (&trimmed[7..], 80u16)
-        } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
-            (&trimmed[8..], 443u16)
         } else {
-            bail!("invalid authority");
+            bail!("invalid or unsupported plain-HTTP scheme");
         };
 
     let (authority, path) = match rest.find(['/', '?', '#']) {
@@ -746,15 +1002,25 @@ mod tests {
         assert_eq!(p3, 8080);
         assert_eq!(path3, "/?a=1");
 
-        let (h4, p4, path4) = parse_http_url("HTTPS://claude.ai/v1/messages").unwrap();
-        assert_eq!(h4, "claude.ai");
-        assert_eq!(p4, 443);
-        assert_eq!(path4, "/v1/messages");
+        // Reject `https://` cleartext downgrade on non-CONNECT requests
+        assert!(parse_http_url("HTTPS://claude.ai/v1/messages").is_err());
 
         // Reject userinfo & origin-form without scheme & empty host
         assert!(parse_http_url("http://user@tiktok.com/foo").is_err());
         assert!(parse_http_url("/origin-form-without-scheme").is_err());
         assert!(parse_http_url("http:///empty-host").is_err());
         assert!(parse_http_url("http://?only-query").is_err());
+    }
+
+    #[test]
+    fn extract_basic_proxy_credentials_handles_multibyte_utf8_without_panicking() {
+        let non_ascii_req = "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: a中文\r\n\r\n";
+        assert_eq!(extract_basic_proxy_credentials(non_ascii_req), None);
+
+        let valid_req = "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic YW5jaG9yOnBhc3M=\r\n\r\n";
+        assert_eq!(
+            extract_basic_proxy_credentials(valid_req),
+            Some(("anchor".to_owned(), "pass".to_owned()))
+        );
     }
 }

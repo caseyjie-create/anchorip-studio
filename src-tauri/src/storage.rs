@@ -106,8 +106,18 @@ pub fn save_events(events: &[GuardEvent]) -> Result<()> {
     atomic_write_json(&path, &events)
 }
 
+#[allow(dead_code)]
 pub fn next_free_port(existing: &[FixedLineConfig]) -> u16 {
-    let used: HashSet<u16> = existing.iter().map(|l| l.local_port).collect();
+    next_free_port_excluding(existing, &[anchor_gateway::DEFAULT_SMART_ROUTER_PORT, 18198, 18199])
+}
+
+pub fn next_free_port_excluding(existing: &[FixedLineConfig], reserved: &[u16]) -> u16 {
+    let mut used: HashSet<u16> = existing.iter().map(|l| l.local_port).collect();
+    for &p in reserved {
+        if p > 0 {
+            used.insert(p);
+        }
+    }
     (18101..=18999)
         .find(|p| !used.contains(p))
         .unwrap_or(18101)
@@ -130,6 +140,10 @@ pub fn parse_batch_proxy_lines(
         .filter(|l| !l.standby && l.local_port > 0)
         .map(|l| l.local_port)
         .collect();
+    // Never auto-allocate AnchorIP reserved control/router ports during batch import
+    used.insert(18100);
+    used.insert(18198);
+    used.insert(18199);
     let mut result = Vec::new();
 
     for (idx, raw_line) in input.lines().enumerate() {
@@ -161,6 +175,7 @@ pub fn parse_batch_proxy_lines(
                 enabled: true,
                 chain_mode: default_chain_mode,
                 jump: None,
+                ssh_jump: None,
                 exit: endpoint,
                 lan_share: false,
                 lan_username: None,
@@ -181,6 +196,10 @@ pub fn parse_batch_proxy_lines(
                 tags: Vec::new(),
                 standby,
                 domain_guard: anchor_gateway::LineDomainGuard::default(),
+                sticky_session: None,
+                auto_failover_standby: false,
+                failover_consecutive_threshold: 3,
+                created_at: Some(chrono::Utc::now()),
                 note: String::new(),
             },
         ));

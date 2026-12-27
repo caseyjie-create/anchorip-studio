@@ -2,9 +2,208 @@ export type ProxyProtocol = 'http' | 'socks5'
 export type ChainMode = 'direct' | 'upstreamChain' | 'jumpChain'
 export type ProtectionMode = 'alertOnly' | 'regionLock' | 'exactIpLock'
 export type DomainGuardMode = 'off' | 'blacklist' | 'strictWhitelist'
+export type SmartFallbackMode = 'upstreamOrDirect' | 'failClosedBlock'
+export type SshAuthMethod = 'password' | 'privateKey'
 export type LineGateState = 'active' | 'pausedByLock' | 'pausedManual' | 'stopped' | 'verifying'
 export type WorkspaceKind = 'browser' | 'terminal' | 'app'
-export type BrowserKind = 'chrome' | 'edge' | 'brave' | 'firefox' | 'camoufox' | 'custom'
+export type BrowserKind =
+  | 'chrome'
+  | 'edge'
+  | 'brave'
+  | 'firefox'
+  | 'camoufox'
+  | 'cloakBrowser'
+  | 'custom'
+
+export interface McpControlSettings {
+  allowBrowserOrchestration: boolean
+  allowedWorkspaceIds: string[]
+  defaultBudgetMb: number
+  defaultTtlMins: number
+  requirePreflightPass?: boolean
+}
+
+export interface SceneRoutine {
+  id: string
+  name: string
+  icon: string
+  workspaceIds: string[]
+  staggerSecs: number
+  preflightAllLines: boolean
+  closeAction: 'pause_non_bg' | 'keep_lines' | string
+}
+
+export interface WorkspaceSnapshotMeta {
+  id: string
+  workspaceId: string
+  label: string
+  autoCreated: boolean
+  fileCount: number
+  payloadBytes: number
+  createdAt: string
+}
+
+export interface CookieDomainHealth {
+  domain: string
+  totalCookies: number
+  expiringSoon: number
+  expired: number
+  earliestExpiry?: string | null
+  status: 'healthy' | 'expiring_soon' | 'expired' | 'session_only' | string
+}
+
+export interface CookieExportResult {
+  format: string
+  cookieCount: number
+  content: string
+  health: CookieDomainHealth[]
+}
+
+export interface CookieImportResult {
+  importedCount: number
+  skippedCount: number
+  message: string
+}
+
+export type AgentLeaseState =
+  | 'active'
+  | 'waitingHuman'
+  | 'resumed'
+  | 'budgetExceeded'
+  | 'expired'
+  | 'released'
+
+export interface AgentLeaseRecord {
+  leaseId: string
+  workspaceId: string
+  workspaceName: string
+  lineId: string
+  lineName: string
+  leaseProxyPort: number
+  cdpPort: number
+  cdpUrl: string
+  pid?: number | null
+  purpose: string
+  budgetBytes: number
+  usedBytes: number
+  allowedDomains: string[]
+  state: AgentLeaseState
+  handoffReason?: string | null
+  exitCountry?: string | null
+  timezone?: string | null
+  createdAt: string
+  expiresAt: string
+}
+
+export interface SshJumpConfig {
+  host: string
+  port: number
+  username: string
+  authMethod: SshAuthMethod
+  secret?: string | null
+  keyPath?: string | null
+  keyPassphrase?: string | null
+  viaLocalProxy: boolean
+  expectedHostFingerprint?: string | null
+}
+
+export interface SshJumpStatus {
+  lineId: string
+  host: string
+  port: number
+  connected: boolean
+  bridgePort: number
+  viaUpstream?: string | null
+  lastError?: string | null
+  connectedAt?: string | null
+}
+
+export interface SshJumpTestResult {
+  ok: boolean
+  host: string
+  port: number
+  latencyMs: number
+  viaUpstream?: string | null
+  message: string
+}
+
+export interface SmartRouterSettings {
+  enabled: boolean
+  listenPort: number
+  fallbackMode: SmartFallbackMode
+  allowWslDockerBridge: boolean
+  lanShare: boolean
+  lanUsername?: string | null
+  lanPassword?: string | null
+}
+
+export interface SmartRouterSnapshot {
+  enabled: boolean
+  listening: boolean
+  listenPort: number
+  fallbackMode: SmartFallbackMode
+  allowWslDockerBridge: boolean
+  lanShare: boolean
+  activeConnections: number
+  totalConnections: number
+  routedToLineCount: number
+  routedToFallbackCount: number
+  blockedCount: number
+  wslSubnets: string[]
+  lastError?: string | null
+}
+
+export interface WslBridgeSnippet {
+  port: number
+  enabled: boolean
+  listening: boolean
+  allowWslDockerBridge: boolean
+  wslSubnets: string[]
+  lanIp?: string | null
+  loopbackHttp: string
+  loopbackSocks5: string
+  wslBash: string
+  powershell: string
+  dockerEnv: string
+}
+
+export interface HopTimingSegment {
+  role: string
+  label: string
+  connectMs: number
+  handshakeMs: number
+  totalMs: number
+}
+
+export interface StreamStabilityReport {
+  mode: 'sse' | 'keepalive_fallback' | string
+  targetFrames: number
+  receivedFrames: number
+  durationMs: number
+  maxGapMs: number
+  droppedEarly: boolean
+  stable: boolean
+  verdict: string
+  error?: string | null
+}
+
+export interface LineBenchmarkReport {
+  lineId: string
+  lineName: string
+  targetHost: string
+  segments: HopTimingSegment[]
+  targetTtfbMs?: number | null
+  totalWaterfallMs: number
+  bottleneckRole?: string | null
+  bottleneckAdvice: string
+  samplesMs: number[]
+  p50Ms?: number | null
+  p95Ms?: number | null
+  jitterMs?: number | null
+  lossPct: number
+  stream: StreamStabilityReport
+  testedAt: string
+}
 
 export interface LineDomainGuard {
   mode: DomainGuardMode
@@ -39,6 +238,141 @@ export interface ProxyEndpoint {
   password?: string | null
 }
 
+export interface StickySessionConfig {
+  enabled: boolean
+  templateUsername: string
+  ttlMins: number
+  targetMinGrade: string
+  maxRollAttempts: number
+  currentSessionId?: string | null
+  startedAt?: string | null
+}
+
+export interface DetectedStickyTemplate {
+  templateUsername: string
+  currentSessionId?: string | null
+  matchedPattern: string
+}
+
+export interface StickyAttemptRecord {
+  attempt: number
+  sessionId: string
+  ok: boolean
+  exitIp?: string | null
+  countryCode?: string | null
+  asn?: string | null
+  score: number
+  grade: string
+  collisionReason?: string | null
+  radarWarning?: string | null
+  accepted: boolean
+  reason: string
+}
+
+export interface StickyRollResult {
+  lineId: string
+  matched: boolean
+  cancelled: boolean
+  appliedSessionId?: string | null
+  appliedExitIp?: string | null
+  appliedGrade?: string | null
+  attempts: StickyAttemptRecord[]
+  summary: string
+}
+
+export interface StickyCountdownInfo {
+  lineId: string
+  enabled: boolean
+  ttlMins: number
+  remainingSecs: number
+  expiringSoon: boolean
+  expired: boolean
+  currentSessionId?: string | null
+}
+
+export interface AsnRadarReport {
+  asn: string
+  status: 'ok' | 'insufficient_samples' | 'unavailable' | string
+  samples: number
+  dualIspPct?: number | null
+  aGradePct?: number | null
+  claudePassPct?: number | null
+  chatgptPassPct?: number | null
+  amazonPassPct?: number | null
+  tiktokPassPct?: number | null
+  stripePassPct?: number | null
+  ssePassPct?: number | null
+  riskLevel: 'good' | 'caution' | 'avoid' | 'unknown' | string
+  warning?: string | null
+}
+
+export interface ProviderRadarItem {
+  providerBucket: string
+  samples: number
+  aGradePct: number
+  dualIspPct: number
+  claudePassPct?: number | null
+  amazonPassPct?: number | null
+}
+
+export interface LineRoiAuditItem {
+  lineId: string
+  lineName: string
+  providerName?: string | null
+  standby: boolean
+  enabled: boolean
+  ageDays: number
+  bytes30d: number
+  uptime30dPct?: number | null
+  monthlyCostUsd?: number | null
+  costPerGbUsd?: number | null
+  isZombie: boolean
+  recommendation: string
+  reason: string
+}
+
+export interface PortfolioRoiSummary {
+  totalMonthlyCostUsd: number
+  zombieCount: number
+  zombieMonthlyWasteUsd: number
+  items: LineRoiAuditItem[]
+  computedAt: string
+}
+
+export interface RemotePanelSettings {
+  enabled: boolean
+  listenPort: number
+  signingSecret?: string | null
+}
+
+export interface RemotePanelPairInfo {
+  enabled: boolean
+  listening: boolean
+  listenPort: number
+  lanIp?: string | null
+  pairUrl?: string | null
+  expiresAt?: string | null
+}
+
+export interface SmartRouteRule {
+  pattern: string
+  lineId: string
+  isTempOverride?: boolean
+  expiresAt?: string | null
+}
+
+export interface DeepDoctorReport {
+  smartRouterListening: boolean
+  smartRouterPort: number
+  wslBridgeEnabled: boolean
+  wslSubnets: string[]
+  activeLineCount: number
+  pausedLineCount: number
+  bypassLeakProcessCount: number
+  envIssues: Array<{ severity: string; title: string; detail: string }>
+  checkedAt: string
+}
+
 export interface FixedLineConfig {
   id: string
   name: string
@@ -47,6 +381,7 @@ export interface FixedLineConfig {
   enabled: boolean
   chainMode: ChainMode
   jump?: ProxyEndpoint | null
+  sshJump?: SshJumpConfig | null
   exit: ProxyEndpoint
   lanShare: boolean
   lanUsername?: string | null
@@ -67,6 +402,10 @@ export interface FixedLineConfig {
   tags?: string[]
   standby?: boolean
   domainGuard?: LineDomainGuard
+  stickySession?: StickySessionConfig | null
+  autoFailoverStandby?: boolean
+  failoverConsecutiveThreshold?: number
+  createdAt?: string | null
   note: string
 }
 
@@ -91,6 +430,7 @@ export interface WorkspaceConfig {
   appCommand?: string | null
   preflightCheck: boolean
   blockWebrtcLeak: boolean
+  disableQuic?: boolean
   alignTimezoneLang: boolean
   cdpEnabled?: boolean
   cdpPort?: number | null
@@ -197,6 +537,12 @@ export interface WindowMetrics {
   observedSecs: number
 }
 
+export interface HealthTimelineSlot {
+  ts: string
+  status: 'ok' | 'drifted' | 'down' | string
+  latencyMs?: number | null
+}
+
 export interface LineHealthSummary {
   lineId: string
   h24: WindowMetrics
@@ -204,6 +550,7 @@ export interface LineHealthSummary {
   d30: WindowMetrics
   consecutiveFailures: number
   lastSampleAt?: string | null
+  recentSlots?: HealthTimelineSlot[]
 }
 
 export interface AppRouterStatus {
@@ -230,6 +577,12 @@ export interface StudioConfig {
   domainGuardEnabled?: boolean
   ruleSuggestionsEnabled?: boolean
   syncDir?: SyncDirSettings
+  smartRouter?: SmartRouterSettings
+  mcpControl?: McpControlSettings
+  scenes?: SceneRoutine[]
+  remotePanel?: RemotePanelSettings
+  panicHotkey?: string | null
+  roiBaselineAt?: string | null
   proxycheckApiKey?: string | null
   ipqsApiKey?: string | null
   upstream: UpstreamSettings
@@ -255,6 +608,10 @@ export interface UpstreamHealth {
   effectiveBackup?: ProxyEndpoint | null
   activeSlot?: string | null
   reachable: boolean
+  directOnline?: boolean
+  directCountryCode?: string | null
+  directLatencyMs?: number | null
+  probeSource?: string | null
   exitIp?: string | null
   country?: string | null
   countryCode?: string | null
@@ -312,6 +669,8 @@ export interface SiteCheckResult {
   status: 'reachable' | 'challenge' | 'blocked' | 'unreachable' | string
   httpStatus?: number | null
   latencyMs?: number | null
+  region?: string | null
+  unlockTier?: 'full' | 'originals_only' | 'challenged' | 'blocked' | string | null
   detail: string
   checkedAt: string
 }
@@ -354,6 +713,8 @@ export interface ConnectionRecord {
   clientProcess?: string | null
   bytesUp: number
   bytesDown: number
+  upBps?: number
+  downBps?: number
   startedAt: string
   closedAt?: string | null
   active: boolean
@@ -424,7 +785,39 @@ export interface L2TelemetryPayload {
   features: FeatureUsageSummary
   exitCountries: Record<string, number>
   providerMix: Record<string, number>
+  providerQuality?: Record<
+    string,
+    { avgScore: number; avgLatencyMs: number; sampleLines: number }
+  >
   partnerClicks: Record<string, number>
+}
+
+export interface TrafficLedgerEntry {
+  key: string
+  label: string
+  bytesUp: number
+  bytesDown: number
+  totalBytes: number
+  connections: number
+}
+
+export interface TrafficPeriodView {
+  periodKey: string
+  bytesUp: number
+  bytesDown: number
+  totalBytes: number
+  totalConnections: number
+  blockedCount: number
+  topDomains: TrafficLedgerEntry[]
+  topProcesses: TrafficLedgerEntry[]
+  byLine: TrafficLedgerEntry[]
+}
+
+export interface TrafficLedgerSnapshot {
+  daily: TrafficPeriodView
+  monthly: TrafficPeriodView
+  prevMonthlyByLine?: Record<string, number>
+  updatedAt: string
 }
 
 export interface DashboardState {
@@ -445,7 +838,15 @@ export interface DashboardState {
   starPrompt?: StarPromptStatus | null
   dailyTrafficBytes?: Record<string, number>
   cycleTrafficByLine?: Record<string, CycleTrafficSummary>
+  trafficLedger?: TrafficLedgerSnapshot | null
   bypassAudits?: ProcessBypassAudit[]
+  smartRouterStatus?: SmartRouterSnapshot | null
+  sshJumpStatuses?: SshJumpStatus[]
+  agentLeases?: AgentLeaseRecord[]
+  roiSummary?: PortfolioRoiSummary | null
+  stickyCountdowns?: StickyCountdownInfo[]
+  remotePanelListening?: boolean
+  tempRoutes?: SmartRouteRule[]
 }
 
 export interface AssociationRiskCheck {
@@ -667,12 +1068,69 @@ export interface DiagnosisStep {
   detail: string
 }
 
+export interface HopDiagnosticStage {
+  id: 'local_port' | 'upstream_hop' | 'jump_vps' | 'exit_purity' | string
+  title: string
+  titleEn: string
+  status: 'ok' | 'warning' | 'failed' | 'skipped' | string
+  latencyMs?: number | null
+  detail: string
+  detailEn: string
+}
+
 export interface LineDiagnosisReport {
   lineId: string
   rootCause: string
   summary: string
   suggestedChainMode?: ChainMode | null
   steps: DiagnosisStep[]
+  stages?: HopDiagnosticStage[]
+}
+
+export interface DualStackCheckResult {
+  lineId: string
+  ipv4Ok: boolean
+  ipv4Exit?: string | null
+  ipv4LatencyMs?: number | null
+  ipv4MatchesLock?: boolean | null
+  ipv6Reachable: boolean
+  ipv6Exit?: string | null
+  ipv6LatencyMs?: number | null
+  verdictLevel: 'ok' | 'warn' | 'error' | string
+  summary: string
+  summaryEn: string
+  checkedAt: string
+}
+
+export type VpsAuthMethod = 'password' | 'privateKey'
+
+export interface VpsDeployRequest {
+  host: string
+  sshPort: number
+  username: string
+  authMethod: VpsAuthMethod
+  secret: string
+  keyPassphrase?: string | null
+  socksPort: number
+  viaLocalProxy: boolean
+  expectedHostFingerprint?: string | null
+}
+
+export interface VpsDeployLogEvent {
+  stage: number
+  totalStages: number
+  status: string
+  line: string
+  finished: boolean
+  error?: string | null
+}
+
+export interface VpsDeployResult {
+  host: string
+  port: number
+  username: string
+  password: string
+  protocol: ProxyProtocol
 }
 
 export interface RouteVerifyResult {

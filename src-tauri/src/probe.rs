@@ -70,7 +70,7 @@ pub fn humanize_probe_error(raw: &str, chain_mode: ChainMode) -> String {
     {
         return match chain_mode {
             ChainMode::UpstreamChain => {
-                "本机上网通道未开启或端口变化：请先打开你的上网工具并点上方「重新检测」，若在海外请切换为「直连模式」".to_owned()
+                "本机上网通道未开启或端口变化：请先开启本地上游代理网关并点上方「重新检测」，若在海外请切换为「直连模式」".to_owned()
             }
             _ => "无法连接目标代理端口，请检查服务器 IP、端口号是否填写正确".to_owned(),
         };
@@ -334,6 +334,7 @@ pub async fn probe_line_and_enforce(
     if let Ok(direct_client) = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(8))
+        .user_agent(format!("AnchorIP-Studio/{}", env!("CARGO_PKG_VERSION")))
         .build()
     {
         let mut req = direct_client.get(format!("{IP_INTEL_ENDPOINT}?ip={primary_ip}"));
@@ -858,7 +859,8 @@ async fn fetch_ipwho(
     let cc = v
         .get("country_code")
         .and_then(|x| x.as_str())
-        .map(str::to_owned);
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| s.len() == 2 && s.chars().all(|c| c.is_ascii_alphabetic()));
     let city = v.get("city").and_then(|x| x.as_str()).map(str::to_owned);
     let tz = v
         .pointer("/timezone/id")
@@ -1190,12 +1192,51 @@ pub struct DiagnosisStep {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HopDiagnosticStage {
+    pub id: String,
+    pub title: String,
+    pub title_en: String,
+    /// `"ok"` | `"warning"` | `"failed"` | `"skipped"`
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    pub detail: String,
+    pub detail_en: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LineDiagnosisReport {
     pub line_id: String,
     pub root_cause: String,
     pub summary: String,
     pub suggested_chain_mode: Option<ChainMode>,
     pub steps: Vec<DiagnosisStep>,
+    #[serde(default)]
+    pub stages: Vec<HopDiagnosticStage>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DualStackCheckResult {
+    pub line_id: String,
+    pub ipv4_ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv4_exit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv4_latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv4_matches_lock: Option<bool>,
+    pub ipv6_reachable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6_exit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6_latency_ms: Option<u64>,
+    /// `"ok"` | `"warn"` | `"error"`
+    pub verdict_level: String,
+    pub summary: String,
+    pub summary_en: String,
+    pub checked_at: chrono::DateTime<Utc>,
 }
 
 pub(crate) fn classify_proxy_failure(
@@ -1218,7 +1259,7 @@ pub(crate) fn classify_proxy_failure(
     if chain_mode == ChainMode::UpstreamChain && !upstream_reachable {
         return (
             "upstream_offline",
-            "当前专线设为「常规两跳」，但未检测到可用的本机上网通道：请先打开你的日常上网工具，或在海外网络下切换为「直连模式」。".to_owned(),
+            "当前专线设为「常规两跳」，但未检测到可用的本机上网通道：请先开启本地上游代理网关，或在海外网络下切换为「直连模式」。".to_owned(),
         );
     }
     if !has_auth && (low.contains("0x02") || low.contains("0x05") || low.contains("白名单") || low.contains("refused")) {
@@ -1281,56 +1322,533 @@ async fn quick_test_line_mode(
     res
 }
 
-/// 3-Second Smart Connectivity Doctor: tests local upstream, current chain mode, and automatic
-/// fallback chain mode (`Direct` <-> `UpstreamChain`) to pinpoint the exact fix for beginners.
+/// 4-Stage Hop-by-Hop Chain Diagnostic + 3-Second Smart Connectivity Doctor:
+/// Probes (1) Local Fixed Port & Gate, (2) Local Upstream 1st Hop, (3) Jump VPS Hop,
+/// and (4) Final Residential Exit + automatic cross-mode rescue test (`Direct <-> UpstreamChain`).
 pub async fn diagnose_line_connectivity(
     line: &FixedLineConfig,
+    snapshot: Option<&anchor_gateway::LineRuntimeSnapshot>,
     upstream_pair: anchor_gateway::UpstreamConfig,
     upstream_reachable: bool,
 ) -> LineDiagnosisReport {
     let mut steps = Vec::new();
+    let mut stages = Vec::with_capacity(4);
     let has_auth = line
         .exit
         .username
         .as_deref()
         .is_some_and(|u| !u.trim().is_empty());
 
+    // Stage 1: Local Port Listener & Fail-Closed Gate State
+    let stage1 = if line.standby || line.local_port == 0 {
+        HopDiagnosticStage {
+            id: "local_port".to_owned(),
+            title: "1. 本地专线端口与防漏闸门".to_owned(),
+            title_en: "1. Local Port & Fail-Closed Gate".to_owned(),
+            status: "skipped".to_owned(),
+            latency_ms: None,
+            detail: "当前条目位于热备池（未占用 127.0.0.1 本地端口），仅测试远端出口链路。".to_owned(),
+            detail_en: "Standby pool item (0 local port bound); testing outbound hops only.".to_owned(),
+        }
+    } else if !line.enabled {
+        HopDiagnosticStage {
+            id: "local_port".to_owned(),
+            title: format!("1. 本地专线端口 (:{})", line.local_port),
+            title_en: format!("1. Local Port (:{})", line.local_port),
+            status: "warning".to_owned(),
+            latency_ms: None,
+            detail: "该专线当前处于「已停用」状态，本地监听未开启。".to_owned(),
+            detail_en: "Line is currently disabled; local listener is stopped.".to_owned(),
+        }
+    } else {
+        let t0 = Instant::now();
+        let tcp_ok = tokio::time::timeout(
+            Duration::from_millis(400),
+            tokio::net::TcpStream::connect(("127.0.0.1", line.local_port)),
+        )
+        .await
+        .is_ok_and(|r| r.is_ok());
+        let lat = t0.elapsed().as_millis() as u64;
+        let gate = snapshot.map(|s| s.gate_state);
+        if !tcp_ok {
+            HopDiagnosticStage {
+                id: "local_port".to_owned(),
+                title: format!("1. 本地专线端口 (:{})", line.local_port),
+                title_en: format!("1. Local Port (:{})", line.local_port),
+                status: "failed".to_owned(),
+                latency_ms: None,
+                detail: format!(
+                    "无法连接本机 127.0.0.1:{}，可能被系统其他程序占用端口。",
+                    line.local_port
+                ),
+                detail_en: format!(
+                    "127.0.0.1:{} is not accepting connections (possible port conflict).",
+                    line.local_port
+                ),
+            }
+        } else if matches!(
+            gate,
+            Some(LineGateState::PausedByLock | LineGateState::PausedManual | LineGateState::Verifying)
+        ) {
+            let reason = snapshot
+                .and_then(|s| s.pause_reason.clone())
+                .unwrap_or_else(|| "防漏闸门当前处于暂停/复核拦截状态".to_owned());
+            HopDiagnosticStage {
+                id: "local_port".to_owned(),
+                title: format!("1. 本地专线端口 (:{})", line.local_port),
+                title_en: format!("1. Local Port (:{})", line.local_port),
+                status: "warning".to_owned(),
+                latency_ms: Some(lat),
+                detail: format!("端口监听正常，但防漏闸门已拦截放行：{reason}"),
+                detail_en: format!("Port listening ({lat}ms), but Fail-Closed gate is holding traffic."),
+            }
+        } else {
+            HopDiagnosticStage {
+                id: "local_port".to_owned(),
+                title: format!("1. 本地专线端口 (:{})", line.local_port),
+                title_en: format!("1. Local Port (:{})", line.local_port),
+                status: "ok".to_owned(),
+                latency_ms: Some(lat),
+                detail: format!(
+                    "127.0.0.1:{} 混合端口监听正常，Fail-Closed 闸门放行中。",
+                    line.local_port
+                ),
+                detail_en: format!("127.0.0.1:{} mixed listener active & gate open.", line.local_port),
+            }
+        }
+    };
+    stages.push(stage1);
+
+    let gate = snapshot.map(|s| s.gate_state);
+    let stage1_status = stages[0].status.clone();
+
+    // Stage 2: Local Upstream Gateway (1st Hop) — probes primary with automatic backup failover
+    let candidate_upstreams: Vec<&anchor_gateway::ProxyEndpoint> = [
+        upstream_pair.primary.as_ref(),
+        upstream_pair.backup.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let mut working_up_ep: Option<anchor_gateway::ProxyEndpoint> = None;
+
+    let stage2 = if line.chain_mode == ChainMode::Direct
+        || (line.chain_mode == ChainMode::JumpChain && candidate_upstreams.is_empty())
+    {
+        HopDiagnosticStage {
+            id: "upstream_hop".to_owned(),
+            title: "2. 本机前置上网通道（第一跳）".to_owned(),
+            title_en: "2. Local Upstream Gateway (1st Hop)".to_owned(),
+            status: "skipped".to_owned(),
+            latency_ms: None,
+            detail: "当前连接模式无需经过本机前置代理，已跳过。".to_owned(),
+            detail_en: "Skipped for Direct / direct-to-Jump topology.".to_owned(),
+        }
+    } else if !candidate_upstreams.is_empty() {
+        let mut alive_ep: Option<(&anchor_gateway::ProxyEndpoint, u64, bool)> = None;
+        for (idx, ep) in candidate_upstreams.iter().enumerate() {
+            let t0 = Instant::now();
+            if tokio::time::timeout(
+                Duration::from_millis(800),
+                tokio::net::TcpStream::connect((ep.host.trim(), ep.port)),
+            )
+            .await
+            .is_ok_and(|r| r.is_ok())
+            {
+                alive_ep = Some((*ep, t0.elapsed().as_millis() as u64, idx > 0));
+                working_up_ep = Some((*ep).clone());
+                break;
+            }
+        }
+        match alive_ep {
+            Some((ep, lat, used_backup)) if upstream_reachable || used_backup => HopDiagnosticStage {
+                id: "upstream_hop".to_owned(),
+                title: "2. 本机前置上网通道（第一跳）".to_owned(),
+                title_en: "2. Local Upstream Gateway (1st Hop)".to_owned(),
+                status: "ok".to_owned(),
+                latency_ms: Some(lat),
+                detail: if used_backup {
+                    format!("主上游不可达，备用本机通道 {} 已自动接管并在线。", ep.redacted_label())
+                } else {
+                    format!("本机通道 {} 握手在线且可连通外网。", ep.redacted_label())
+                },
+                detail_en: format!("Local upstream {} is alive and online.", ep.redacted_label()),
+            },
+            Some((ep, lat, _)) => HopDiagnosticStage {
+                id: "upstream_hop".to_owned(),
+                title: "2. 本机前置上网通道（第一跳）".to_owned(),
+                title_en: "2. Local Upstream Gateway (1st Hop)".to_owned(),
+                status: "warning".to_owned(),
+                latency_ms: Some(lat),
+                detail: format!(
+                    "本地端口 {} 可连上，但外网探活缓存尚未通过（请确认本地上游代理网关外网连通）。",
+                    ep.redacted_label()
+                ),
+                detail_en: format!(
+                    "Local port {} answered TCP, awaiting internet verification.",
+                    ep.redacted_label()
+                ),
+            },
+            None => {
+                let first_label = candidate_upstreams[0].redacted_label();
+                HopDiagnosticStage {
+                    id: "upstream_hop".to_owned(),
+                    title: "2. 本机前置上网通道（第一跳）".to_owned(),
+                    title_en: "2. Local Upstream Gateway (1st Hop)".to_owned(),
+                    status: "failed".to_owned(),
+                    latency_ms: None,
+                    detail: format!(
+                        "无法连接本机前置代理端口 {first_label}，请确认本地上游代理网关已开启。"
+                    ),
+                    detail_en: format!("Cannot connect to local upstream {first_label}."),
+                }
+            }
+        }
+    } else {
+        HopDiagnosticStage {
+            id: "upstream_hop".to_owned(),
+            title: "2. 本机前置上网通道（第一跳）".to_owned(),
+            title_en: "2. Local Upstream Gateway (1st Hop)".to_owned(),
+            status: "failed".to_owned(),
+            latency_ms: None,
+            detail: "未检测到本机前置代理端口，两跳模式无法发出第一跳请求。".to_owned(),
+            detail_en: "No local upstream proxy port detected for 2-Hop mode.".to_owned(),
+        }
+    };
+    let stage2_failed = stage2.status == "failed";
     steps.push(DiagnosisStep {
         title: "1. 检查本机前置上网通道".to_owned(),
-        ok: upstream_reachable || line.chain_mode == ChainMode::Direct,
-        detail: if upstream_reachable {
-            "本机前置上网通道在线，可正常承载「常规两跳」转发。".to_owned()
-        } else if line.chain_mode == ChainMode::Direct {
-            "未检测到本机前置通道（当前为直连模式）。".to_owned()
-        } else {
-            "未检测到可用的本机前置上网通道，两跳模式无法发出第一跳请求。".to_owned()
-        },
+        ok: stage2.status == "ok" || stage2.status == "skipped",
+        detail: stage2.detail.clone(),
     });
+    stages.push(stage2);
 
+    let ssh_needs_upstream = line
+        .ssh_jump
+        .as_ref()
+        .is_none_or(|s| s.via_local_proxy);
+    // Stage 3: Dedicated Jump VPS Hop (for 3-Hop Whitelist lines)
+    let mut jump_stage_failed = false;
+    let stage3 = if line.chain_mode != ChainMode::JumpChain {
+        HopDiagnosticStage {
+            id: "jump_vps".to_owned(),
+            title: "3. 专属跳板服务器（Jump VPS）".to_owned(),
+            title_en: "3. Dedicated Jump VPS".to_owned(),
+            status: "skipped".to_owned(),
+            latency_ms: None,
+            detail: "当前为免买服务器模式，已跳过跳板 VPS 阶段。".to_owned(),
+            detail_en: "No-VPS mode active; Jump VPS stage skipped.".to_owned(),
+        }
+    } else if stage2_failed && ssh_needs_upstream {
+        HopDiagnosticStage {
+            id: "jump_vps".to_owned(),
+            title: "3. 专属跳板服务器（Jump VPS）".to_owned(),
+            title_en: "3. Dedicated Jump VPS".to_owned(),
+            status: "skipped".to_owned(),
+            latency_ms: None,
+            detail: "因第 2 跳本机前置上网通道未打通，暂无法向海外跳板 VPS 发起连接。".to_owned(),
+            detail_en: "Skipped because Hop 2 (local upstream gateway) is unreachable.".to_owned(),
+        }
+    } else if let Some(jump_ep) = &line.jump {
+        let t0 = Instant::now();
+        // Loopback jump bridges (e.g., in-process OpenSSH jump bridge on 127.0.0.1:<port>)
+        // already handle upstream routing internally — dial them directly on loopback!
+        let jump_is_loopback = anchor_gateway::domain_guard::is_loopback_host(
+            &anchor_gateway::domain_guard::normalize_target_host(&jump_ep.host),
+        );
+        // First check reachability of the Jump VPS socket itself so we accurately distinguish
+        // Jump-VPS failure vs Final-Residential-Exit failure.
+        let jump_socket_res = if !jump_is_loopback
+            && let Some(ref up) = working_up_ep
+        {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                anchor_gateway::dial::dial_hops(
+                    std::slice::from_ref(up),
+                    jump_ep.host.trim(),
+                    jump_ep.port,
+                ),
+            )
+            .await
+            .map(|r| r.map(|_| ()))
+        } else {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::net::TcpStream::connect((jump_ep.dial_host(), jump_ep.port)),
+            )
+            .await
+            .map(|r| r.map(|_| ()).map_err(anyhow::Error::from))
+        };
+
+        match jump_socket_res {
+            Ok(Ok(())) => {
+                let jump_tcp_lat = t0.elapsed().as_millis() as u64;
+                let mut hops = Vec::new();
+                if !jump_is_loopback
+                    && let Some(ref up) = working_up_ep
+                {
+                    hops.push(up.clone());
+                }
+                hops.push(jump_ep.clone());
+                match tokio::time::timeout(
+                    Duration::from_secs(6),
+                    anchor_gateway::dial::dial_hops(&hops, line.exit.host.trim(), line.exit.port),
+                )
+                .await
+                {
+                    Ok(Ok(s)) => {
+                        drop(s);
+                        let lat = t0.elapsed().as_millis() as u64;
+                        HopDiagnosticStage {
+                            id: "jump_vps".to_owned(),
+                            title: "3. 专属跳板服务器（Jump VPS）".to_owned(),
+                            title_en: "3. Dedicated Jump VPS".to_owned(),
+                            status: "ok".to_owned(),
+                            latency_ms: Some(lat),
+                            detail: format!(
+                                "跳板机 {} 认证通过，并已成功转接至目标住宅代理端口（{lat}ms）。",
+                                jump_ep.redacted_label()
+                            ),
+                            detail_en: format!(
+                                "Jump VPS {} authenticated and reached residential exit port ({lat}ms).",
+                                jump_ep.redacted_label()
+                            ),
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        let err_str = err.to_string();
+                        let is_jump_auth = err_str.to_ascii_lowercase().contains("407")
+                            || err_str.contains("认证")
+                            || err_str.to_ascii_lowercase().contains("auth");
+                        if is_jump_auth {
+                            jump_stage_failed = true;
+                        }
+                        HopDiagnosticStage {
+                            id: "jump_vps".to_owned(),
+                            title: "3. 专属跳板服务器（Jump VPS）".to_owned(),
+                            title_en: "3. Dedicated Jump VPS".to_owned(),
+                            status: if is_jump_auth { "failed" } else { "warning" }.to_owned(),
+                            latency_ms: Some(jump_tcp_lat),
+                            detail: if is_jump_auth {
+                                format!(
+                                    "跳板机 {} 端口在线，但跳板账密认证失败：{err_str}",
+                                    jump_ep.redacted_label()
+                                )
+                            } else {
+                                format!(
+                                    "跳板机 {} 在线（{jump_tcp_lat}ms），但从跳板拨向住宅出口被拒或超时：{err_str}（请核对住宅商家后台是否已将跳板公网 IP 加入白名单）。",
+                                    jump_ep.redacted_label()
+                                )
+                            },
+                            detail_en: format!(
+                                "Jump VPS {} reachable ({jump_tcp_lat}ms), relay to exit failed: {err_str}",
+                                jump_ep.redacted_label()
+                            ),
+                        }
+                    }
+                    Err(_) => HopDiagnosticStage {
+                        id: "jump_vps".to_owned(),
+                        title: "3. 专属跳板服务器（Jump VPS）".to_owned(),
+                        title_en: "3. Dedicated Jump VPS".to_owned(),
+                        status: "warning".to_owned(),
+                        latency_ms: Some(jump_tcp_lat),
+                        detail: format!(
+                            "跳板机 {} 端口可连通（{jump_tcp_lat}ms），但转接目标住宅代理超时（请核对跳板协议/账密或住宅商家白名单）。",
+                            jump_ep.redacted_label()
+                        ),
+                        detail_en: format!(
+                            "Jump VPS {} reachable ({jump_tcp_lat}ms), timed out relaying to residential exit.",
+                            jump_ep.redacted_label()
+                        ),
+                    },
+                }
+            }
+            Ok(Err(err)) => {
+                jump_stage_failed = true;
+                HopDiagnosticStage {
+                    id: "jump_vps".to_owned(),
+                    title: "3. 专属跳板服务器（Jump VPS）".to_owned(),
+                    title_en: "3. Dedicated Jump VPS".to_owned(),
+                    status: "failed".to_owned(),
+                    latency_ms: None,
+                    detail: format!(
+                        "无法连接跳板机 {}：{err}（请检查 VPS 是否运行及云安全组是否放行端口）。",
+                        jump_ep.redacted_label()
+                    ),
+                    detail_en: format!("Cannot connect to Jump VPS {}: {err}", jump_ep.redacted_label()),
+                }
+            }
+            Err(_) => {
+                jump_stage_failed = true;
+                HopDiagnosticStage {
+                    id: "jump_vps".to_owned(),
+                    title: "3. 专属跳板服务器（Jump VPS）".to_owned(),
+                    title_en: "3. Dedicated Jump VPS".to_owned(),
+                    status: "failed".to_owned(),
+                    latency_ms: None,
+                    detail: format!(
+                        "连接跳板机 {} 超时（>5s），请检查 VPS 是否开机、云安全组是否放行端口。",
+                        jump_ep.redacted_label()
+                    ),
+                    detail_en: format!(
+                        "Timed out (>5s) reaching Jump VPS {}. Check VPS firewall / security group.",
+                        jump_ep.redacted_label()
+                    ),
+                }
+            }
+        }
+    } else {
+        jump_stage_failed = true;
+        HopDiagnosticStage {
+            id: "jump_vps".to_owned(),
+            title: "3. 专属跳板服务器（Jump VPS）".to_owned(),
+            title_en: "3. Dedicated Jump VPS".to_owned(),
+            status: "failed".to_owned(),
+            latency_ms: None,
+            detail: "三跳模式尚未填写跳板服务器地址与端口（可在编辑专线中使用「一键 SSH 部署跳板」）。".to_owned(),
+            detail_en: "3-Hop mode is missing Jump VPS host/port configuration.".to_owned(),
+        }
+    };
+    if line.chain_mode == ChainMode::JumpChain {
+        steps.push(DiagnosisStep {
+            title: stage3.title.clone(),
+            ok: stage3.status == "ok",
+            detail: stage3.detail.clone(),
+        });
+    }
+    stages.push(stage3);
+
+    // Stage 4: End-to-End Residential Exit Verification + Cross-Mode Rescue
+    let exit_t0 = Instant::now();
     match quick_test_line_mode(line, line.chain_mode, upstream_pair.clone()).await {
         Ok(ip) => {
+            let exit_lat = exit_t0.elapsed().as_millis() as u64;
+            if line.chain_mode != ChainMode::Direct && stages[1].status == "warning" {
+                stages[1].status = "ok".to_owned();
+                stages[1].detail = "本机前置上网通道已实测可正常转发外网流量。".to_owned();
+                stages[1].detail_en = "Local upstream gateway verified end-to-end.".to_owned();
+                if let Some(st0) = steps.first_mut() {
+                    st0.ok = true;
+                    st0.detail = stages[1].detail.clone();
+                }
+            }
+            let exact_ip_drifted = line.protection_mode == ProtectionMode::ExactIpLock
+                && line
+                    .locked_ip
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|locked| !locked.eq_ignore_ascii_case(&ip));
+            let gate_lock_latched = gate == Some(LineGateState::PausedByLock);
+            let matches_lock = !exact_ip_drifted && !gate_lock_latched;
+
+            let stage4 = HopDiagnosticStage {
+                id: "exit_purity".to_owned(),
+                title: "4. 固定住宅出口端到端核验".to_owned(),
+                title_en: "4. Residential Exit Verification".to_owned(),
+                status: if matches_lock { "ok" } else { "warning" }.to_owned(),
+                latency_ms: Some(exit_lat),
+                detail: if matches_lock {
+                    format!("全链路打通，远端实测公网出口 {ip}（{exit_lat}ms）。")
+                } else if exact_ip_drifted {
+                    format!(
+                        "链路已打通（出口 {ip}），但与当前精确锁定基线 {} 不一致，需复测确认更换出口。",
+                        line.locked_ip.as_deref().unwrap_or("—")
+                    )
+                } else {
+                    format!("远端链路可连通（出口 {ip}），但本地防漂移熔断锁尚未解除，请点「确认恢复」。")
+                },
+                detail_en: if matches_lock {
+                    format!("End-to-end verified: public exit {ip} ({exit_lat}ms).")
+                } else {
+                    format!("Exit {ip} requires drift-lock confirmation before forwarding resumes.")
+                },
+            };
             steps.push(DiagnosisStep {
                 title: "2. 实测当前连接方式握手与出口".to_owned(),
-                ok: true,
-                detail: format!("当前模式已正常打通，实测返回公网出口 {ip}。"),
+                ok: matches_lock,
+                detail: stage4.detail.clone(),
             });
+            stages.push(stage4);
+
+            if !matches_lock {
+                return LineDiagnosisReport {
+                    line_id: line.id.clone(),
+                    root_cause: "exit_drifted".to_owned(),
+                    summary: format!(
+                        "远端代理链路可连通（当前出口 {ip}），但防漂移锁正处于保护性拦截状态；确认新出口安全后点击「确认恢复」即可放行。"
+                    ),
+                    suggested_chain_mode: None,
+                    steps,
+                    stages,
+                };
+            }
+
+            if !line.standby && line.local_port > 0 && stage1_status != "ok" {
+                let (cause, msg) = if !line.enabled {
+                    (
+                        "line_disabled",
+                        format!(
+                            "远端住宅代理可正常连通（出口 {ip}），但该专线当前处于「已停用」状态，请在编辑中启用后再使用。"
+                        ),
+                    )
+                } else if stage1_status == "failed" {
+                    (
+                        "local_port_conflict",
+                        format!(
+                            "远端住宅代理正常（出口 {ip}），但本地端口 127.0.0.1:{} 未成功监听（可能被其他程序占用），请在编辑中更换本地端口。",
+                            line.local_port
+                        ),
+                    )
+                } else {
+                    (
+                        "line_paused",
+                        format!(
+                            "远端住宅代理正常（出口 {ip}），但本地端口 :{} 当前处于手动暂停 / 流量配额暂停或启动复核中，恢复转发后即可连通。",
+                            line.local_port
+                        ),
+                    )
+                };
+                return LineDiagnosisReport {
+                    line_id: line.id.clone(),
+                    root_cause: cause.to_owned(),
+                    summary: msg,
+                    suggested_chain_mode: None,
+                    steps,
+                    stages,
+                };
+            }
+
             LineDiagnosisReport {
                 line_id: line.id.clone(),
                 root_cause: "ok".to_owned(),
-                summary: format!("当前专线连接完全正常（实测出口 {ip}），点击「体检」刷新状态即可。"),
+                summary: format!(
+                    "4 阶段逐跳体检全部通过（实测出口 {ip} · {exit_lat}ms），点击「体检」即可刷新五项评分。"
+                ),
                 suggested_chain_mode: None,
                 steps,
+                stages,
             }
         }
         Err(err) => {
+            let human_err = humanize_probe_error(&err, line.chain_mode);
+            stages.push(HopDiagnosticStage {
+                id: "exit_purity".to_owned(),
+                title: "4. 固定住宅出口端到端核验".to_owned(),
+                title_en: "4. Residential Exit Verification".to_owned(),
+                status: "failed".to_owned(),
+                latency_ms: None,
+                detail: human_err.clone(),
+                detail_en: format!("Residential exit handshake failed: {err}"),
+            });
             steps.push(DiagnosisStep {
                 title: "2. 实测当前连接方式握手".to_owned(),
                 ok: false,
-                detail: humanize_probe_error(&err, line.chain_mode),
+                detail: human_err,
             });
 
             // Smart cross-mode rescue test!
-            if line.chain_mode == ChainMode::Direct && upstream_reachable {
+            if line.chain_mode == ChainMode::Direct && working_up_ep.is_some() {
                 if let Ok(ip) =
                     quick_test_line_mode(line, ChainMode::UpstreamChain, upstream_pair).await
                 {
@@ -1347,11 +1865,17 @@ pub async fn diagnose_line_connectivity(
                         ),
                         suggested_chain_mode: Some(ChainMode::UpstreamChain),
                         steps,
+                        stages,
                     };
                 }
-            } else if line.chain_mode == ChainMode::UpstreamChain && !upstream_reachable
-                && let Ok(ip) =
-                    quick_test_line_mode(line, ChainMode::Direct, anchor_gateway::UpstreamConfig::default()).await
+            } else if line.chain_mode == ChainMode::UpstreamChain
+                && (stage2_failed || !upstream_reachable)
+                && let Ok(ip) = quick_test_line_mode(
+                    line,
+                    ChainMode::Direct,
+                    anchor_gateway::UpstreamConfig::default(),
+                )
+                .await
             {
                 steps.push(DiagnosisStep {
                     title: "3. 自动尝试「直连模式」救援拨测".to_owned(),
@@ -1366,20 +1890,148 @@ pub async fn diagnose_line_connectivity(
                     ),
                     suggested_chain_mode: Some(ChainMode::Direct),
                     steps,
+                    stages,
                 };
             }
 
+            if jump_stage_failed {
+                return LineDiagnosisReport {
+                    line_id: line.id.clone(),
+                    root_cause: "jump_vps_failed".to_owned(),
+                    summary: "定位到第 3 跳「专属跳板 VPS」未打通：请检查跳板机 IP/端口/账密/云安全组，以及是否已将跳板公网 IP 填入静态住宅商家白名单。".to_owned(),
+                    suggested_chain_mode: None,
+                    steps,
+                    stages,
+                };
+            }
+
+            let effective_up_online = working_up_ep.is_some() && !stage2_failed;
             let (code, summary) =
-                classify_proxy_failure(&err, line.chain_mode, has_auth, upstream_reachable);
+                classify_proxy_failure(&err, line.chain_mode, has_auth, effective_up_online);
             LineDiagnosisReport {
                 line_id: line.id.clone(),
                 root_cause: code.to_owned(),
                 summary,
-                suggested_chain_mode: (code == "direct_blocked" && upstream_reachable)
+                suggested_chain_mode: (code == "direct_blocked" && working_up_ep.is_some())
                     .then_some(ChainMode::UpstreamChain),
                 steps,
+                stages,
             }
         }
+    }
+}
+
+async fn probe_family_ip_via_port(local_port: u16, urls: &[&str], expect_v6: bool) -> Option<(String, u64)> {
+    let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{local_port}")).ok()?;
+    let client = reqwest::Client::builder()
+        .proxy(proxy)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .ok()?;
+    for &url in urls {
+        let start = Instant::now();
+        if let Ok(resp) = client
+            .get(url)
+            .header(reqwest::header::CONNECTION, "close")
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(text) = resp.text().await
+        {
+            let candidate = if text.trim_start().starts_with('{') {
+                serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .and_then(|j| j.get("ip").and_then(|v| v.as_str()).map(str::to_owned))
+            } else {
+                Some(text.trim().to_owned())
+            };
+            if let Some(raw_ip) = candidate
+                && let Ok(parsed) = raw_ip.trim().parse::<std::net::IpAddr>()
+                && parsed.is_ipv6() == expect_v6
+            {
+                return Some((parsed.to_string(), start.elapsed().as_millis() as u64));
+            }
+        }
+    }
+    None
+}
+
+/// Simultaneously verifies IPv4 and IPv6 exit visibility through `127.0.0.1:<local_port>`
+/// to catch dual-stack IPv6 leaks when a residential proxy only provides a static IPv4 baseline.
+pub async fn check_line_dual_stack(line: &FixedLineConfig, local_port: u16) -> DualStackCheckResult {
+    let checked_at = Utc::now();
+    let v4_fut = probe_family_ip_via_port(
+        local_port,
+        &["https://api4.ipify.org?format=json", "https://ipv4.icanhazip.com"],
+        false,
+    );
+    let v6_fut = probe_family_ip_via_port(
+        local_port,
+        &["https://api6.ipify.org?format=json", "https://ipv6.icanhazip.com"],
+        true,
+    );
+    let (v4, v6) = tokio::join!(v4_fut, v6_fut);
+
+    let ipv4_matches_lock = if line.protection_mode == ProtectionMode::ExactIpLock {
+        match (
+            &v4,
+            line.locked_ip
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.parse::<std::net::Ipv4Addr>().is_ok()),
+        ) {
+            (Some((ip, _)), Some(locked)) => Some(ip.eq_ignore_ascii_case(locked)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let (verdict_level, summary, summary_en) = match (&v4, &v6, ipv4_matches_lock) {
+        (None, None, _) => (
+            "error".to_owned(),
+            "IPv4 与 IPv6 均未取得出口地址，请先检查专线连通性。".to_owned(),
+            "Neither IPv4 nor IPv6 returned an exit IP; check line connectivity.".to_owned(),
+        ),
+        (Some((ip4, _)), _, Some(false)) => (
+            "error".to_owned(),
+            format!("IPv4 出口 ({ip4}) 与当前精确锁定基线不一致！请立即复测确认。"),
+            format!("IPv4 exit ({ip4}) differs from locked baseline! Re-verify immediately."),
+        ),
+        (Some((_ip4, lat4)), None, _) => (
+            "ok".to_owned(),
+            format!("纯净单栈 IPv4（{lat4}ms）· 远端 IPv6 不可达（0 双栈 IPv6 旁路风险）。"),
+            format!("Clean single-stack IPv4 ({lat4}ms) · IPv6 closed (zero dual-stack IPv6 leak risk)."),
+        ),
+        (Some((_ip4, _)), Some((ip6, _)), _) => (
+            "warn".to_owned(),
+            format!(
+                "检测到双栈出口同时在线（含 IPv6 {ip6}）：访问优先走 IPv6 的站点（如 Anthropic / Google）将暴露该 IPv6 出口，请确认其同属目标地区住宅段，或使用隔离浏览器以锁定预期出口。"
+            ),
+            format!(
+                "Dual-stack IPv4 + IPv6 ({ip6}) active: IPv6-preferring services will observe the IPv6 exit."
+            ),
+        ),
+        (None, Some((ip6, _)), _) => (
+            "warn".to_owned(),
+            format!("仅检测到纯 IPv6 出口 ({ip6})，IPv4 站点的访问可能会失败。"),
+            format!("IPv6-only exit ({ip6}) detected; IPv4-only services may fail."),
+        ),
+    };
+
+    DualStackCheckResult {
+        line_id: line.id.clone(),
+        ipv4_ok: v4.is_some(),
+        ipv4_exit: v4.as_ref().map(|x| x.0.clone()),
+        ipv4_latency_ms: v4.as_ref().map(|x| x.1),
+        ipv4_matches_lock,
+        ipv6_reachable: v6.is_some(),
+        ipv6_exit: v6.as_ref().map(|x| x.0.clone()),
+        ipv6_latency_ms: v6.as_ref().map(|x| x.1),
+        verdict_level,
+        summary,
+        summary_en,
+        checked_at,
     }
 }
 
@@ -1494,6 +2146,7 @@ mod tests {
             enabled: true,
             chain_mode: ChainMode::Direct,
             jump: None,
+            ssh_jump: None,
             exit: ProxyEndpoint {
                 protocol: ProxyProtocol::Socks5,
                 host: "203.0.113.10".to_owned(),
@@ -1520,6 +2173,10 @@ mod tests {
             tags: Vec::new(),
             standby: false,
             domain_guard: anchor_gateway::LineDomainGuard::default(),
+            sticky_session: None,
+            auto_failover_standby: false,
+            failover_consecutive_threshold: 3,
+            created_at: None,
             note: String::new(),
         };
 

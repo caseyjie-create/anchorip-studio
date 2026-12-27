@@ -1,6 +1,7 @@
 import { AlertTriangle, CheckCircle2, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react'
 import { useCallback, useMemo, useState } from 'react'
 import { auditAntidetectBrowserProfiles, updateAntidetectBrowserProxies } from '../api'
+import { maskFreeTextIpsAndPorts } from '../data/geo-places'
 import type {
   AntidetectAuditReport,
   AntidetectProfileBinding,
@@ -11,10 +12,12 @@ import type {
 export function AntidetectAuditPanel({
   lines,
   apiKey,
+  masked = false,
   bi,
 }: {
   lines: FixedLineConfig[]
   apiKey: string
+  masked?: boolean
   bi: (zh: string, en: string) => string
 }) {
   const activeLines = useMemo(
@@ -244,7 +247,7 @@ export function AntidetectAuditPanel({
 
         {error && (
           <div className="gh-callout gh-callout-danger" style={{ fontSize: 12 }}>
-            <AlertTriangle size={13} /> {error}
+            <AlertTriangle size={13} /> {maskFreeTextIpsAndPorts(error, masked)}
           </div>
         )}
 
@@ -271,7 +274,7 @@ export function AntidetectAuditPanel({
 
             {report.warnings.map((w, i) => (
               <div key={i} className="gh-callout gh-callout-warn" style={{ fontSize: 11.5 }}>
-                {w}
+                {maskFreeTextIpsAndPorts(w, masked)}
               </div>
             ))}
 
@@ -305,7 +308,7 @@ export function AntidetectAuditPanel({
                           />
                         </td>
                         <td style={{ fontWeight: 600 }}>{p.profileName}</td>
-                        <td className="mono">{p.rawProxyLabel}</td>
+                        <td className="mono">{maskFreeTextIpsAndPorts(p.rawProxyLabel, masked)}</td>
                         <td>
                           <div className="row-actions" style={{ gap: 4, flexWrap: 'wrap' }}>
                             {p.boundAnchorLineName && (
@@ -337,7 +340,7 @@ export function AntidetectAuditPanel({
                             <option value="">{bi('选择专线…', 'Select line…')}</option>
                             {activeLines.map((l) => (
                               <option key={l.id} value={l.id}>
-                                :{l.localPort} · {l.name}
+                                :{masked ? '••••' : l.localPort} · {l.name}
                               </option>
                             ))}
                           </select>
@@ -367,7 +370,7 @@ export function AntidetectAuditPanel({
             </div>
             {updateResult.details.length > 0 && (
               <pre className="gh-code-block mono" style={{ maxHeight: 110 }}>
-                {updateResult.details.join('\n')}
+                {maskFreeTextIpsAndPorts(updateResult.details.join('\n'), masked)}
               </pre>
             )}
           </div>

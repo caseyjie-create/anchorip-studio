@@ -612,10 +612,13 @@ pub fn lookup_local_process(peer_addr: SocketAddr, local_port: u16) -> (Option<u
     let rows_ptr = std::ptr::addr_of!(table.table) as *const MIB_TCPROW_OWNER_PID;
     let rows = unsafe { std::slice::from_raw_parts(rows_ptr, count) };
 
+    let want_remote_ip = u32::from_ne_bytes([127, 0, 0, 1]);
     let pid = rows
         .iter()
         .find(|row| {
-            row.dwLocalAddr == want_local_ip
+            row.dwOwningPid != 0
+                && row.dwLocalAddr == want_local_ip
+                && (!peer_v4.ip().is_loopback() || row.dwRemoteAddr == want_remote_ip)
                 && (row.dwLocalPort & 0xFFFF) == want_local_port
                 && (row.dwRemotePort & 0xFFFF) == want_remote_port
         })
@@ -628,9 +631,104 @@ pub fn lookup_local_process(peer_addr: SocketAddr, local_port: u16) -> (Option<u
     (Some(pid), resolve_pid_image_name(pid))
 }
 
+/// Parses `lsof -nP -iTCP@127.0.0.1 -sTCP:ESTABLISHED -F pcn` output into a lookup table
+/// keyed by `(client_ephemeral_port, gateway_listen_port) -> (pid, command_name)`.
+/// Pure function tested on all platforms so macOS/Linux process attribution has zero unsafe ABI risk.
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn parse_lsof_loopback_owners(
+    output: &str,
+) -> HashMap<(u16, u16), (u32, String)> {
+    let mut map = HashMap::new();
+    let mut cur_pid: u32 = 0;
+    let mut cur_cmd = String::new();
+
+    for line in output.lines() {
+        if let Some(rest) = line.strip_prefix('p') {
+            cur_pid = rest.trim().parse().unwrap_or(0);
+            cur_cmd.clear();
+        } else if let Some(rest) = line.strip_prefix('c') {
+            cur_cmd = rest.trim().to_owned();
+        } else if let Some(rest) = line.strip_prefix('n')
+            && cur_pid > 0
+            && let Some((left, right)) = rest.split_once("->")
+            && let (Ok(local_sa), Ok(remote_sa)) = (
+                left.trim().parse::<SocketAddr>(),
+                right.trim().parse::<SocketAddr>(),
+            )
+            && local_sa.ip().is_loopback()
+            && remote_sa.ip().is_loopback()
+        {
+            let name = if cur_cmd.is_empty() {
+                format!("pid:{cur_pid}")
+            } else {
+                cur_cmd.clone()
+            };
+            map.insert((local_sa.port(), remote_sa.port()), (cur_pid, name));
+        }
+    }
+    map
+}
+
 #[cfg(not(windows))]
-pub fn lookup_local_process(_peer_addr: SocketAddr, _local_port: u16) -> (Option<u32>, Option<String>) {
-    (None, None)
+pub fn lookup_local_process(peer_addr: SocketAddr, local_port: u16) -> (Option<u32>, Option<String>) {
+    use parking_lot::Mutex;
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    if !peer_addr.ip().is_loopback() {
+        return (None, None);
+    }
+
+    type CacheEntry = (Instant, HashMap<(u16, u16), (u32, String)>);
+    static CACHE: OnceLock<Mutex<Option<CacheEntry>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+
+    let key = (peer_addr.port(), local_port);
+    {
+        let guard = cache.lock();
+        if let Some((at, ref map)) = *guard {
+            if at.elapsed() < Duration::from_millis(500)
+                && let Some((pid, name)) = map.get(&key)
+            {
+                return (Some(*pid), Some(name.clone()));
+            }
+            // Short 20ms debounce on misses prevents `lsof` process-spawn storms under extreme bursts
+            // while still re-scanning when a new ephemeral port opened >20ms after the last snapshot.
+            if at.elapsed() < Duration::from_millis(20) {
+                return (None, None);
+            }
+        }
+    }
+
+    let mut combined = HashMap::new();
+    for target in ["TCP@127.0.0.1", "TCP@[::1]"] {
+        if let Ok(output) = std::process::Command::new("lsof")
+            .args(["-nP", "-i", target, "-sTCP:ESTABLISHED", "-F", "pcn"])
+            .output()
+            && output.status.success()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            combined.extend(parse_lsof_loopback_owners(&text));
+        }
+    }
+
+    let found = combined.get(&key).cloned();
+    {
+        let mut guard = cache.lock();
+        if let Some((prev_at, ref mut prev_map)) = *guard
+            && prev_at.elapsed() < Duration::from_millis(500)
+        {
+            prev_map.extend(combined);
+            let merged = prev_map.clone();
+            *guard = Some((Instant::now(), merged));
+        } else {
+            *guard = Some((Instant::now(), combined));
+        }
+    }
+    match found {
+        Some((pid, name)) => (Some(pid), Some(name)),
+        None => (None, None),
+    }
 }
 
 #[cfg(test)]
@@ -724,5 +822,28 @@ mod tests {
 
         let cycle_tree = collect_descendant_pids(&[3000], &parents);
         assert_eq!(cycle_tree.len(), 2);
+    }
+
+    #[test]
+    fn parses_macos_lsof_loopback_socket_owners_for_ipv4_and_ipv6() {
+        let sample = "\
+p4120
+cCursor Helper
+n127.0.0.1:52341->127.0.0.1:18100
+p8891
+cGoogle Chrome
+n[::1]:61002->[::1]:18101
+n192.168.1.5:50000->1.1.1.1:443
+";
+        let owners = parse_lsof_loopback_owners(sample);
+        assert_eq!(
+            owners.get(&(52341, 18100)),
+            Some(&(4120, "Cursor Helper".to_owned()))
+        );
+        assert_eq!(
+            owners.get(&(61002, 18101)),
+            Some(&(8891, "Google Chrome".to_owned()))
+        );
+        assert_eq!(owners.len(), 2);
     }
 }

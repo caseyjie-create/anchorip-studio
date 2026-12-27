@@ -313,6 +313,7 @@ async fn probe_single_ephemeral(
         enabled: true,
         chain_mode,
         jump: None,
+        ssh_jump: None,
         exit: endpoint,
         lan_share: false,
         lan_username: None,
@@ -333,6 +334,10 @@ async fn probe_single_ephemeral(
         tags: Vec::new(),
         standby: false,
         domain_guard: anchor_gateway::LineDomainGuard::default(),
+        sticky_session: None,
+        auto_failover_standby: false,
+        failover_consecutive_threshold: 3,
+        created_at: None,
         note: String::new(),
     };
     let _ = temp_gw
@@ -413,6 +418,7 @@ mod tests {
             enabled: true,
             chain_mode: ChainMode::Direct,
             jump: None,
+            ssh_jump: None,
             exit: ProxyEndpoint {
                 protocol: ProxyProtocol::Socks5,
                 host: "203.0.113.10".to_owned(),
@@ -439,6 +445,10 @@ mod tests {
             tags: Vec::new(),
             standby: false,
             domain_guard: anchor_gateway::LineDomainGuard::default(),
+            sticky_session: None,
+            auto_failover_standby: false,
+            failover_consecutive_threshold: 3,
+            created_at: None,
             note: String::new(),
         };
 
@@ -508,6 +518,7 @@ mod tests {
             enabled: true,
             chain_mode: ChainMode::Direct,
             jump: None,
+            ssh_jump: None,
             exit: ProxyEndpoint {
                 protocol: ProxyProtocol::Socks5,
                 host: "198.51.100.5".to_owned(),
@@ -534,6 +545,10 @@ mod tests {
             tags: Vec::new(),
             standby: true,
             domain_guard: anchor_gateway::LineDomainGuard::default(),
+            sticky_session: None,
+            auto_failover_standby: false,
+            failover_consecutive_threshold: 3,
+            created_at: None,
             note: String::new(),
         };
         annotate_batch_collisions(&mut items[..1], &[unprobed_ip_line], &HashMap::new());

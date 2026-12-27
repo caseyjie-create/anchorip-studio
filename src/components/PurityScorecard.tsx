@@ -6,14 +6,20 @@ import {
   ExternalLink,
   FileWarning,
   Globe,
+  Network,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react'
-import { useState } from 'react'
-import { openExternal } from '../api'
-import { maskIpDisplay } from '../data/geo-places'
-import type { LineHealthSummary, ProbeReport, SiteCheckResult } from '../types'
+import { useEffect, useRef, useState } from 'react'
+import { checkLineIpFamilies, openExternal } from '../api'
+import { maskFreeTextIpsAndPorts, maskIpDisplay } from '../data/geo-places'
+import type {
+  DualStackCheckResult,
+  LineHealthSummary,
+  ProbeReport,
+  SiteCheckResult,
+} from '../types'
 import { PurityScoreRing } from './GlobalRouteMap'
 
 function maskIpAddress(ip: string): string {
@@ -26,6 +32,42 @@ function maskIpAddress(ip: string): string {
   const parts = clean.split('.')
   if (parts.length === 4) return `${parts[0]}.${parts[1]}.*.*`
   return '***.***.*.*'
+}
+
+export function formatProbeVerdict(
+  report: Pick<
+    ProbeReport,
+    | 'verdict'
+    | 'grade'
+    | 'isDualIsp'
+    | 'isDatacenter'
+    | 'rotationDetected'
+    | 'degradedRiskSignals'
+    | 'isProxy'
+    | 'isVpn'
+  >,
+  bi: (zh: string, en: string) => string,
+): string {
+  if (bi('zh', 'en') !== 'en') return report.verdict
+  if (report.rotationDetected) {
+    return 'Rotating / dynamic exit detected — avoid sensitive accounts'
+  }
+  if (report.degradedRiskSignals) {
+    return 'Exit reachable (ISP/fraud fields degraded — re-probe recommended)'
+  }
+  if (report.isDualIsp) {
+    return 'Dual-ISP native residential IP — ideal for AI & e-commerce'
+  }
+  if (report.isDatacenter) {
+    return 'Datacenter / cloud hosting IP — avoid high-trust accounts'
+  }
+  if (report.grade === 'A+' || report.grade === 'A') {
+    return 'Clean static residential IP — verified for daily & high-trust workflows'
+  }
+  if (report.grade === 'B' || report.grade === 'B+') {
+    return 'Usable ISP exit with minor risk flags — verify target service first'
+  }
+  return 'Elevated proxy/risk signals detected — consider swapping exit IP'
 }
 
 interface FiveCheckItem {
@@ -183,6 +225,16 @@ function siteStatusLabel(status: string, bi: (zh: string, en: string) => string)
   return bi('不可达', 'Failed')
 }
 
+function siteUnlockBadge(
+  site: SiteCheckResult,
+  bi: (zh: string, en: string) => string,
+): string | null {
+  if (site.unlockTier === 'originals_only') return bi('仅自制剧', 'Originals')
+  if (site.unlockTier === 'region_blocked') return bi('地区受限', 'Geo-Block')
+  if (site.unlockTier === 'full' && site.id === 'netflix') return bi('全量解锁', 'Full')
+  return null
+}
+
 /** Renders a crisp redacted PNG acceptance report card on HTML5 Canvas (IP last 2 octets masked),
  *  automatically embedding the live Target Service Reachability Matrix when tested. */
 async function renderAcceptancePng(
@@ -245,7 +297,7 @@ async function renderAcceptancePng(
   )
   ctx.fillStyle = ringColor
   ctx.font = 'bold 13.5px "Segoe UI", sans-serif'
-  ctx.fillText(report.verdict, 128, 114)
+  ctx.fillText(formatProbeVerdict(report, bi), 128, 114)
 
   // 5 check tiles (2 rows)
   const tileW = 272
@@ -321,8 +373,10 @@ async function renderAcceptancePng(
 
       ctx.fillStyle = '#475569'
       ctx.font = '11px "Segoe UI", sans-serif'
-      const sub = `${siteStatusLabel(site.status, bi)}${site.latencyMs != null ? ` · ${site.latencyMs}ms` : ''}`
-      ctx.fillText(sub.slice(0, 17), x + 9, y + 42)
+      const tier = siteUnlockBadge(site, bi)
+      const regionPart = site.region ? `[${site.region}] ` : ''
+      const sub = `${regionPart}${tier ?? siteStatusLabel(site.status, bi)}${site.latencyMs != null ? ` · ${site.latencyMs}ms` : ''}`
+      ctx.fillText(sub.slice(0, 19), x + 9, y + 42)
     })
   }
 
@@ -419,7 +473,7 @@ async function renderRefundEvidencePng(
       ? `  ·  ${report.secondaryIntelSource ?? 'Fraud'}: ${report.fraudScore}/100`
       : ''
   ctx.fillText(
-    `${report.verdict}  ·  ${[report.country, report.city].filter(Boolean).join(' / ') || '—'}  ·  ${report.latencyMs ?? 0}ms${fraudPart}`,
+    `${formatProbeVerdict(report, bi)}  ·  ${[report.country, report.city].filter(Boolean).join(' / ') || '—'}  ·  ${report.latencyMs ?? 0}ms${fraudPart}`,
     168,
     145,
   )
@@ -559,6 +613,7 @@ async function renderRefundEvidencePng(
 
 export function PurityScorecard({
   report,
+  lineId,
   lineName,
   providerName,
   healthSummary,
@@ -571,6 +626,7 @@ export function PurityScorecard({
   embedded = false,
 }: {
   report: ProbeReport
+  lineId?: string
   lineName: string
   providerName?: string | null
   healthSummary?: LineHealthSummary
@@ -585,8 +641,37 @@ export function PurityScorecard({
   const [exporting, setExporting] = useState(false)
   const [suite, setSuite] = useState('core')
   const [customSite, setCustomSite] = useState('')
+  const [dualStack, setDualStack] = useState<DualStackCheckResult | null>(null)
+  const [dualStackBusy, setDualStackBusy] = useState(false)
+  const dualStackSeqRef = useRef(0)
   const checks = buildFiveChecks(report, bi, masked)
   const isEn = bi('zh', 'en') === 'en'
+
+  useEffect(() => {
+    dualStackSeqRef.current += 1
+    setDualStack(null)
+    setDualStackBusy(false)
+  }, [lineId, report.exitIp])
+
+  const handleCheckDualStack = async () => {
+    if (!lineId) return
+    const seq = ++dualStackSeqRef.current
+    setDualStackBusy(true)
+    try {
+      const res = await checkLineIpFamilies(lineId)
+      if (seq === dualStackSeqRef.current) {
+        setDualStack(res)
+      }
+    } catch (err) {
+      if (seq === dualStackSeqRef.current) {
+        onNotify('error', String(err))
+      }
+    } finally {
+      if (seq === dualStackSeqRef.current) {
+        setDualStackBusy(false)
+      }
+    }
+  }
 
   const handleCopyImage = async () => {
     setExporting(true)
@@ -669,7 +754,7 @@ export function PurityScorecard({
 
         <div style={{ flex: 1, minWidth: 180 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            <strong style={{ fontSize: 13.5 }}>{report.verdict}</strong>
+            <strong style={{ fontSize: 13.5 }}>{formatProbeVerdict(report, bi)}</strong>
             {report.isDualIsp && <span className="pill pill-ok">{bi('双 ISP 真住宅', 'Dual-ISP')}</span>}
             {report.isDatacenter && <span className="pill pill-error">{bi('机房风险', 'Datacenter')}</span>}
             {report.fraudScore != null && (
@@ -716,6 +801,90 @@ export function PurityScorecard({
         ))}
       </div>
 
+      {/* IPv4 / IPv6 Dual-Stack Exit & Leak Check */}
+      {lineId && (
+        <div
+          style={{
+            marginTop: 11,
+            padding: '9px 11px',
+            borderRadius: 9,
+            border: '1px solid var(--gh-border-muted)',
+            background: 'var(--gh-subtle)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 7,
+          }}
+        >
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              flexWrap: 'wrap',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 650 }}>
+              <Network size={13} color="var(--gh-accent)" />
+              <span>
+                {bi('IPv4 / IPv6 双栈出口防漏核验', 'IPv4 / IPv6 Dual-Stack Exit Check')}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={dualStackBusy}
+              onClick={() => void handleCheckDualStack()}
+            >
+              <RefreshCw size={11} />
+              {dualStackBusy
+                ? bi('核验双栈中…', 'Checking…')
+                : dualStack
+                  ? bi('重新核验双栈', 'Re-check')
+                  : bi('检测 IPv4 / IPv6 出口', 'Check IPv4 / IPv6')}
+            </button>
+          </div>
+          {dualStack && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 11.5 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span className={`pill mono ${dualStack.ipv4Ok ? 'pill-ok' : 'pill-error'}`}>
+                  IPv4:{' '}
+                  {dualStack.ipv4Ok && dualStack.ipv4Exit
+                    ? `${maskIpDisplay(dualStack.ipv4Exit, masked)}${
+                        dualStack.ipv4LatencyMs != null ? ` · ${dualStack.ipv4LatencyMs}ms` : ''
+                      }`
+                    : bi('不可达', 'Unreachable')}
+                </span>
+                <span
+                  className={`pill mono ${
+                    dualStack.ipv6Reachable ? 'pill-warn' : 'pill-ok'
+                  }`}
+                >
+                  IPv6:{' '}
+                  {dualStack.ipv6Reachable && dualStack.ipv6Exit
+                    ? `${maskIpDisplay(dualStack.ipv6Exit, masked)}${
+                        dualStack.ipv6LatencyMs != null ? ` · ${dualStack.ipv6LatencyMs}ms` : ''
+                      }`
+                    : bi('未透出 (单栈安全)', 'Disabled (Single-Stack Safe)')}
+                </span>
+              </div>
+              <div
+                style={{
+                  color:
+                    dualStack.verdictLevel === 'error'
+                      ? 'var(--gh-danger-fg)'
+                      : dualStack.verdictLevel === 'warn'
+                        ? 'var(--gh-warn-fg)'
+                        : 'var(--gh-fg-muted)',
+                }}
+              >
+                {maskFreeTextIpsAndPorts(isEn ? dualStack.summaryEn : dualStack.summary, masked)}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Live Target Service Reachability Matrix */}
       {(onRunSiteCheck || (siteResults && siteResults.length > 0)) && (
         <div
@@ -731,7 +900,7 @@ export function PurityScorecard({
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, fontSize: 12.5 }}>
               <Globe size={14} color="var(--accent)" />
-              <span>{bi('目标业务站真实直通拨测（结果将同步写入 PNG 验收单）', 'Target Service Reachability (Included in PNG Report)')}</span>
+              <span>{bi('目标业务站真实直通与流媒体解锁拨测', 'Target Service & Streaming Unlock Matrix')}</span>
             </div>
             {onRunSiteCheck && (
               <div className="row-actions" style={{ gap: 6 }}>
@@ -743,8 +912,11 @@ export function PurityScorecard({
                 >
                   <option value="core">{bi('核心 6 站（AI + 电商 + 金融）', 'Core 6 Sites')}</option>
                   <option value="ai">{bi('AI 套件（Claude / ChatGPT / Gemini）', 'AI Suite')}</option>
+                  <option value="social">{bi('社媒矩阵（X / TikTok / IG / Reddit）', 'Social Matrix')}</option>
+                  <option value="streaming">{bi('流媒体与地区解锁（Netflix / YouTube / Disney+）', 'Streaming & Geo Unlock')}</option>
                   <option value="ecommerce">{bi('跨境电商（Amazon / TikTok / Shopify）', 'E-Commerce')}</option>
                   <option value="finance">{bi('金融收款（Stripe / PayPal / Wise）', 'Finance & Pay')}</option>
+                  <option value="all_deep">{bi('全量 22 站深度体检', 'Full 22-Site Deep Check')}</option>
                 </select>
                 <input
                   className="input mono"
@@ -768,23 +940,43 @@ export function PurityScorecard({
 
           {siteResults && siteResults.length > 0 && (
             <div style={{ display: 'flex', gap: 7, flexWrap: 'wrap' }}>
-              {siteResults.map((s) => (
-                <span
-                  key={s.id}
-                  title={`${s.url} — ${s.detail}`}
-                  className={`pill ${
-                    s.status === 'reachable'
-                      ? 'pill-ok'
-                      : s.status === 'challenge'
-                        ? 'pill-warn'
-                        : 'pill-error'
-                  }`}
-                >
-                  <strong>{s.name}</strong>
-                  <span>{siteStatusLabel(s.status, bi)}</span>
-                  {s.latencyMs != null && <span className="mono">{s.latencyMs}ms</span>}
-                </span>
-              ))}
+              {siteResults.map((s) => {
+                const unlockLabel = siteUnlockBadge(s, bi)
+                const canRetestSingle = Boolean(onRunSiteCheck && !s.id.startsWith('custom_'))
+                return (
+                  <button
+                    key={s.id}
+                    type="button"
+                    disabled={siteChecking || !canRetestSingle}
+                    onClick={() => {
+                      if (canRetestSingle && onRunSiteCheck) {
+                        onRunSiteCheck(`single:${s.id}`)
+                      }
+                    }}
+                    title={
+                      canRetestSingle
+                        ? `${s.url} — ${s.detail} (${bi('点击单独重测此项', 'Click to re-test this site')})`
+                        : `${s.url} — ${s.detail}`
+                    }
+                    className={`pill ${
+                      s.status === 'reachable' && s.unlockTier !== 'originals_only'
+                        ? 'pill-ok'
+                        : s.status === 'challenge' || s.unlockTier === 'originals_only'
+                          ? 'pill-warn'
+                          : 'pill-error'
+                    }`}
+                    style={{
+                      cursor: canRetestSingle && !siteChecking ? 'pointer' : 'default',
+                      fontFamily: 'inherit',
+                    }}
+                  >
+                    <strong>{s.name}</strong>
+                    {s.region && <span className="mono">[{s.region}]</span>}
+                    <span>{unlockLabel ?? siteStatusLabel(s.status, bi)}</span>
+                    {s.latencyMs != null && <span className="mono">{s.latencyMs}ms</span>}
+                  </button>
+                )
+              })}
             </div>
           )}
         </div>

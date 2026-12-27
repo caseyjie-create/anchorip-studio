@@ -1,6 +1,7 @@
 import {
   AlertCircle,
   BellRing,
+  Bot,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -14,6 +15,7 @@ import {
   Send,
   Shield,
   SlidersHorizontal,
+  Smartphone,
   Terminal,
   Upload,
 } from 'lucide-react'
@@ -23,14 +25,17 @@ import type {
   AlertSettings,
   DashboardState,
   LatestReleaseInfo,
+  ProxyEndpoint,
   ProxyProtocol,
   StudioConfig,
   UpstreamSettings,
 } from '../types'
-import { installIdeMcpConfig } from '../api'
+import { installIdeMcpConfig, saveMcpControlSettings } from '../api'
+import { maskIpDisplay } from '../data/geo-places'
+import { RemotePanelCard } from './RemotePanelCard'
 import { SyncDirCard, type SyncUpdateReason } from './SyncDirCard'
 
-type SettingsSectionId = 'upstream' | 'alerts' | 'daemon' | 'backup' | 'dev' | 'security'
+type SettingsSectionId = 'upstream' | 'alerts' | 'daemon' | 'remote' | 'ai' | 'backup' | 'security'
 
 function parseHour(s: string, fb: number): number {
   const t = s.trim()
@@ -56,6 +61,7 @@ function buildSettingsSignature(cfg: StudioConfig, nonce: number): string {
     rs: cfg.ruleSuggestionsEnabled ?? true,
     pc: cfg.proxycheckApiKey,
     iq: cfg.ipqsApiKey,
+    mcp: cfg.mcpControl ?? null,
   })
 }
 
@@ -90,11 +96,14 @@ function SwitchRow({
 
 export function SettingsView({
   state,
+  masked = false,
   bi,
   busy,
-  appVersion = '1.0.0',
+  appVersion = '1.3.0',
   latestRelease,
   hasUpdate = false,
+  focusSection = null,
+  onConsumeFocusSection,
   onCheckUpdate,
   onOpenUpdateModal,
   onSaveSettings,
@@ -104,13 +113,17 @@ export function SettingsView({
   onConfigSynced,
   onCopyDiagnostic,
   onCopyText,
+  onNotify,
 }: {
   state: DashboardState
+  masked?: boolean
   bi: (zh: string, en: string) => string
   busy: string | null
   appVersion?: string
   latestRelease?: LatestReleaseInfo | null
   hasUpdate?: boolean
+  focusSection?: string | null
+  onConsumeFocusSection?: () => void
   onCheckUpdate?: () => void
   onOpenUpdateModal?: () => void
   onSaveSettings: (patch: {
@@ -135,9 +148,10 @@ export function SettingsView({
   onTestWebhook: (alertsCfg: AlertSettings) => void
   onExportBackup: (passphrase: string) => Promise<void>
   onImportBackup: (bundleJson: string, passphrase: string) => Promise<void>
-  onConfigSynced?: (cfg: StudioConfig, reason?: SyncUpdateReason) => void
+  onConfigSynced?: (cfg?: StudioConfig, reason?: SyncUpdateReason) => void
   onCopyDiagnostic: () => void
   onCopyText: (text: string, label: string) => void
+  onNotify?: (kind: 'ok' | 'error', text: string) => void
 }) {
   const { config, upstreamHealth } = state
   const [activeSection, setActiveSection] = useState<SettingsSectionId>('upstream')
@@ -203,6 +217,19 @@ export function SettingsView({
   const [devToolsOpen, setDevToolsOpen] = useState(false)
   const [mcpInstallMsg, setMcpInstallMsg] = useState<string | null>(null)
   const [mcpInstallErr, setMcpInstallErr] = useState<string | null>(null)
+  const [mcpAllowOrch, setMcpAllowOrch] = useState(
+    Boolean(config.mcpControl?.allowBrowserOrchestration),
+  )
+  const [mcpAllowedWsIds, setMcpAllowedWsIds] = useState<string[]>(
+    config.mcpControl?.allowedWorkspaceIds ?? [],
+  )
+  const [mcpBudgetMb, setMcpBudgetMb] = useState(
+    String(config.mcpControl?.defaultBudgetMb ?? 200),
+  )
+  const [mcpTtlMins, setMcpTtlMins] = useState(
+    String(config.mcpControl?.defaultTtlMins ?? 60),
+  )
+  const [mcpSaving, setMcpSaving] = useState(false)
   const [restoreNonce, setRestoreNonce] = useState(0)
 
   const applyConfigToDraft = useCallback((cfg: typeof config) => {
@@ -241,7 +268,19 @@ export function SettingsView({
     setQuietAllowLockPause(cfg.alerts.quietAllowLockPause ?? true)
     setDailyDigestEnabled(cfg.alerts.dailyDigestEnabled ?? false)
     setDailyDigestHour(String(cfg.alerts.dailyDigestHour ?? 9))
+    setMcpAllowOrch(Boolean(cfg.mcpControl?.allowBrowserOrchestration))
+    setMcpAllowedWsIds(cfg.mcpControl?.allowedWorkspaceIds ?? [])
+    setMcpBudgetMb(String(cfg.mcpControl?.defaultBudgetMb ?? 200))
+    setMcpTtlMins(String(cfg.mcpControl?.defaultTtlMins ?? 60))
   }, [])
+
+  const mcpControlSig = JSON.stringify(config.mcpControl ?? null)
+  useEffect(() => {
+    setMcpAllowOrch(Boolean(config.mcpControl?.allowBrowserOrchestration))
+    setMcpAllowedWsIds(config.mcpControl?.allowedWorkspaceIds ?? [])
+    setMcpBudgetMb(String(config.mcpControl?.defaultBudgetMb ?? 200))
+    setMcpTtlMins(String(config.mcpControl?.defaultTtlMins ?? 60))
+  }, [mcpControlSig, config.mcpControl])
 
   const settingsSignature = useMemo(
     () => buildSettingsSignature(config, restoreNonce),
@@ -255,12 +294,32 @@ export function SettingsView({
     }
   }, [settingsSignature, config, applyConfigToDraft])
 
-  const jumpToSection = (id: SettingsSectionId) => {
+  const jumpToSection = useCallback((id: SettingsSectionId) => {
     setActiveSection(id)
-    if (id === 'dev') setDevToolsOpen(true)
+    if (id === 'ai') setDevToolsOpen(true)
     const el = document.getElementById(`settings-${id}`)
     el?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-  }
+  }, [])
+
+  useEffect(() => {
+    if (!focusSection) return
+    const allowed: SettingsSectionId[] = [
+      'upstream',
+      'alerts',
+      'daemon',
+      'remote',
+      'ai',
+      'backup',
+      'security',
+    ]
+    const target = allowed.includes(focusSection as SettingsSectionId)
+      ? (focusSection as SettingsSectionId)
+      : null
+    if (target) {
+      window.setTimeout(() => jumpToSection(target), 40)
+    }
+    onConsumeFocusSection?.()
+  }, [focusSection, jumpToSection, onConsumeFocusSection])
 
   const currentAlertsPayload = (): AlertSettings => ({
     enabled: alertsEnabled,
@@ -280,6 +339,20 @@ export function SettingsView({
     dailyDigestHour: parseHour(dailyDigestHour, 9),
   })
 
+  const isMcpDirty = useMemo(() => {
+    const savedOrch = Boolean(config.mcpControl?.allowBrowserOrchestration)
+    const savedIds = [...(config.mcpControl?.allowedWorkspaceIds ?? [])].sort().join(',')
+    const curIds = [...mcpAllowedWsIds].sort().join(',')
+    const savedBudget = String(config.mcpControl?.defaultBudgetMb ?? 200)
+    const savedTtl = String(config.mcpControl?.defaultTtlMins ?? 60)
+    return (
+      mcpAllowOrch !== savedOrch ||
+      curIds !== savedIds ||
+      mcpBudgetMb.trim() !== savedBudget ||
+      mcpTtlMins.trim() !== savedTtl
+    )
+  }, [config.mcpControl, mcpAllowOrch, mcpAllowedWsIds, mcpBudgetMb, mcpTtlMins])
+
   const isDirty = useMemo(() => {
     const savedPrimaryHost = config.upstream.primary?.host ?? ''
     const savedPrimaryPort = config.upstream.primary?.port
@@ -291,6 +364,7 @@ export function SettingsView({
     const savedBackupProto = config.upstream.backup?.protocol ?? 'http'
 
     return (
+      isMcpDirty ||
       autoDetect !== config.upstream.autoDetect ||
       (Boolean(pHost.trim() || savedPrimaryHost) && pProto !== savedPrimaryProto) ||
       pHost.trim() !== savedPrimaryHost ||
@@ -364,6 +438,7 @@ export function SettingsView({
     quietAllowLockPause,
     dailyDigestEnabled,
     dailyDigestHour,
+    isMcpDirty,
   ])
 
   const handleResetDraft = () => {
@@ -371,8 +446,114 @@ export function SettingsView({
   }
 
   const handleSaveAll = async () => {
-    const parsedPrimaryPort = Number(pPort)
-    const parsedBackupPort = Number(bPort)
+    const resolveEndpointDraft = (
+      proto: ProxyProtocol,
+      rawHost: string,
+      rawPort: string,
+      existing: ProxyEndpoint | null | undefined,
+      slotLabel: string,
+    ): ProxyEndpoint | null => {
+      let h = rawHost.trim()
+      let pStr = rawPort.trim()
+      if (!h && !pStr) return null
+
+      // Auto-unwrap pasted `http://127.0.0.1:7897` or `127.0.0.1:7897` in the host input
+      let effectiveProto = proto
+      if (/^socks5h?:\/\//i.test(h)) {
+        effectiveProto = 'socks5'
+        h = h.replace(/^socks5h?:\/\//i, '').trim()
+      } else if (/^https?:\/\//i.test(h)) {
+        effectiveProto = 'http'
+        h = h.replace(/^https?:\/\//i, '').trim()
+      }
+      h = h.split('/')[0]?.trim() ?? ''
+      if (h.startsWith('[')) {
+        const closeIdx = h.indexOf(']')
+        if (closeIdx > 0) {
+          const after = h.slice(closeIdx + 1)
+          h = h.slice(1, closeIdx)
+          if (after.startsWith(':') && after.slice(1).trim()) {
+            pStr = after.slice(1).trim()
+          }
+        }
+      } else if ((h.match(/:/g) ?? []).length === 1) {
+        const [splitH, splitP] = h.split(':')
+        h = (splitH ?? '').trim()
+        if (splitP && splitP.trim()) pStr = splitP.trim()
+      }
+
+      // Default host to 127.0.0.1 when the user only typed a port number
+      if (!h && pStr) {
+        h = '127.0.0.1'
+      }
+      if (h && !pStr) {
+        throw new Error(
+          bi(
+            `${slotLabel}已填写地址 ${h}，请补充端口号（1-65535），或清空地址以关闭手动指定`,
+            `${slotLabel} host "${h}" requires a port number (1-65535)`,
+          ),
+        )
+      }
+      if (!/^\d+$/.test(pStr)) {
+        throw new Error(
+          bi(`${slotLabel}端口号须为 1-65535 的整数`, `${slotLabel} port must be an integer 1-65535`),
+        )
+      }
+      const portNum = Number(pStr)
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        throw new Error(
+          bi(`${slotLabel}端口号超出范围（1-65535）`, `${slotLabel} port must be between 1 and 65535`),
+        )
+      }
+      const isLoopback =
+        h === '127.0.0.1' || h.toLowerCase() === 'localhost' || h === '::1' || h === '[::1]'
+      const studioReserved =
+        (portNum >= 18100 && portNum <= 18999) ||
+        portNum === (config.localApiPort || 18199) ||
+        config.lines.some((l) => l.localPort === portNum)
+      if (isLoopback && studioReserved) {
+        throw new Error(
+          bi(
+            `${slotLabel}不可指向 AnchorIP Studio 自身监听端口 (:${portNum})，请填写你原有的本地代理端口（如 7897 / 10808）`,
+            `${slotLabel} cannot point to AnchorIP Studio's own port (:${portNum})`,
+          ),
+        )
+      }
+
+      return {
+        protocol: effectiveProto,
+        host: h,
+        port: portNum,
+        username: existing?.username ?? null,
+        password: existing?.password ?? null,
+      }
+    }
+
+    const nextPrimary = resolveEndpointDraft(
+      pProto,
+      pHost,
+      pPort,
+      config.upstream.primary,
+      bi('主上网通道', 'Primary Local Proxy'),
+    )
+    const nextBackup = resolveEndpointDraft(
+      bProto,
+      bHost,
+      bPort,
+      config.upstream.backup,
+      bi('备用上网通道', 'Backup Local Proxy'),
+    )
+    if (nextPrimary) {
+      setPProto(nextPrimary.protocol)
+      setPHost(nextPrimary.host)
+      setPPort(String(nextPrimary.port))
+    }
+    if (nextBackup) {
+      setBProto(nextBackup.protocol)
+      setBHost(nextBackup.host)
+      setBPort(String(nextBackup.port))
+    }
+
     await onSaveSettings({
       guardEnabled,
       guardIntervalSecs: Math.max(1, Number(guardMinutes) || 5) * 60,
@@ -388,31 +569,24 @@ export function SettingsView({
       ipqsApiKey: ipqsKey.trim(),
       upstream: {
         autoDetect,
-        primary:
-          pHost.trim() && parsedPrimaryPort > 0
-            ? {
-                protocol: pProto,
-                host: pHost.trim(),
-                port: parsedPrimaryPort,
-                username: config.upstream.primary?.username ?? null,
-                password: config.upstream.primary?.password ?? null,
-              }
-            : null,
-        backup:
-          bHost.trim() && parsedBackupPort > 0
-            ? {
-                protocol: bProto,
-                host: bHost.trim(),
-                port: parsedBackupPort,
-                username: config.upstream.backup?.username ?? null,
-                password: config.upstream.backup?.password ?? null,
-              }
-            : null,
+        primary: nextPrimary,
+        backup: nextBackup,
         alertOnRegionChange: alertRegion,
         expectedCountryCode: config.upstream.expectedCountryCode ?? null,
       },
       alerts: currentAlertsPayload(),
     })
+
+    if (isMcpDirty) {
+      const nextCfg = await saveMcpControlSettings({
+        allowBrowserOrchestration: mcpAllowOrch,
+        allowedWorkspaceIds: mcpAllowedWsIds,
+        defaultBudgetMb: Math.max(10, Math.round(Number(mcpBudgetMb) || 200)),
+        defaultTtlMins: Math.max(5, Math.round(Number(mcpTtlMins) || 60)),
+        requirePreflightPass: config.mcpControl?.requirePreflightPass ?? true,
+      })
+      onConfigSynced?.(nextCfg)
+    }
   }
 
   const mcpServerScript = state.runtimePaths?.mcpServerPath
@@ -476,9 +650,10 @@ export function SettingsView({
       label: bi('常驻守护与外观', 'Daemon & Theme'),
       icon: <SlidersHorizontal size={14} />,
     },
-    { id: 'backup', label: bi('加密备份与迁移', 'Encrypted Backup'), icon: <KeyRound size={14} /> },
-    { id: 'dev', label: bi('开发者接入', 'Developer Tools'), icon: <Terminal size={14} /> },
-    { id: 'security', label: bi('安全与纯净承诺', 'Security & Clean-Room'), icon: <Shield size={14} /> },
+    { id: 'remote', label: bi('遥控与安全急停', 'Remote & Panic'), icon: <Smartphone size={14} /> },
+    { id: 'ai', label: bi('AI 与开发者接入', 'AI Agent & Dev'), icon: <Bot size={14} /> },
+    { id: 'backup', label: bi('加密备份与同步', 'Backup & Sync'), icon: <KeyRound size={14} /> },
+    { id: 'security', label: bi('风控与纯净承诺', 'Intel & Security'), icon: <Shield size={14} /> },
   ]
 
   return (
@@ -516,10 +691,19 @@ export function SettingsView({
               desc={
                 upstreamHealth?.detectedOsProxy.endpoint
                   ? bi(
-                      `严格只读，永不改写系统代理 · 当前嗅探到 ${upstreamHealth.detectedOsProxy.endpoint.protocol}://${upstreamHealth.detectedOsProxy.endpoint.host}:${upstreamHealth.detectedOsProxy.endpoint.port}`,
-                      `Strictly read-only · Detected ${upstreamHealth.detectedOsProxy.endpoint.protocol}://${upstreamHealth.detectedOsProxy.endpoint.host}:${upstreamHealth.detectedOsProxy.endpoint.port}`,
+                      `严格只读，永不改写系统代理 · ${
+                        upstreamHealth.detectedOsProxy.source === 'loopback-port-readonly'
+                          ? 'TUN / 回环端口自动识别到'
+                          : '系统代理嗅探到'
+                      } ${upstreamHealth.detectedOsProxy.endpoint.protocol}://${maskIpDisplay(upstreamHealth.detectedOsProxy.endpoint.host, masked)}:${masked ? '••••' : upstreamHealth.detectedOsProxy.endpoint.port}`,
+                      `Strictly read-only · Detected ${upstreamHealth.detectedOsProxy.endpoint.protocol}://${maskIpDisplay(upstreamHealth.detectedOsProxy.endpoint.host, masked)}:${masked ? '••••' : upstreamHealth.detectedOsProxy.endpoint.port}`,
                     )
-                  : bi('只读读取系统当前代理端口，绝不改写系统代理、DNS 或路由表', 'Read-only OS proxy sniffing; never modifies system proxy, DNS or routes')
+                  : upstreamHealth?.directOnline
+                    ? bi(
+                        '当前系统未开系统代理，但本机网络已直接连通（TUN / 软路由 / 海外直连）。直连专线可直接使用，常规两跳可在此手动指定本地代理端口',
+                        'OS system proxy is OFF, but direct/TUN internet is online. Direct lines work immediately; specify a local port below for 2-Hop lines.',
+                      )
+                    : bi('只读读取系统代理与常见本地回环端口，绝不改写系统代理、DNS 或路由表', 'Read-only OS & loopback proxy sniffing; never modifies system proxy, DNS or routes')
               }
               checked={autoDetect}
               onChange={setAutoDetect}
@@ -967,9 +1151,378 @@ export function SettingsView({
               checked={startMinimized}
               onChange={setStartMinimized}
             />
+            <SwitchRow
+              title={bi('自动省流排除系统 / 浏览器大文件更新域', 'Auto-bypass OS & browser update domains')}
+              desc={bi('PAC 与智能总口自动直连 gvt1 / windowsupdate / Apple 更新域，不浪费按量住宅流量', 'Routes heavy OS/Chrome updater hosts direct to save residential traffic')}
+              checked={bypassHeavyDomains}
+              onChange={setBypassHeavyDomains}
+            />
+            <SwitchRow
+              title={bi('启用网关级「专线域名防火墙」总开关（默认关闭）', 'Enable Gateway Per-Line Domain Guard (Default OFF)')}
+              desc={bi('开启后各专线可独立配置黑名单防串号、严格白名单或网关省流拦更新；关闭此总开关可一键全局旁路排障，热生效不断连', 'Opt-in master switch for per-line blacklist/whitelist/update-blocking at gateway level; hot-reloads with zero tunnel drops')}
+              checked={domainGuardEnabled}
+              onChange={setDomainGuardEnabled}
+            />
+            <SwitchRow
+              title={bi('允许浏览器扩展显示「提交公共规则建议」按钮', 'Show opt-in "Suggest Public Rule" button in browser extension')}
+              desc={bi('永远不会后台自动上传任何访问域名；仅在您手动点击并预览确认后，提交官方 38 套件 ID 与单个公共域名', 'Never auto-uploads browsing history; sends only { presetId, candidateDomain } upon explicit user click & confirmation')}
+              checked={ruleSuggestionsEnabled}
+              onChange={setRuleSuggestionsEnabled}
+            />
           </section>
 
-          {/* 4. Encrypted Backup */}
+          {/* 4. Mobile LAN Remote Panel (:18198) & Global Emergency Panic Hotkey */}
+          <section id="settings-remote" className="gh-box">
+            <div className="gh-box-header">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <h3 className="gh-box-title">
+                  <Smartphone size={14} color="var(--gh-accent)" />
+                  {bi('手机局域网遥控台 & 全局紧急物理熔断热键', 'Mobile LAN Remote Panel & Global Panic Hotkey')}
+                </h3>
+                {config.remotePanel?.enabled && (
+                  <span className="gh-label gh-label-ok mono">
+                    :{masked ? '••••' : config.remotePanel.listenPort || 18198}
+                  </span>
+                )}
+              </div>
+              <span className="gh-label">{bi('应急与离席控制', 'Remote & Kill-Switch')}</span>
+            </div>
+            <div className="gh-box-body">
+              <RemotePanelCard
+                state={state}
+                masked={masked}
+                bi={bi}
+                onConfigSynced={() => onConfigSynced?.()}
+                onNotify={onNotify}
+              />
+            </div>
+          </section>
+
+          {/* 5. AI Agent Orchestration & Developer Integrations */}
+          <section id="settings-ai" className="gh-box">
+            <div className="gh-box-header">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <h3 className="gh-box-title">
+                  <Bot size={14} color="var(--gh-accent)" />
+                  {bi('AI Agent 浏览器编排授权 & IDE / CLI 开发者接入', 'AI Agent Orchestration & Developer Tools')}
+                </h3>
+                {config.mcpControl?.allowBrowserOrchestration ? (
+                  <span className="gh-label gh-label-ok">
+                    {bi(
+                      `已授权 ${config.mcpControl.allowedWorkspaceIds.length} 个空间`,
+                      `${config.mcpControl.allowedWorkspaceIds.length} Allowlisted`,
+                    )}
+                  </span>
+                ) : (
+                  <span className="gh-label">{bi('默认只读', 'Read-Only Default')}</span>
+                )}
+              </div>
+              <div className="row-actions" style={{ gap: 6 }}>
+                <button type="button" className="btn btn-sm" onClick={onCopyDiagnostic}>
+                  <FileText size={12} />
+                  {bi('复制脱敏诊断报告', 'Diagnostics')}
+                </button>
+              </div>
+            </div>
+
+            <div className="gh-box-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              {/* Opt-in AI Agent / MCP Browser Orchestration Dual-Gate */}
+              <div
+                style={{
+                  border: '1px solid var(--gh-border)',
+                  borderRadius: 9,
+                  padding: '10px 12px',
+                  background: 'var(--gh-subtle)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                  <div>
+                    <strong style={{ fontSize: 13 }}>
+                      {bi('AI Agent / MCP 浏览器编排授权（默认只读关闭）', 'AI Agent / MCP Browser Orchestration (Default Read-Only OFF)')}
+                    </strong>
+                    <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
+                      {bi(
+                        '仅当同时开启总开关并勾选白名单工作空间时，Claude Code / Cursor / OpenClaw 方可通过 MCP lease_workspace 租借专属限流沙盒浏览器（本机生效，绝不跨机同步）。',
+                        'Allows MCP lease_workspace only when master toggle is ON AND workspace is explicitly allowlisted (strictly machine-local, never synced).',
+                      )}
+                    </div>
+                  </div>
+                  <label className="ui-switch">
+                    <input
+                      type="checkbox"
+                      checked={mcpAllowOrch}
+                      onChange={(e) => setMcpAllowOrch(e.target.checked)}
+                    />
+                    <span className="ui-switch-track" />
+                  </label>
+                </div>
+
+                {mcpAllowOrch && (
+                  <>
+                    <div className="field-row">
+                      <div className="field">
+                        <label>{bi('默认单次任务流量预算 (MB)', 'Default Lease Traffic Budget (MB)')}</label>
+                        <input
+                          type="number"
+                          className="input mono"
+                          min={10}
+                          max={50000}
+                          value={mcpBudgetMb}
+                          onChange={(e) => setMcpBudgetMb(e.target.value)}
+                        />
+                      </div>
+                      <div className="field">
+                        <label>{bi('默认租借过期时间 (分钟)', 'Default Lease TTL (mins)')}</label>
+                        <input
+                          type="number"
+                          className="input mono"
+                          min={5}
+                          max={720}
+                          value={mcpTtlMins}
+                          onChange={(e) => setMcpTtlMins(e.target.value)}
+                        />
+                      </div>
+                    </div>
+                    <div className="field">
+                      <label>{bi('允许 AI Agent 编排的浏览器工作空间白名单', 'Allowlisted Browser Workspaces')}</label>
+                      {config.workspaces.filter((w) => w.kind === 'browser').length === 0 ? (
+                        <div className="muted" style={{ fontSize: 11.5 }}>
+                          {bi('请先在「隔离工作空间」创建至少一个浏览器工作空间。', 'Create a browser workspace first.')}
+                        </div>
+                      ) : (
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                          {config.workspaces
+                            .filter((w) => w.kind === 'browser')
+                            .map((ws) => {
+                              const checked = mcpAllowedWsIds.includes(ws.id)
+                              return (
+                                <label
+                                  key={ws.id}
+                                  style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 6,
+                                    padding: '4px 9px',
+                                    borderRadius: 7,
+                                    border: '1px solid var(--gh-border)',
+                                    background: 'var(--gh-canvas)',
+                                    fontSize: 12,
+                                    cursor: 'pointer',
+                                  }}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={(e) =>
+                                      setMcpAllowedWsIds((prev) =>
+                                        e.target.checked
+                                          ? [...prev, ws.id]
+                                          : prev.filter((id) => id !== ws.id),
+                                      )
+                                    }
+                                  />
+                                  <span>{ws.name}</span>
+                                </label>
+                              )
+                            })}
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
+
+                <div className="row-actions" style={{ justifyContent: 'flex-end' }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={mcpSaving}
+                    onClick={() => {
+                      setMcpSaving(true)
+                      void saveMcpControlSettings({
+                        allowBrowserOrchestration: mcpAllowOrch,
+                        allowedWorkspaceIds: mcpAllowedWsIds,
+                        defaultBudgetMb: Math.max(10, Math.round(Number(mcpBudgetMb) || 200)),
+                        defaultTtlMins: Math.max(5, Math.round(Number(mcpTtlMins) || 60)),
+                        requirePreflightPass: config.mcpControl?.requirePreflightPass ?? true,
+                      })
+                        .then((nextCfg) => {
+                          onConfigSynced?.(nextCfg)
+                          onNotify?.(
+                            'ok',
+                            bi(
+                              `已保存 AI Agent 编排授权（${nextCfg.mcpControl?.allowBrowserOrchestration ? `已授权 ${nextCfg.mcpControl.allowedWorkspaceIds.length} 个工作空间` : '已恢复只读关闭'}）`,
+                              'Saved AI Agent MCP orchestration policy',
+                            ),
+                          )
+                        })
+                        .catch((e) => onNotify?.('error', String(e)))
+                        .finally(() => setMcpSaving(false))
+                    }}
+                  >
+                    <Save size={12} />
+                    {mcpSaving ? bi('保存中…', 'Saving…') : bi('保存 MCP 编排权限', 'Save MCP Policy')}
+                  </button>
+                </div>
+              </div>
+
+              {/* Compact Collapsible IDE MCP / CLI / Shell / Git Snippets */}
+              <div
+                style={{
+                  border: '1px solid var(--gh-border)',
+                  borderRadius: 9,
+                  padding: '10px 12px',
+                  background: 'var(--gh-canvas)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 9,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                    <Terminal size={13} color="var(--gh-accent)" />
+                    <strong style={{ fontSize: 12.5 }}>
+                      {bi('Claude Code / Cursor MCP 一键写入 & anchor CLI 接入', 'Claude Code / Cursor MCP & anchor CLI Setup')}
+                    </strong>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    aria-expanded={devToolsOpen}
+                    onClick={() => setDevToolsOpen((v) => !v)}
+                  >
+                    {devToolsOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                    {devToolsOpen ? bi('收起命令', 'Hide') : bi('展开一键接入', 'Expand Setup')}
+                  </button>
+                </div>
+
+                {devToolsOpen && (
+                  <>
+                    <div className="muted" style={{ fontSize: 12 }}>
+                      {bi(
+                        '一键写入 Claude Code / Cursor MCP 配置，或使用 anchor run -- claude 自动读取 .anchor-ip.yaml 并在执行前做 Fail-Closed 防漂移核验。',
+                        'One-click install MCP into Claude Code / Cursor, or run `anchor run -- claude` for Fail-Closed project CLI routing.',
+                      )}
+                    </div>
+                    <div className="row-actions" style={{ gap: 6, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() =>
+                          onCopyText(
+                            mcpConfigJson,
+                            bi('已复制 Claude Code / Cursor MCP 配置 JSON（动态路径）', 'Copied MCP server config JSON'),
+                          )
+                        }
+                      >
+                        <Copy size={12} />
+                        {bi('复制 MCP 配置', 'Copy MCP Config')}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => {
+                          setMcpInstallMsg(null)
+                          setMcpInstallErr(null)
+                          void installIdeMcpConfig('claude')
+                            .then((r) =>
+                              setMcpInstallMsg(
+                                bi(
+                                  `${r.message}${r.backupPath ? `（备份：${r.backupPath}）` : ''}`,
+                                  `Installed AnchorIP Studio MCP to Claude Code (${r.configPath})${r.backupPath ? ` — backup: ${r.backupPath}` : ''}`,
+                                ),
+                              ),
+                            )
+                            .catch((e) => setMcpInstallErr(String(e)))
+                        }}
+                      >
+                        <Terminal size={12} />
+                        {bi('一键写入 Claude Code MCP', 'Install to Claude Code')}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => {
+                          setMcpInstallMsg(null)
+                          setMcpInstallErr(null)
+                          void installIdeMcpConfig('cursor')
+                            .then((r) =>
+                              setMcpInstallMsg(
+                                bi(
+                                  `${r.message}${r.backupPath ? `（备份：${r.backupPath}）` : ''}`,
+                                  `Installed AnchorIP Studio MCP to Cursor (${r.configPath})${r.backupPath ? ` — backup: ${r.backupPath}` : ''}`,
+                                ),
+                              ),
+                            )
+                            .catch((e) => setMcpInstallErr(String(e)))
+                        }}
+                      >
+                        <Terminal size={12} />
+                        {bi('一键写入 Cursor MCP', 'Install to Cursor')}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() =>
+                          onCopyText(
+                            cliPairCommand,
+                            bi('已复制 anchor CLI 配对命令，在终端执行后即可使用 anchor run -- claude', 'Copied anchor CLI pair command'),
+                          )
+                        }
+                      >
+                        <Copy size={12} />
+                        {bi('复制 CLI 配对命令', 'Copy CLI Pair')}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() =>
+                          onCopyText(
+                            shellEnvSnippet,
+                            bi('已复制当前主力专线 PowerShell 代理变量', 'Copied PowerShell proxy env'),
+                          )
+                        }
+                      >
+                        <Copy size={12} />
+                        {bi('复制终端变量', 'Copy Env')}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() =>
+                          onCopyText(
+                            gitProxySnippet,
+                            bi('已复制当前项目 Git 固定出口命令', 'Copied Git local proxy command'),
+                          )
+                        }
+                      >
+                        <Copy size={12} />
+                        {bi('复制 Git 代理', 'Copy Git Proxy')}
+                      </button>
+                    </div>
+                    <div className="muted mono" style={{ fontSize: 11 }}>
+                      Local API: http://127.0.0.1:{masked ? '••••' : apiPort}
+                      {mcpServerScript ? ` · MCP: ${mcpServerScript}` : ''}
+                    </div>
+                    {mcpInstallMsg && (
+                      <div className="gh-callout gh-callout-info" style={{ fontSize: 12 }}>
+                        <CheckCircle2 size={13} /> {mcpInstallMsg}
+                      </div>
+                    )}
+                    {mcpInstallErr && (
+                      <div className="gh-callout gh-callout-danger" style={{ fontSize: 12 }}>
+                        <AlertCircle size={13} /> {mcpInstallErr}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+          </section>
+
+          {/* 6. Encrypted Backup */}
           <section id="settings-backup" className="gh-box">
             <div className="gh-box-header">
               <h3 className="gh-box-title">
@@ -1060,207 +1613,7 @@ export function SettingsView({
             </div>
           </section>
 
-          {/* 5. Collapsible Developer Tools */}
-          <section id="settings-dev" className="gh-box">
-            <div className="gh-box-header">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <h3 className="gh-box-title">
-                  <Terminal size={14} color="var(--gh-accent)" />
-                  {bi('高级与开发者工具（MCP / anchor CLI / 终端变量 / 诊断）', 'Advanced & Developer Tools')}
-                </h3>
-                <span className="gh-label">{bi('开发者按需展开', 'Optional')}</span>
-              </div>
-              <div className="row-actions" style={{ gap: 6 }}>
-                <button type="button" className="btn btn-sm" onClick={onCopyDiagnostic}>
-                  <FileText size={12} />
-                  {bi('复制脱敏诊断报告', 'Diagnostics')}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  aria-expanded={devToolsOpen}
-                  onClick={() => setDevToolsOpen((v) => !v)}
-                >
-                  {devToolsOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
-                  {devToolsOpen ? bi('收起', 'Collapse') : bi('展开接入', 'Expand')}
-                </button>
-              </div>
-            </div>
-
-            {devToolsOpen && (
-              <div className="gh-box-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <div className="muted">
-                  {bi(
-                    '接入 Claude Code / Cursor MCP 只读查出口，或使用 anchor run -- claude 自动读取 .anchor-ip.yaml 并在执行前做 Fail-Closed 防漂移核验。',
-                    'Connect Claude Code / Cursor via read-only MCP, or run `anchor run -- claude` for Fail-Closed project CLI routing.',
-                  )}
-                </div>
-                <div className="row-actions" style={{ gap: 6 }}>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() =>
-                      onCopyText(
-                        mcpConfigJson,
-                        bi('已复制 Claude Code / Cursor MCP 配置 JSON（动态路径）', 'Copied MCP server config JSON'),
-                      )
-                    }
-                  >
-                    <Copy size={12} />
-                    {bi('复制 MCP 配置', 'Copy MCP Config')}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={() => {
-                      setMcpInstallMsg(null)
-                      setMcpInstallErr(null)
-                      void installIdeMcpConfig('claude')
-                        .then((r) =>
-                          setMcpInstallMsg(
-                            `${r.message}${r.backupPath ? `（备份：${r.backupPath}）` : ''}`,
-                          ),
-                        )
-                        .catch((e) => setMcpInstallErr(String(e)))
-                    }}
-                  >
-                    <Terminal size={12} />
-                    {bi('一键写入 Claude Code MCP', 'Install to Claude Code')}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => {
-                      setMcpInstallMsg(null)
-                      setMcpInstallErr(null)
-                      void installIdeMcpConfig('cursor')
-                        .then((r) =>
-                          setMcpInstallMsg(
-                            `${r.message}${r.backupPath ? `（备份：${r.backupPath}）` : ''}`,
-                          ),
-                        )
-                        .catch((e) => setMcpInstallErr(String(e)))
-                    }}
-                  >
-                    <Terminal size={12} />
-                    {bi('一键写入 Cursor MCP', 'Install to Cursor')}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() =>
-                      onCopyText(
-                        cliPairCommand,
-                        bi('已复制 anchor CLI 配对命令，在终端执行后即可使用 anchor run -- claude', 'Copied anchor CLI pair command'),
-                      )
-                    }
-                  >
-                    <Copy size={12} />
-                    {bi('复制 CLI 配对命令', 'Copy CLI Pair')}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() =>
-                      onCopyText(
-                        shellEnvSnippet,
-                        bi('已复制当前主力专线 PowerShell 代理变量', 'Copied PowerShell proxy env'),
-                      )
-                    }
-                  >
-                    <Copy size={12} />
-                    {bi('复制终端变量', 'Copy Env')}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() =>
-                      onCopyText(
-                        gitProxySnippet,
-                        bi('已复制当前项目 Git 固定出口命令', 'Copied Git local proxy command'),
-                      )
-                    }
-                  >
-                    <Copy size={12} />
-                    {bi('复制 Git 代理', 'Copy Git Proxy')}
-                  </button>
-                </div>
-                <div className="muted mono" style={{ fontSize: 11 }}>
-                  Local API: http://127.0.0.1:{apiPort}
-                  {mcpServerScript ? ` · MCP: ${mcpServerScript}` : ''}
-                </div>
-                {mcpInstallMsg && (
-                  <div className="gh-callout gh-callout-info" style={{ fontSize: 12 }}>
-                    <CheckCircle2 size={13} /> {mcpInstallMsg}
-                  </div>
-                )}
-                {mcpInstallErr && (
-                  <div className="gh-callout gh-callout-danger" style={{ fontSize: 12 }}>
-                    <AlertCircle size={13} /> {mcpInstallErr}
-                  </div>
-                )}
-
-                <div
-                  style={{
-                    marginTop: 4,
-                    marginLeft: -16,
-                    marginRight: -16,
-                    borderTop: '1px solid var(--gh-border-muted)',
-                  }}
-                >
-                  <SwitchRow
-                    title={bi('自动省流排除系统 / 浏览器大文件更新域', 'Auto-bypass OS & browser update domains')}
-                    desc={bi('PAC 自动直连 gvt1 / windowsupdate / Apple 更新域，不浪费按量住宅流量', 'Routes heavy OS/Chrome updater hosts direct in PAC to save residential traffic')}
-                    checked={bypassHeavyDomains}
-                    onChange={setBypassHeavyDomains}
-                  />
-                  <SwitchRow
-                    title={bi('启用网关级「专线域名防火墙」总开关（默认关闭）', 'Enable Gateway Per-Line Domain Guard (Default OFF)')}
-                    desc={bi('开启后各专线可独立配置黑名单防串号、严格白名单或网关省流拦更新；关闭此总开关可一键全局旁路排障，热生效不断连', 'Opt-in master switch for per-line blacklist/whitelist/update-blocking at gateway level; hot-reloads with zero tunnel drops')}
-                    checked={domainGuardEnabled}
-                    onChange={setDomainGuardEnabled}
-                  />
-                  <SwitchRow
-                    title={bi('允许浏览器扩展显示「提交公共规则建议」按钮', 'Show opt-in "Suggest Public Rule" button in browser extension')}
-                    desc={bi('永远不会后台自动上传任何访问域名；仅在您手动点击并预览确认后，提交官方 38 套件 ID 与单个公共域名', 'Never auto-uploads browsing history; sends only { presetId, candidateDomain } upon explicit user click & confirmation')}
-                    checked={ruleSuggestionsEnabled}
-                    onChange={setRuleSuggestionsEnabled}
-                  />
-                </div>
-
-                <div style={{ paddingTop: 4 }}>
-                  <div className="field-row">
-                    <div className="field">
-                      <label>
-                        {bi('ProxyCheck.io API Key（可选 · 体检时附带第三方欺诈分）', 'ProxyCheck.io API Key (Optional Fraud Score)')}
-                      </label>
-                      <input
-                        className="input mono"
-                        type="password"
-                        value={proxycheckKey}
-                        onChange={(e) => setProxycheckKey(e.target.value)}
-                        placeholder={bi('留空则使用默认免费双源体检', 'Optional — DPAPI encrypted locally')}
-                      />
-                    </div>
-                    <div className="field">
-                      <label>
-                        {bi('IPQualityScore API Key（可选 · 次选欺诈分复核引擎）', 'IPQualityScore (IPQS) API Key (Optional)')}
-                      </label>
-                      <input
-                        className="input mono"
-                        type="password"
-                        value={ipqsKey}
-                        onChange={(e) => setIpqsKey(e.target.value)}
-                        placeholder={bi('留空跳过 · 本机 DPAPI 加密保存', 'Optional — DPAPI encrypted locally')}
-                      />
-                    </div>
-                  </div>
-                </div>
-              </div>
-            )}
-          </section>
-
-          {/* 6. Clean-Room Security Commitment */}
+          {/* 7. Third-Party Fraud Engines & Clean-Room Security Commitment */}
           <section
             id="settings-security"
             className="gh-box"
@@ -1275,9 +1628,40 @@ export function SettingsView({
             >
               <h3 className="gh-box-title" style={{ color: 'var(--gh-success-fg)' }}>
                 <Shield size={14} />
-                {bi('AnchorIP Studio 架构安全与纯净承诺', 'AnchorIP Studio Clean-Room Architecture')}
+                {bi('第三方风控 API Key & AnchorIP Studio 净室安全承诺', 'Fraud-Score APIs & Clean-Room Architecture')}
               </h3>
               <span className="gh-label gh-label-ok">{secretModeLabel}</span>
+            </div>
+            <div
+              className="gh-box-body"
+              style={{ borderBottom: '1px solid var(--gh-border-muted)' }}
+            >
+              <div className="field-row">
+                <div className="field">
+                  <label>
+                    {bi('ProxyCheck.io API Key（可选 · 体检时附带第三方欺诈分）', 'ProxyCheck.io API Key (Optional Fraud Score)')}
+                  </label>
+                  <input
+                    className="input mono"
+                    type="password"
+                    value={proxycheckKey}
+                    onChange={(e) => setProxycheckKey(e.target.value)}
+                    placeholder={bi('留空则使用默认免费双源体检', 'Optional — DPAPI encrypted locally')}
+                  />
+                </div>
+                <div className="field">
+                  <label>
+                    {bi('IPQualityScore API Key（可选 · 次选欺诈分复核引擎）', 'IPQualityScore (IPQS) API Key (Optional)')}
+                  </label>
+                  <input
+                    className="input mono"
+                    type="password"
+                    value={ipqsKey}
+                    onChange={(e) => setIpqsKey(e.target.value)}
+                    placeholder={bi('留空跳过 · 本机 DPAPI 加密保存', 'Optional — DPAPI encrypted locally')}
+                  />
+                </div>
+              </div>
             </div>
             <div
               className="gh-box-body muted"
@@ -1324,7 +1708,12 @@ export function SettingsView({
               type="button"
               className="btn btn-primary btn-sm"
               disabled={busy !== null}
-              onClick={() => void handleSaveAll()}
+              onClick={() =>
+                void handleSaveAll().catch((err) => {
+                  const msg = err instanceof Error ? err.message : String(err)
+                  onNotify?.('error', msg)
+                })
+              }
             >
               <Save size={12} />
               {bi('立即保存设置', 'Save Changes')}

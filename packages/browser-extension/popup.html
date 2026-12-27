@@ -20,7 +20,7 @@
     <section id="pair-box" class="card hidden">
       <label for="pair-input">粘贴 AnchorIP Studio 扩展配对码（端口:令牌）</label>
       <div class="row">
-        <input id="pair-input" type="text" placeholder="18199:ast_..." />
+        <input id="pair-input" type="password" autocomplete="off" placeholder="18199:ast_..." />
         <button id="pair-save" class="primary">配对</button>
       </div>
     </section>
@@ -32,6 +32,7 @@
         <div class="muted">当前标签页走流核验</div>
         <div id="cur-domain" class="domain">—</div>
         <div id="cur-match" class="match">未绑定固定专线（沿用默认网络）</div>
+        <div id="cur-attribution" class="muted small"></div>
         <div id="cur-observe" class="muted small"></div>
       </div>
 
@@ -42,6 +43,10 @@
           <button id="bind-root-btn" class="primary" style="flex:1">整站走此固定 IP</button>
           <button id="bind-btn" title="仅绑定当前精确子域名">仅当前子域</button>
           <button id="unbind-btn">解绑</button>
+        </div>
+        <div class="row" style="margin-top:6px">
+          <button id="temp-route-btn" style="flex:1" title="仅在内存中临时试走 15 分钟，到期自动恢复，不修改永久规则">⏱ 临时试走 15 分钟</button>
+          <button id="temp-clear-btn" class="hidden" title="立即取消当前域名的临时覆盖">取消临时</button>
         </div>
         <button id="bundle-btn" class="bundle-btn hidden" style="margin-top:6px;width:100%"></button>
       </div>

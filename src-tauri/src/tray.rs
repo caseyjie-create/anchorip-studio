@@ -300,6 +300,11 @@ pub fn setup_tray(app: &tauri::App, state: Arc<AppState>) -> tauri::Result<()> {
                 });
             } else if id == "quit" {
                 tray_state.quitting.store(true, Ordering::Release);
+                tray_state.harvest_and_flush_traffic_ledger();
+                tray_state.hotkey.unregister();
+                tray_state.remote_panel.stop();
+                tray_state.agent_leases.release_all(&tray_state.gateway);
+                tray_state.ssh_jump.shutdown_all();
                 tray_state.gateway.shutdown_all();
                 app.exit(0);
             }
@@ -346,6 +351,7 @@ mod tests {
             app_command: None,
             preflight_check: true,
             block_webrtc_leak: true,
+            disable_quic: true,
             align_timezone_lang: true,
             cdp_enabled: false,
             cdp_port: None,
@@ -368,6 +374,7 @@ mod tests {
             app_command: None,
             preflight_check: true,
             block_webrtc_leak: true,
+            disable_quic: true,
             align_timezone_lang: true,
             cdp_enabled: false,
             cdp_port: None,

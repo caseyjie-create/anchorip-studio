@@ -914,6 +914,7 @@ mod tests {
             enabled: true,
             chain_mode: ChainMode::UpstreamChain,
             jump: None,
+            ssh_jump: None,
             exit: ProxyEndpoint {
                 protocol: ProxyProtocol::Socks5,
                 host: "198.51.100.77".to_owned(),
@@ -940,6 +941,10 @@ mod tests {
             tags: Vec::new(),
             standby: false,
             domain_guard: anchor_gateway::LineDomainGuard::default(),
+            sticky_session: None,
+            auto_failover_standby: false,
+            failover_consecutive_threshold: 3,
+            created_at: None,
             note: String::new(),
         };
 
@@ -981,6 +986,7 @@ mod tests {
             enabled: true,
             chain_mode: ChainMode::UpstreamChain,
             jump: None,
+            ssh_jump: None,
             exit: ProxyEndpoint {
                 protocol: ProxyProtocol::Socks5,
                 host: "198.51.100.10".to_owned(),
@@ -1007,6 +1013,10 @@ mod tests {
             tags: Vec::new(),
             standby: false,
             domain_guard: anchor_gateway::LineDomainGuard::default(),
+            sticky_session: None,
+            auto_failover_standby: false,
+            failover_consecutive_threshold: 3,
+            created_at: None,
             note: String::new(),
         };
         let mut line2 = line1.clone();

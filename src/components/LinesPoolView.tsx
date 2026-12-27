@@ -5,10 +5,12 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  Dices,
   Download,
   Eye,
   EyeOff,
   FlaskConical,
+  Gauge,
   Layers,
   Lock,
   Pause,
@@ -16,10 +18,12 @@ import {
   Play,
   Plus,
   QrCode,
+  Radar,
   RefreshCw,
   Search,
   ShieldCheck,
   Stethoscope,
+  Terminal,
   Trash2,
   Upload,
   Wifi,
@@ -29,15 +33,19 @@ import { useEffect, useMemo, useState } from 'react'
 import {
   checkLanFirewallStatus,
   detectAntidetectBrowsers,
+  detectStickyTemplate,
   diagnoseLineConnectivity,
   exportPortPoolTemplate,
   openExternal,
   pushLinesToAntidetectBrowser,
+  queryAsnRadar,
   reassignPoolPorts,
+  testSshJumpConnection,
 } from '../api'
-import { maskIpDisplay } from '../data/geo-places'
+import { maskFreeTextIpsAndPorts, maskIpDisplay } from '../data/geo-places'
 import type {
   AntidetectStatus,
+  AsnRadarReport,
   ChainMode,
   DashboardState,
   DomainGuardMode,
@@ -49,12 +57,20 @@ import type {
   ProtectionMode,
   ProxyProtocol,
   SiteCheckResult,
+  SshAuthMethod,
 } from '../types'
 import { encodeQrMatrix } from '../utils/qrcode'
 import { AntidetectAuditPanel } from './AntidetectAuditPanel'
 import { BatchVerifyModal } from './BatchVerifyModal'
 import { ChainModePicker, parseQuickProxy, recommendChainMode } from './ChainModePicker'
+import { LineBenchmarkModal } from './LineBenchmarkModal'
 import { PurityScorecard } from './PurityScorecard'
+import { StickyRollModal } from './StickyRollModal'
+import { VpsDeployModal } from './VpsDeployModal'
+
+function maskDiagFreeText(text: string | null | undefined, masked: boolean): string {
+  return maskFreeTextIpsAndPorts(text, masked)
+}
 
 function ipv4Subnet24(ip?: string | null): string | null {
   if (!ip) return null
@@ -87,6 +103,8 @@ export function LinesPoolView({
   onToggleLanShare,
   onProbeAdhoc,
   onProbeAdhocSites,
+  onClearHealthHistory,
+  onRefreshState,
   onCopyText,
   onNotify,
 }: {
@@ -138,17 +156,20 @@ export function LinesPoolView({
     suite: string
     customUrls?: string[] | null
   }) => Promise<SiteCheckResult[]>
+  onClearHealthHistory?: (lineId: string) => Promise<void>
+  onRefreshState?: () => Promise<void>
   onCopyText: (text: string, label: string) => void
   onNotify: (kind: 'ok' | 'error', text: string) => void
 }) {
   const { config, snapshots, probes } = state
   const [lineModalOpen, setLineModalOpen] = useState(false)
+  const [lineModalTab, setLineModalTab] = useState<'basic' | 'security' | 'billing' | 'automation'>('basic')
   const [editingLine, setEditingLine] = useState<FixedLineConfig | null>(null)
   const [batchOpen, setBatchOpen] = useState(false)
   const [batchVerifyOpen, setBatchVerifyOpen] = useState(false)
   const [selectedTag, setSelectedTag] = useState<string>('all')
   const [expandedLineId, setExpandedLineId] = useState<string | null>(config.lines[0]?.id ?? null)
-  const [detailTab, setDetailTab] = useState<'purity' | 'health' | 'connect'>('purity')
+  const [detailTab, setDetailTab] = useState<'purity' | 'diag' | 'health' | 'connect'>('purity')
   const [batchText, setBatchText] = useState('')
   const [batchChainMode, setBatchChainMode] = useState<ChainMode>('upstreamChain')
 
@@ -174,7 +195,12 @@ export function LinesPoolView({
   const [lanTargetId, setLanTargetId] = useState<string | null>(null)
   const [showLanPass, setShowLanPass] = useState(false)
   const [lanFirewall, setLanFirewall] = useState<LanFirewallStatus | null>(null)
-  const [lineMenu, setLineMenu] = useState<{ lineId: string; top: number; left: number } | null>(null)
+  const [lineMenu, setLineMenu] = useState<{
+    lineId: string
+    top?: number
+    bottom?: number
+    left: number
+  } | null>(null)
   const [poolToolsMenu, setPoolToolsMenu] = useState<{ top: number; left: number } | null>(null)
 
   // Port-Pool & Antidetect Browser Hub state
@@ -185,9 +211,39 @@ export function LinesPoolView({
   const [hubBusy, setHubBusy] = useState<string | null>(null)
   const [hubLogs, setHubLogs] = useState<string[]>([])
 
-  // 3-Second Smart Connectivity Doctor state
+  // 3-Second Smart Connectivity Doctor & 1-Click SSH Jump-VPS Deployer state
   const [doctorBusyId, setDoctorBusyId] = useState<string | null>(null)
   const [doctorReport, setDoctorReport] = useState<LineDiagnosisReport | null>(null)
+  const [benchmarkTarget, setBenchmarkTarget] = useState<FixedLineConfig | null>(null)
+  const [stickyRollTarget, setStickyRollTarget] = useState<FixedLineConfig | null>(null)
+  const [asnRadarByAsn, setAsnRadarByAsn] = useState<Record<string, AsnRadarReport>>({})
+  const [asnRadarBusy, setAsnRadarBusy] = useState<string | null>(null)
+  const [stickyEnabled, setStickyEnabled] = useState(false)
+  const [stickyTemplate, setStickyTemplate] = useState('')
+  const [stickyTtlMins, setStickyTtlMins] = useState('30')
+  const [stickyMinGrade, setStickyMinGrade] = useState('A')
+  const [stickyMaxAttempts, setStickyMaxAttempts] = useState('6')
+  const [autoFailoverStandby, setAutoFailoverStandby] = useState(false)
+  const [failoverThreshold, setFailoverThreshold] = useState('3')
+  const [vpsDeployOpen, setVpsDeployOpen] = useState(false)
+  const [jumpKind, setJumpKind] = useState<'proxy' | 'ssh'>('proxy')
+  const [sshHost, setSshHost] = useState('')
+  const [sshPort, setSshPort] = useState('22')
+  const [sshUser, setSshUser] = useState('root')
+  const [sshAuthMethod, setSshAuthMethod] = useState<SshAuthMethod>('password')
+  const [sshSecret, setSshSecret] = useState('')
+  const [sshPassphrase, setSshPassphrase] = useState('')
+  const [sshViaLocalProxy, setSshViaLocalProxy] = useState(true)
+  const [sshExpectedFp, setSshExpectedFp] = useState<string | null>(null)
+  const [sshChallenge, setSshChallenge] = useState<{
+    host: string
+    alg: string
+    fingerprint: string
+    mismatch?: boolean
+  } | null>(null)
+  const [sshTestBusy, setSshTestBusy] = useState(false)
+  const [lanQrProto, setLanQrProto] = useState<'socks5' | 'http'>('socks5')
+  const isEn = bi('zh', 'en') === 'en'
 
   const lanTarget = config.lines.find((l) => l.id === lanTargetId) ?? null
   const menuLine = lineMenu ? config.lines.find((l) => l.id === lineMenu.lineId) ?? null : null
@@ -311,8 +367,9 @@ export function LinesPoolView({
     if (!focusLineId) return
     if (config.lines.some((l) => l.id === focusLineId)) {
       setSearchQuery('')
+      setSelectedTag('all')
       setExpandedLineId(focusLineId)
-      setDetailTab('connect')
+      setDetailTab('purity')
     }
     onConsumeFocusLine?.()
   }, [focusLineId, config.lines, onConsumeFocusLine])
@@ -367,11 +424,12 @@ export function LinesPoolView({
     const menuWidth = 216
     const menuEstHeight = 230
     const left = Math.max(12, Math.min(rect.right - menuWidth, window.innerWidth - menuWidth - 12))
-    const top =
-      rect.bottom + menuEstHeight > window.innerHeight - 12
-        ? Math.max(12, rect.top - menuEstHeight - 4)
-        : rect.bottom + 4
-    setLineMenu({ lineId, top, left })
+    const flipUp = rect.bottom + menuEstHeight > window.innerHeight - 12
+    setLineMenu(
+      flipUp
+        ? { lineId, bottom: Math.max(12, window.innerHeight - rect.top + 4), left }
+        : { lineId, top: rect.bottom + 4, left },
+    )
   }
 
   // Add / Edit line form state
@@ -486,6 +544,18 @@ export function LinesPoolView({
 
   const standbyLines = useMemo(() => config.lines.filter((l) => l.standby), [config.lines])
 
+  useEffect(() => {
+    if (selectedTag === '__standby__' && standbyLines.length === 0) {
+      setSelectedTag('all')
+    } else if (
+      selectedTag !== 'all' &&
+      selectedTag !== '__standby__' &&
+      !allTags.some((t) => t.toLowerCase() === selectedTag.toLowerCase())
+    ) {
+      setSelectedTag('all')
+    }
+  }, [selectedTag, standbyLines.length, allTags])
+
   const filteredLines = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
     return config.lines.filter((line) => {
@@ -520,6 +590,7 @@ export function LinesPoolView({
 
   const openAddModal = () => {
     setEditingLine(null)
+    setLineModalTab('basic')
     setQuickPaste('')
     setShowAdvancedFields(false)
     setAutoLockOnAdd(true)
@@ -537,6 +608,16 @@ export function LinesPoolView({
     setJumpPort('1080')
     setJumpUser('')
     setJumpPass('')
+    setJumpKind('proxy')
+    setSshHost('')
+    setSshPort('22')
+    setSshUser('root')
+    setSshAuthMethod('password')
+    setSshSecret('')
+    setSshPassphrase('')
+    setSshViaLocalProxy(true)
+    setSshExpectedFp(null)
+    setSshChallenge(null)
     setProviderName('IPDeep')
     setExpiresAt('')
     setMonthlyCost('')
@@ -550,12 +631,20 @@ export function LinesPoolView({
     setDomainGuardMode('off')
     setDomainGuardRulesText('')
     setDomainGuardBlockHeavy(false)
+    setStickyEnabled(false)
+    setStickyTemplate('')
+    setStickyTtlMins('30')
+    setStickyMinGrade('A')
+    setStickyMaxAttempts('6')
+    setAutoFailoverStandby(false)
+    setFailoverThreshold('3')
     setNote('')
     setLineModalOpen(true)
   }
 
   const openEditModal = (line: FixedLineConfig) => {
     setEditingLine(line)
+    setLineModalTab('basic')
     setQuickPaste('')
     setShowAdvancedFields(true)
     setName(line.name)
@@ -572,6 +661,16 @@ export function LinesPoolView({
     setJumpPort(line.jump?.port ? String(line.jump.port) : '1080')
     setJumpUser(line.jump?.username ?? '')
     setJumpPass(line.jump?.password ?? '')
+    setJumpKind(line.sshJump?.host ? 'ssh' : 'proxy')
+    setSshHost(line.sshJump?.host ?? '')
+    setSshPort(line.sshJump?.port ? String(line.sshJump.port) : '22')
+    setSshUser(line.sshJump?.username ?? 'root')
+    setSshAuthMethod(line.sshJump?.authMethod ?? 'password')
+    setSshSecret(line.sshJump?.secret ?? '')
+    setSshPassphrase(line.sshJump?.keyPassphrase ?? '')
+    setSshViaLocalProxy(line.sshJump?.viaLocalProxy ?? true)
+    setSshExpectedFp(line.sshJump?.expectedHostFingerprint ?? null)
+    setSshChallenge(null)
     setProviderName(line.providerName ?? '')
     setExpiresAt(line.expiresAt ?? '')
     setMonthlyCost(line.monthlyCostUsd != null ? String(line.monthlyCostUsd) : '')
@@ -585,6 +684,13 @@ export function LinesPoolView({
     setDomainGuardMode(line.domainGuard?.mode ?? 'off')
     setDomainGuardRulesText((line.domainGuard?.rules ?? []).join('\n'))
     setDomainGuardBlockHeavy(Boolean(line.domainGuard?.blockHeavyUpdates))
+    setStickyEnabled(Boolean(line.stickySession?.enabled))
+    setStickyTemplate(line.stickySession?.templateUsername ?? '')
+    setStickyTtlMins(String(line.stickySession?.ttlMins ?? 30))
+    setStickyMinGrade(line.stickySession?.targetMinGrade ?? 'A')
+    setStickyMaxAttempts(String(line.stickySession?.maxRollAttempts ?? 6))
+    setAutoFailoverStandby(Boolean(line.autoFailoverStandby))
+    setFailoverThreshold(String(line.failoverConsecutiveThreshold ?? 3))
     setNote(line.note ?? '')
     setLineModalOpen(true)
   }
@@ -610,6 +716,20 @@ export function LinesPoolView({
       if (!editingLine) {
         const hasAuth = Boolean(parsed.username || parsed.password)
         setChainMode(recommendChainMode(upstreamOk, hasAuth))
+      } else if (parsed.username.trim() !== (editingLine.exit.username ?? '').trim()) {
+        if (!parsed.username.trim()) {
+          setStickyEnabled(false)
+          setStickyTemplate('')
+        } else if (stickyEnabled || stickyTemplate.trim()) {
+          void detectStickyTemplate(parsed.username.trim()).then((det) => {
+            if (det) {
+              setStickyTemplate(det.templateUsername)
+            } else {
+              setStickyEnabled(false)
+              setStickyTemplate('')
+            }
+          })
+        }
       }
     }
   }
@@ -673,19 +793,34 @@ export function LinesPoolView({
     if (!adhocInput.trim()) return
     setAdhocSiteBusy(true)
     try {
-      const res = await onProbeAdhocSites({
+      const fresh = await onProbeAdhocSites({
         rawProxy: adhocInput,
         chainMode: adhocChainMode,
         suite,
         customUrls: customUrl ? [customUrl] : null,
       })
-      setAdhocSites(res)
-      const okCount = res.filter((r) => r.status === 'reachable').length
+      const isSingle = suite.trim().toLowerCase().startsWith('single:')
+      let nextList = fresh
+      setAdhocSites((prev) => {
+        if (!isSingle || !prev || prev.length === 0) {
+          nextList = fresh
+          return fresh
+        }
+        const copy = [...prev]
+        for (const item of fresh) {
+          const idx = copy.findIndex((x) => x.id === item.id)
+          if (idx >= 0) copy[idx] = item
+          else copy.push(item)
+        }
+        nextList = copy
+        return copy
+      })
+      const okCount = nextList.filter((r) => r.status === 'reachable').length
       onNotify(
         'ok',
         bi(
-          `新购样本目标站直通拨测完成：${okCount}/${res.length} 可直通（已同步至 PNG 验收单）`,
-          `Sample reachability check: ${okCount}/${res.length} reachable`,
+          `新购样本目标站直通拨测完成：${okCount}/${nextList.length} 可直通（已同步至 PNG 验收单）`,
+          `Sample reachability check: ${okCount}/${nextList.length} reachable`,
         ),
       )
     } catch (err) {
@@ -705,21 +840,110 @@ export function LinesPoolView({
     }
   }
 
-  const jumpValid = chainMode !== 'jumpChain' || (Boolean(jumpHost.trim()) && Number(jumpPort) > 0)
+  const hasSshCredential =
+    Boolean(sshSecret.trim()) ||
+    (sshAuthMethod === 'privateKey' && Boolean(editingLine?.sshJump?.keyPath))
+
+  const isValidPort = (v: string, min = 1) => {
+    const n = Number(v)
+    return Number.isInteger(n) && n >= min && n <= 65535
+  }
+
+  const jumpValid =
+    chainMode !== 'jumpChain' ||
+    (jumpKind === 'ssh'
+      ? Boolean(sshHost.trim()) && isValidPort(sshPort, 1) && Boolean(sshUser.trim()) && hasSshCredential
+      : Boolean(jumpHost.trim()) && isValidPort(jumpPort, 1))
+
+  const handleTestSshJump = async (confirmFp?: string) => {
+    setSshTestBusy(true)
+    try {
+      const fpToUse = confirmFp ?? sshExpectedFp
+      const res = await testSshJumpConnection({
+        host: sshHost.trim(),
+        port: Number(sshPort) || 22,
+        username: sshUser.trim() || 'root',
+        authMethod: sshAuthMethod,
+        secret: sshSecret,
+        keyPath: sshSecret.trim() ? null : (editingLine?.sshJump?.keyPath ?? null),
+        keyPassphrase: sshPassphrase.trim() || null,
+        viaLocalProxy: sshViaLocalProxy,
+        expectedHostFingerprint: fpToUse,
+      })
+      if (confirmFp) setSshExpectedFp(confirmFp)
+      setSshChallenge(null)
+      onNotify(
+        'ok',
+        bi(
+          maskFreeTextIpsAndPorts(res.message, masked),
+          `SSH jump handshake & login succeeded (${maskIpDisplay(res.host, masked)}:${masked ? '••••' : res.port}, ${res.latencyMs}ms)`,
+        ),
+      )
+    } catch (err) {
+      const msg = String(err)
+      if (msg.includes('SSH_HOST_KEY_VERIFY_REQUIRED|') || msg.includes('SSH_HOST_KEY_MISMATCH|')) {
+        const hostM = msg.match(/host=([^|]+)/)
+        const algM = msg.match(/alg=([^|]+)/)
+        const fpM = msg.match(/fingerprint=([^|]+)/)
+        setSshChallenge({
+          host: hostM?.[1] ?? sshHost.trim(),
+          alg: algM?.[1] ?? 'ssh',
+          fingerprint: fpM?.[1] ?? '',
+          mismatch: msg.includes('SSH_HOST_KEY_MISMATCH|'),
+        })
+      } else {
+        onNotify('error', msg)
+      }
+    } finally {
+      setSshTestBusy(false)
+    }
+  }
 
   const handleSaveLine = async () => {
     const parsedPort = Number(port)
-    if (!host.trim() || !parsedPort || !jumpValid) return
-    const parsedGuardRules = domainGuardRulesText
-      .split(/[\r\n,，]+/)
-      .map((s) => s.trim())
-      .filter(Boolean)
-    if (domainGuardMode === 'strictWhitelist' && parsedGuardRules.length === 0) {
+    if (!host.trim() || !Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      setLineModalTab('basic')
+      setShowAdvancedFields(true)
       onNotify(
         'error',
         bi(
-          '开启「严格白名单」模式时，请至少填写 1 条允许访问的域名或 IPv4 网段',
-          'Strict Whitelist mode requires at least 1 allowed domain or IPv4 CIDR rule',
+          '请填写有效的出口代理地址与端口（1–65535 整数）',
+          'Please enter a valid exit proxy host and port (1–65535)',
+        ),
+      )
+      return
+    }
+    if (!jumpValid) {
+      setLineModalTab('basic')
+      onNotify('error', bi('请检查三跳跳板主机、端口或 SSH 登录凭据', 'Check jump host, port, or SSH credentials'))
+      return
+    }
+    if (!standby && localPort.trim()) {
+      const lp = Number(localPort)
+      if (!Number.isInteger(lp) || lp < 1024 || lp > 65535) {
+        setLineModalTab('basic')
+        setShowAdvancedFields(true)
+        onNotify('error', bi('本地固定端口须为 1024–65535 之间的整数', 'Local port must be an integer between 1024 and 65535'))
+        return
+      }
+    }
+    const cleanRuleToken = (raw: string) => {
+      const noScheme = raw.trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').trim()
+      if (!noScheme) return ''
+      if (/^\d{1,3}(?:\.\d{1,3}){3}\/\d{1,2}$/.test(noScheme)) return noScheme
+      return (noScheme.split('/')[0] ?? '').trim()
+    }
+    const parsedGuardRules = domainGuardRulesText
+      .split(/[\r\n,，]+/)
+      .map(cleanRuleToken)
+      .filter(Boolean)
+    if (domainGuardMode === 'strictWhitelist' && parsedGuardRules.length === 0) {
+      setLineModalTab('security')
+      onNotify(
+        'error',
+        bi(
+          '开启「严格白名单」模式时，请至少填写 1 条有效域名或 IPv4 网段',
+          'Strict Whitelist mode requires at least 1 valid domain or IPv4 CIDR rule',
         ),
       )
       return
@@ -748,6 +972,28 @@ export function LinesPoolView({
       return Number.isFinite(n) && n >= 0 ? n : null
     })()
 
+    let resolvedStickyTemplate = stickyTemplate.trim()
+    if (stickyEnabled && !resolvedStickyTemplate) {
+      const det = username.trim() ? await detectStickyTemplate(username.trim()) : null
+      if (det?.templateUsername) {
+        resolvedStickyTemplate = det.templateUsername
+        setStickyTemplate(det.templateUsername)
+      } else {
+        setLineModalTab('automation')
+        onNotify(
+          'error',
+          bi(
+            '已勾选「启用动态粘性会话淘金模板」，请填写含 {session} 占位符的用户名模板（或点击从用户名自动识别）',
+            'Sticky session enabled — please enter a {session} username template or click Auto-Detect',
+          ),
+        )
+        return
+      }
+    }
+    const stickyTemplateUnchanged =
+      Boolean(resolvedStickyTemplate) &&
+      resolvedStickyTemplate === (editingLine?.stickySession?.templateUsername ?? '').trim()
+
     const parsedLocal = standby ? 0 : Number(localPort)
     const payload: FixedLineConfig = {
       id: editingLine?.id ?? '',
@@ -763,13 +1009,27 @@ export function LinesPoolView({
       enabled,
       chainMode,
       jump:
-        chainMode === 'jumpChain'
+        chainMode === 'jumpChain' && jumpKind === 'proxy'
           ? {
               protocol: jumpProto,
               host: jumpHost.trim(),
               port: Number(jumpPort),
               username: jumpUser.trim() || null,
               password: jumpPass.trim() || null,
+            }
+          : null,
+      sshJump:
+        chainMode === 'jumpChain' && jumpKind === 'ssh'
+          ? {
+              host: sshHost.trim(),
+              port: Number(sshPort) || 22,
+              username: sshUser.trim() || 'root',
+              authMethod: sshAuthMethod,
+              secret: sshSecret,
+              keyPath: sshSecret.trim() ? null : (editingLine?.sshJump?.keyPath ?? null),
+              keyPassphrase: sshPassphrase.trim() || null,
+              viaLocalProxy: sshViaLocalProxy,
+              expectedHostFingerprint: sshExpectedFp,
             }
           : null,
       exit: {
@@ -812,6 +1072,27 @@ export function LinesPoolView({
         rules: parsedGuardRules,
         blockHeavyUpdates: domainGuardBlockHeavy,
       },
+      stickySession: resolvedStickyTemplate
+        ? {
+            enabled: stickyEnabled,
+            templateUsername: resolvedStickyTemplate,
+            ttlMins: Math.max(5, Math.min(1440, Math.round(Number(stickyTtlMins) || 30))),
+            targetMinGrade: stickyMinGrade || 'A',
+            maxRollAttempts: Math.max(1, Math.min(8, Math.round(Number(stickyMaxAttempts) || 6))),
+            currentSessionId: stickyTemplateUnchanged
+              ? (editingLine?.stickySession?.currentSessionId ?? null)
+              : null,
+            startedAt: stickyTemplateUnchanged
+              ? (editingLine?.stickySession?.startedAt ?? null)
+              : null,
+          }
+        : null,
+      autoFailoverStandby: standby ? false : autoFailoverStandby,
+      failoverConsecutiveThreshold: Math.max(
+        2,
+        Math.min(10, Math.round(Number(failoverThreshold) || 3)),
+      ),
+      createdAt: editingLine?.createdAt ?? null,
       note: note.trim(),
     }
     try {
@@ -1083,13 +1364,24 @@ export function LinesPoolView({
               <input
                 className="input mono"
                 value={adhocInput}
-                onChange={(e) => setAdhocInput(e.target.value)}
-                placeholder="socks5://user:pass@203.0.113.18:12321 或 ip:port:user:pass"
+                onChange={(e) => {
+                  setAdhocInput(e.target.value)
+                  if (adhocReport) setAdhocReport(null)
+                  if (adhocSites) setAdhocSites(undefined)
+                }}
+                placeholder={bi(
+                  'socks5://user:pass@203.0.113.18:12321 或 ip:port:user:pass',
+                  'socks5://user:pass@203.0.113.18:12321 or ip:port:user:pass',
+                )}
               />
               <select
                 className="select"
                 value={adhocChainMode}
-                onChange={(e) => setAdhocChainMode(e.target.value as ChainMode)}
+                onChange={(e) => {
+                  setAdhocChainMode(e.target.value as ChainMode)
+                  if (adhocReport) setAdhocReport(null)
+                  if (adhocSites) setAdhocSites(undefined)
+                }}
               >
                 <option value="upstreamChain">{bi('经由本机上游两跳测试', 'Test via Local Upstream')}</option>
                 <option value="direct">{bi('直连代理测试', 'Test Direct')}</option>
@@ -1204,7 +1496,9 @@ export function LinesPoolView({
                     />
                   </>
                 ) : (
-                  <div className="pill pill-error">{adhocReport.error ?? bi('代理不可达', 'Unreachable')}</div>
+                  <div className="pill pill-error">
+                    {maskDiagFreeText(adhocReport.error, masked) || bi('代理不可达', 'Unreachable')}
+                  </div>
                 )}
               </div>
             )}
@@ -1399,9 +1693,10 @@ export function LinesPoolView({
                             title={bi('复制本地混合端口地址', 'Copy local mixed port')}
                             onClick={(e) => {
                               e.stopPropagation()
+                              const portShown = masked ? '••••' : String(line.localPort)
                               onCopyText(
                                 `http://127.0.0.1:${line.localPort}`,
-                                bi(`已复制本地端口 127.0.0.1:${line.localPort}`, `Copied 127.0.0.1:${line.localPort}`),
+                                bi(`已复制本地端口 127.0.0.1:${portShown}`, `Copied 127.0.0.1:${portShown}`),
                               )
                             }}
                           >
@@ -1535,7 +1830,9 @@ export function LinesPoolView({
                               ? bi('排查中…', 'Diagnosing…')
                               : bi('一键查原因', 'Why Failed?')}
                           </button>
-                          <span className="muted" style={{ fontSize: 11.5 }}>{probe.error}</span>
+                          <span className="muted" style={{ fontSize: 11.5 }}>
+                            {maskDiagFreeText(probe.error, masked)}
+                          </span>
                         </div>
                       ) : (
                         <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
@@ -1545,7 +1842,7 @@ export function LinesPoolView({
                           {isDup ? (
                             <span className="pill pill-error">{bi('出口重复', 'Duplicate')}</span>
                           ) : isSameSubnet ? (
-                            <span className="pill pill-warn" title={sub24 ?? undefined}>
+                            <span className="pill pill-warn" title={masked ? undefined : sub24 ?? undefined}>
                               {bi('同 /24 段', 'Same /24')}
                             </span>
                           ) : (
@@ -1647,7 +1944,15 @@ export function LinesPoolView({
           {expandedLine && (() => {
             const isExpandedStandby = Boolean(expandedLine.standby || expandedLine.localPort <= 0)
             return (
-            <section className="gh-box" style={{ position: 'sticky', top: 0 }}>
+            <section
+              className="gh-box"
+              style={{
+                position: 'sticky',
+                top: 0,
+                maxHeight: 'calc(100vh - 88px)',
+                overflowY: 'auto',
+              }}
+            >
               <div className="gh-box-header">
                 <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0, flexWrap: 'wrap' }}>
                   <h3 className="gh-box-title" style={{ minWidth: 0 }}>
@@ -1671,25 +1976,35 @@ export function LinesPoolView({
                     </span>
                   )}
                 </div>
-                {isExpandedStandby ? (
+                <div className="row-actions-nowrap" style={{ gap: 6 }}>
+                  {isExpandedStandby ? (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => openEditModal(expandedLine)}
+                    >
+                      <Pencil size={12} />
+                      {bi('编辑热备', 'Edit Standby')}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => openSwapModal(expandedLine)}
+                    >
+                      <ArrowLeftRight size={12} />
+                      {bi('保端口换 IP', 'Swap IP')}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn btn-sm"
-                    onClick={() => openEditModal(expandedLine)}
+                    onClick={(e) => openLineMenu(e, expandedLine.id)}
                   >
-                    <Pencil size={12} />
-                    {bi('编辑热备', 'Edit Standby')}
+                    {bi('更多', 'More')}
+                    <ChevronDown size={11} />
                   </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => openSwapModal(expandedLine)}
-                  >
-                    <ArrowLeftRight size={12} />
-                    {bi('保端口换 IP', 'Swap IP')}
-                  </button>
-                )}
+                </div>
               </div>
 
               {expandedLine.quotaPaused && (
@@ -1726,27 +2041,45 @@ export function LinesPoolView({
               <div
                 className="gh-underline-tabs"
                 role="tablist"
-                style={{ padding: '0 14px', background: 'var(--gh-subtle)' }}
+                style={{
+                  padding: '0 10px',
+                  background: 'var(--gh-subtle)',
+                  flexWrap: 'nowrap',
+                  overflowX: 'auto',
+                  gap: 2,
+                }}
               >
                 <button
                   type="button"
                   role="tab"
                   aria-selected={detailTab === 'purity'}
                   className={`gh-underline-tab ${detailTab === 'purity' ? 'active' : ''}`}
+                  style={{ padding: '8px 7px', fontSize: 12, whiteSpace: 'nowrap', flexShrink: 0 }}
                   onClick={() => setDetailTab('purity')}
                 >
-                  {bi('纯净度与举证', 'Purity & Evidence')}
+                  {bi('纯净与口碑', 'Purity & Radar')}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={detailTab === 'diag'}
+                  className={`gh-underline-tab ${detailTab === 'diag' ? 'active' : ''}`}
+                  style={{ padding: '8px 7px', fontSize: 12, whiteSpace: 'nowrap', flexShrink: 0 }}
+                  onClick={() => setDetailTab('diag')}
+                >
+                  {bi('测速与诊断', 'Speed & Diag')}
                 </button>
                 <button
                   type="button"
                   role="tab"
                   aria-selected={detailTab === 'health'}
                   className={`gh-underline-tab ${detailTab === 'health' ? 'active' : ''}`}
+                  style={{ padding: '8px 7px', fontSize: 12, whiteSpace: 'nowrap', flexShrink: 0 }}
                   onClick={() => setDetailTab('health')}
                 >
-                  <span>{bi('7×24 稳定性', '7×24 Uptime')}</span>
+                  <span>{bi('稳定与容灾', 'Uptime & Sticky')}</span>
                   {expandedUptime24h != null && (
-                    <span className="gh-counter">{expandedUptime24h.toFixed(1)}%</span>
+                    <span className="gh-counter">{expandedUptime24h.toFixed(0)}%</span>
                   )}
                 </button>
                 <button
@@ -1754,9 +2087,10 @@ export function LinesPoolView({
                   role="tab"
                   aria-selected={detailTab === 'connect'}
                   className={`gh-underline-tab ${detailTab === 'connect' ? 'active' : ''}`}
+                  style={{ padding: '8px 7px', fontSize: 12, whiteSpace: 'nowrap', flexShrink: 0 }}
                   onClick={() => setDetailTab('connect')}
                 >
-                  {bi('连接与手机共享', 'Connect & LAN')}
+                  {bi('连接与共享', 'Connect & LAN')}
                 </button>
               </div>
 
@@ -1771,9 +2105,113 @@ export function LinesPoolView({
                         )}
                       </div>
                     )}
+                    {!isExpandedStandby && expandedProbe?.asn && (() => {
+                      const asn = expandedProbe.asn
+                      const rep = asnRadarByAsn[asn]
+                      return (
+                        <div
+                          style={{
+                            border: '1px solid var(--gh-border-muted)',
+                            borderRadius: 9,
+                            padding: '8px 11px',
+                            marginBottom: 10,
+                            background: 'var(--gh-subtle)',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                            flexWrap: 'wrap',
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap', fontSize: 12 }}>
+                            <Radar size={13} color="var(--gh-accent)" />
+                            <strong>{bi('全网 ASN 实测口碑雷达', 'Global ASN Radar')}</strong>
+                            <span className="pill mono">{asn}</span>
+                            {rep?.status === 'ok' ? (
+                              <>
+                                <span
+                                  className={`pill mono ${
+                                    rep.riskLevel === 'avoid'
+                                      ? 'pill-error'
+                                      : rep.riskLevel === 'caution'
+                                        ? 'pill-warn'
+                                        : 'pill-ok'
+                                  }`}
+                                >
+                                  {bi(`A级率 ${rep.aGradePct ?? '-'}%`, `A-grade ${rep.aGradePct ?? '-'}%`)}
+                                </span>
+                                {rep.claudePassPct != null && (
+                                  <span className="pill mono">
+                                    Claude {rep.claudePassPct}%
+                                  </span>
+                                )}
+                                <span className="muted" style={{ fontSize: 11 }}>
+                                  {bi(`${rep.samples} 样本`, `${rep.samples} samples`)}
+                                </span>
+                              </>
+                            ) : rep?.status === 'insufficient_samples' ? (
+                              <span className="muted" style={{ fontSize: 11.5 }}>
+                                {bi(`当前 ${rep.samples} 条样本（<10 不出负面预警）`, `${rep.samples} samples (<10 threshold)`)}
+                              </span>
+                            ) : (
+                              <span className="muted" style={{ fontSize: 11.5 }}>
+                                {bi('点击查询近 30 天匿名实测通过率', 'Query 30d anonymous pass rate')}
+                              </span>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={asnRadarBusy === asn}
+                            onClick={() => {
+                              setAsnRadarBusy(asn)
+                              void queryAsnRadar(asn)
+                                .then((nextRep) => {
+                                  setAsnRadarByAsn((prev) => ({ ...prev, [asn]: nextRep }))
+                                  if (nextRep.status === 'insufficient_samples') {
+                                    onNotify(
+                                      'ok',
+                                      bi(
+                                        `${nextRep.asn} 当前全网样本 ${nextRep.samples} 条（不足 10 条门槛，暂不出负面预警）`,
+                                        `${nextRep.asn}: ${nextRep.samples} samples (<10 threshold)`,
+                                      ),
+                                    )
+                                  } else if (nextRep.warning) {
+                                    onNotify(
+                                      'error',
+                                      bi(
+                                        nextRep.warning,
+                                        `⚠️ Global radar warning (${nextRep.asn}, ${nextRep.samples} samples): dual-ISP ${nextRep.dualIspPct ?? '-'}%, A-grade ${nextRep.aGradePct ?? '-'}%`,
+                                      ),
+                                    )
+                                  } else if (nextRep.status === 'ok') {
+                                    onNotify(
+                                      'ok',
+                                      bi(
+                                        `${nextRep.asn} 全网雷达（样本 ${nextRep.samples}）：A/A+ 率 ${nextRep.aGradePct ?? '-'}% · Claude 直通 ${nextRep.claudePassPct ?? '-'}%`,
+                                        `${nextRep.asn} radar (${nextRep.samples} samples): A-grade ${nextRep.aGradePct ?? '-'}%, Claude ${nextRep.claudePassPct ?? '-'}%`,
+                                      ),
+                                    )
+                                  } else {
+                                    onNotify('error', bi('暂时无法连接全网 ASN 雷达服务', 'ASN radar temporarily unreachable'))
+                                  }
+                                })
+                                .catch((err) => {
+                                  onNotify('error', maskFreeTextIpsAndPorts(String(err), masked))
+                                })
+                                .finally(() => setAsnRadarBusy(null))
+                            }}
+                          >
+                            <Radar size={11} />
+                            {asnRadarBusy === asn ? bi('查询中…', 'Querying…') : bi('刷新口碑', 'Check Radar')}
+                          </button>
+                        </div>
+                      )
+                    })()}
                     {expandedProbe && expandedProbe.ok ? (
                       <PurityScorecard
                         report={expandedProbe}
+                        lineId={isExpandedStandby ? undefined : expandedLine.id}
                         lineName={expandedLine.name}
                         providerName={expandedLine.providerName}
                         healthSummary={state.healthSummaries?.[expandedLine.id]}
@@ -1815,62 +2253,353 @@ export function LinesPoolView({
                   </>
                 )}
 
-                {detailTab === 'health' &&
-                  (state.healthSummaries?.[expandedLine.id] ? (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                      <div className="muted" style={{ fontSize: 12 }}>
+                {detailTab === 'diag' && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                    <div
+                      style={{
+                        border: '1px solid var(--gh-border-muted)',
+                        borderRadius: 10,
+                        padding: 13,
+                        background: 'var(--gh-subtle)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                        <strong style={{ fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <Stethoscope size={14} color="var(--gh-accent)" />
+                          {bi('4 段逐跳链路排障医生（定位连不通的真实卡点）', '4-Stage Hop-by-Hop Chain Doctor')}
+                        </strong>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          disabled={doctorBusyId === expandedLine.id}
+                          onClick={() => void handleRunDoctor(expandedLine.id)}
+                        >
+                          <Stethoscope size={12} />
+                          {doctorBusyId === expandedLine.id
+                            ? bi('诊断中…', 'Diagnosing…')
+                            : bi('开始逐跳诊断', 'Run Chain Doctor')}
+                        </button>
+                      </div>
+                      <div className="muted" style={{ fontSize: 12, lineHeight: 1.5 }}>
                         {bi(
-                          '电脑关机 / 休眠空窗已自动标为未观测，不计入故障时长。',
-                          'Sleep/offline gaps are automatically excluded from outage duration.',
+                          '逐一实测「本地端口 → 前置上网通道 → 跳板 VPS / OpenSSH 桥 → 静态住宅出口」，自动判断是本地上游失效、跳板不通还是住宅账密过期，并提供跨模式一键救援建议。',
+                          'Probes Local Port -> Upstream -> Jump VPS / OpenSSH Bridge -> Residential Exit to isolate the exact failing hop.',
                         )}
                       </div>
-                      <div style={{ overflowX: 'auto', border: '1px solid var(--gh-border-muted)', borderRadius: 9 }}>
-                        <table className="table table-compact">
-                          <thead>
-                            <tr>
-                              <th>{bi('窗口', 'Window')}</th>
-                              <th>{bi('在线率', 'Uptime')}</th>
-                              <th>{bi('延迟', 'Lat')}</th>
-                              <th>{bi('故障', 'Inc')}</th>
-                              <th>{bi('漂移', 'Drift')}</th>
-                              <th>{bi('样本', 'N')}</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {(
-                              [
-                                [bi('24h', '24h'), state.healthSummaries[expandedLine.id].h24],
-                                [bi('7 天', '7d'), state.healthSummaries[expandedLine.id].d7],
-                                [bi('30 天', '30d'), state.healthSummaries[expandedLine.id].d30],
-                              ] as const
-                            ).map(([label, m]) => (
-                              <tr key={label}>
-                                <td>
-                                  <strong>{label}</strong>
-                                </td>
-                                <td>
-                                  <span
-                                    className={`pill mono ${
-                                      (m.uptimePct ?? 0) >= 99
-                                        ? 'pill-ok'
-                                        : (m.uptimePct ?? 0) >= 95
-                                          ? 'pill-warn'
-                                          : 'pill-error'
-                                    }`}
-                                  >
-                                    {m.uptimePct != null ? `${m.uptimePct.toFixed(1)}%` : '—'}
-                                  </span>
-                                </td>
-                                <td className="mono">{m.avgLatencyMs != null ? `${m.avgLatencyMs}ms` : '—'}</td>
-                                <td className="mono">{m.incidentCount}</td>
-                                <td className="mono">{m.driftCount}</td>
-                                <td className="muted mono">{m.sampleCount}</td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
+                    </div>
+
+                    <div
+                      style={{
+                        border: '1px solid var(--gh-border-muted)',
+                        borderRadius: 10,
+                        padding: 13,
+                        background: 'var(--gh-subtle)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                        <strong style={{ fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <Gauge size={14} color="var(--gh-accent)" />
+                          {bi('分段延迟瀑布 & 30s AI 流式长连接 (SSE) 压测', 'Hop Waterfall & 30s AI SSE Keep-Alive Test')}
+                        </strong>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={isExpandedStandby}
+                          onClick={() => setBenchmarkTarget(expandedLine)}
+                        >
+                          <Gauge size={12} />
+                          {bi('打开压测台', 'Open Benchmark')}
+                        </button>
+                      </div>
+                      <div className="muted" style={{ fontSize: 12, lineHeight: 1.5 }}>
+                        {isExpandedStandby
+                          ? bi(
+                              '热备池专线当前未监听本地端口，顶替上线后可执行延迟瀑布与 SSE 压测。',
+                              'Standby lines have no active local port; promote first to run SSE benchmarks.',
+                            )
+                          : bi(
+                              '以极低消耗（<30 KB）拆解上游/跳板/住宅/目标站首包延迟（P50/P95/Jitter），并实测 30 秒 SSE 流式保活，提前识别廉价住宅 NAT 静默断流。',
+                              'Breaks down per-hop latency (P50/P95/Jitter) and runs a <30 KB SSE keep-alive stream to catch silent residential NAT drops.',
+                            )}
                       </div>
                     </div>
+                  </div>
+                )}
+
+                {detailTab === 'health' && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                    {/* Sticky Session Countdown & Auto-Roll Card (shown when sticky-enabled or sticky pattern detected) */}
+                    {!isExpandedStandby &&
+                      (expandedLine.stickySession?.enabled ||
+                        /-session-|_session-|-sid-|-sessid-|\{session\}/i.test(
+                          expandedLine.exit.username ?? '',
+                        )) && (() => {
+                        const cd = state.stickyCountdowns?.find((c) => c.lineId === expandedLine.id)
+                        const minsLeft = cd ? Math.max(0, Math.ceil(cd.remainingSecs / 60)) : null
+                        return (
+                          <div
+                            style={{
+                              border: `1px solid ${cd?.expired ? 'var(--gh-danger-border)' : 'var(--gh-border-muted)'}`,
+                              borderRadius: 9,
+                              padding: '9px 11px',
+                              background: cd?.expired ? 'var(--gh-danger-bg)' : 'var(--gh-subtle)',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 8,
+                              flexWrap: 'wrap',
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap', fontSize: 12 }}>
+                              <Dices size={14} color="var(--gh-accent)" />
+                              <strong>{bi('动态粘性住宅会话淘金', 'Sticky Session Auto-Roll')}</strong>
+                              {cd?.expired ? (
+                                <span className="pill pill-error">{bi('会话已到期', 'Expired')}</span>
+                              ) : minsLeft !== null ? (
+                                <span className={`pill mono ${cd?.expiringSoon ? 'pill-warn' : 'pill-ok'}`}>
+                                  {bi(`剩余约 ${minsLeft} 分钟`, `~${minsLeft}m left`)}
+                                </span>
+                              ) : (
+                                <span className="muted" style={{ fontSize: 11.5 }}>
+                                  {bi('支持自动抽检 A/A+ 且零 /24 碰撞出口', 'Auto-roll until A/A+ & zero /24 clash')}
+                                </span>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              className={`btn btn-sm ${cd?.expired ? 'btn-danger' : 'btn-primary'}`}
+                              onClick={() => setStickyRollTarget(expandedLine)}
+                            >
+                              <Dices size={12} />
+                              {bi('一键粘性淘金', 'Roll Sticky')}
+                            </button>
+                          </div>
+                        )
+                      })()}
+
+                    {!isExpandedStandby && (
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                          padding: '7px 11px',
+                          borderRadius: 8,
+                          border: '1px solid var(--gh-border-muted)',
+                          background: 'var(--gh-subtle)',
+                          fontSize: 11.5,
+                        }}
+                      >
+                        <span>
+                          <strong>{bi('热备自动容灾：', 'Standby Auto-Failover: ')}</strong>
+                          {expandedLine.autoFailoverStandby ? (
+                            <span className="pill pill-ok" style={{ marginLeft: 4 }}>
+                              {bi(
+                                `已开启（连续失败 ${expandedLine.failoverConsecutiveThreshold ?? 3} 次触发）`,
+                                `Enabled (${expandedLine.failoverConsecutiveThreshold ?? 3} failures)`,
+                              )}
+                            </span>
+                          ) : (
+                            <span className="muted">{bi('未开启（手动保端口换 IP）', 'Off (manual swap)')}</span>
+                          )}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          onClick={() => {
+                            openEditModal(expandedLine)
+                            setLineModalTab('automation')
+                          }}
+                        >
+                          {bi('配置自动化 →', 'Configure →')}
+                        </button>
+                      </div>
+                    )}
+
+                    {state.healthSummaries?.[expandedLine.id] ? (
+                    (() => {
+                      const summary = state.healthSummaries[expandedLine.id]
+                      const recent = (summary.recentSlots ?? []).slice(-36)
+                      const paddedSlots = [
+                        ...Array.from({ length: Math.max(0, 36 - recent.length) }, () => null),
+                        ...recent,
+                      ]
+                      return (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 8,
+                              flexWrap: 'wrap',
+                            }}
+                          >
+                            <div className="muted" style={{ fontSize: 12 }}>
+                              {bi(
+                                '电脑关机 / 休眠空窗已自动标为未观测，不计入故障时长。',
+                                'Sleep/offline gaps are automatically excluded from outage duration.',
+                              )}
+                            </div>
+                            {onClearHealthHistory && summary.d30.sampleCount > 0 && (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                disabled={busy !== null}
+                                onClick={() => void onClearHealthHistory(expandedLine.id)}
+                              >
+                                <Trash2 size={11} />
+                                {bi('清空样本', 'Clear History')}
+                              </button>
+                            )}
+                          </div>
+
+                          {/* 36-Slot Heartbeat Status Timeline Bar */}
+                          <div
+                            style={{
+                              border: '1px solid var(--gh-border-muted)',
+                              borderRadius: 9,
+                              padding: '9px 11px',
+                              background: 'var(--gh-subtle)',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 6,
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                fontSize: 11.5,
+                              }}
+                            >
+                              <strong>
+                                {bi('近期连续巡检心跳轴（最近 36 次采样）', 'Recent Heartbeat Timeline (Last 36 Samples)')}
+                              </strong>
+                              <span className="mono muted" style={{ fontSize: 11 }}>
+                                {summary.d30.longestOutageSecs > 0
+                                  ? bi(
+                                      `30d 最长中断 ${Math.max(1, Math.round(summary.d30.longestOutageSecs / 60))}m`,
+                                      `Max outage ${Math.max(1, Math.round(summary.d30.longestOutageSecs / 60))}m`,
+                                    )
+                                  : bi('零连续中断', '0 outages')}
+                              </span>
+                            </div>
+                            <div
+                              style={{
+                                display: 'grid',
+                                gridTemplateColumns: 'repeat(36, minmax(0, 1fr))',
+                                gap: 3,
+                                height: 22,
+                                alignItems: 'stretch',
+                              }}
+                            >
+                              {paddedSlots.map((slot, idx) => {
+                                const bg = !slot
+                                  ? 'var(--gh-border)'
+                                  : slot.status === 'ok'
+                                    ? 'var(--gh-success-fg)'
+                                    : slot.status === 'drifted'
+                                      ? 'var(--gh-warn-fg)'
+                                      : 'var(--gh-danger-fg)'
+                                const tip = !slot
+                                  ? bi('未观测槽位', 'Unobserved slot')
+                                  : `${new Date(slot.ts).toLocaleString()} · ${
+                                      slot.status === 'ok'
+                                        ? bi('健康在线', 'Healthy')
+                                        : slot.status === 'drifted'
+                                          ? bi('出口漂移拦截', 'Drift Blocked')
+                                          : bi('探测中断', 'Unreachable')
+                                    }${slot.latencyMs != null ? ` · ${slot.latencyMs}ms` : ''}`
+                                return (
+                                  <span
+                                    key={idx}
+                                    title={tip}
+                                    style={{
+                                      borderRadius: 3,
+                                      background: bg,
+                                      opacity: slot ? 0.92 : 0.45,
+                                    }}
+                                  />
+                                )
+                              })}
+                            </div>
+                            <div
+                              className="muted"
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                fontSize: 10.5,
+                              }}
+                            >
+                              <span>{bi('← 较早样本', '← Older')}</span>
+                              <span>
+                                {summary.lastSampleAt
+                                  ? `${bi('最新采样', 'Latest')}: ${new Date(summary.lastSampleAt).toLocaleTimeString()}`
+                                  : bi('等待采样', 'Pending')}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div style={{ overflowX: 'auto', border: '1px solid var(--gh-border-muted)', borderRadius: 9 }}>
+                            <table className="table table-compact">
+                              <thead>
+                                <tr>
+                                  <th>{bi('窗口', 'Window')}</th>
+                                  <th>{bi('在线率', 'Uptime')}</th>
+                                  <th>{bi('延迟', 'Lat')}</th>
+                                  <th>{bi('故障', 'Inc')}</th>
+                                  <th>{bi('漂移', 'Drift')}</th>
+                                  <th>{bi('样本', 'N')}</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {(
+                                  [
+                                    [bi('24h', '24h'), summary.h24],
+                                    [bi('7 天', '7d'), summary.d7],
+                                    [bi('30 天', '30d'), summary.d30],
+                                  ] as const
+                                ).map(([label, m]) => (
+                                  <tr key={label}>
+                                    <td>
+                                      <strong>{label}</strong>
+                                    </td>
+                                    <td>
+                                      <span
+                                        className={`pill mono ${
+                                          m.uptimePct == null
+                                            ? ''
+                                            : m.uptimePct >= 99
+                                              ? 'pill-ok'
+                                              : m.uptimePct >= 95
+                                                ? 'pill-warn'
+                                                : 'pill-error'
+                                        }`}
+                                      >
+                                        {m.uptimePct != null ? `${m.uptimePct.toFixed(1)}%` : '—'}
+                                      </span>
+                                    </td>
+                                    <td className="mono">{m.avgLatencyMs != null ? `${m.avgLatencyMs}ms` : '—'}</td>
+                                    <td className="mono">{m.incidentCount}</td>
+                                    <td className="mono">{m.driftCount}</td>
+                                    <td className="muted mono">{m.sampleCount}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      )
+                    })()
                   ) : (
                     <div className="empty-state">
                       {bi(
@@ -1878,7 +2607,9 @@ export function LinesPoolView({
                         'No health samples recorded yet.',
                       )}
                     </div>
-                  ))}
+                    )}
+                  </div>
+                )}
 
                 {detailTab === 'connect' &&
                   (isExpandedStandby ? (
@@ -1941,7 +2672,10 @@ export function LinesPoolView({
                           onClick={() =>
                             onCopyText(
                               `http://127.0.0.1:${expandedLine.localPort}`,
-                              bi(`已复制本地 HTTP 通道 127.0.0.1:${expandedLine.localPort}`, 'Copied local HTTP channel'),
+                              bi(
+                                `已复制本地 HTTP 通道 127.0.0.1:${masked ? '••••' : expandedLine.localPort}`,
+                                'Copied local HTTP channel',
+                              ),
                             )
                           }
                         >
@@ -1954,7 +2688,10 @@ export function LinesPoolView({
                           onClick={() =>
                             onCopyText(
                               `socks5://127.0.0.1:${expandedLine.localPort}`,
-                              bi(`已复制本地 SOCKS5 通道 127.0.0.1:${expandedLine.localPort}`, 'Copied local SOCKS5 channel'),
+                              bi(
+                                `已复制本地 SOCKS5 通道 127.0.0.1:${masked ? '••••' : expandedLine.localPort}`,
+                                'Copied local SOCKS5 channel',
+                              ),
                             )
                           }
                         >
@@ -1986,8 +2723,8 @@ export function LinesPoolView({
                       <div className="muted" style={{ fontSize: 12 }}>
                         {expandedLine.lanShare
                           ? bi(
-                              `同 Wi-Fi 下手机/iPad 可连接 ${state.lanIp || '192.168.x.x'}:${masked ? '••••' : expandedLine.localPort}（账号 ${expandedLine.lanUsername ?? 'anchor'}）。`,
-                              `Phones on Wi-Fi can connect to ${state.lanIp || '192.168.x.x'}:${masked ? '••••' : expandedLine.localPort}.`,
+                              `同 Wi-Fi 下手机/iPad 可连接 ${maskIpDisplay(state.lanIp || '192.168.x.x', masked)}:${masked ? '••••' : expandedLine.localPort}（账号 ${expandedLine.lanUsername ?? 'anchor'}）。`,
+                              `Phones on Wi-Fi can connect to ${maskIpDisplay(state.lanIp || '192.168.x.x', masked)}:${masked ? '••••' : expandedLine.localPort}.`,
                             )
                           : bi(
                               '开启后手机（iPhone / Android）或副机可经由同 Wi-Fi 账密认证共用此固定 IP。',
@@ -2011,6 +2748,48 @@ export function LinesPoolView({
                         </button>
                       </div>
                     </div>
+
+                    <div
+                      style={{
+                        border: '1px solid var(--gh-border-muted)',
+                        borderRadius: 10,
+                        padding: '10px 13px',
+                        background: 'var(--gh-subtle)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        flexWrap: 'wrap',
+                        fontSize: 12,
+                      }}
+                    >
+                      <div>
+                        <strong>{bi('专线域名防火墙：', 'Per-Line Domain Guard: ')}</strong>
+                        <span className="muted">
+                          {expandedLine.domainGuard?.mode === 'strictWhitelist'
+                            ? bi(
+                                `严格白名单 (${expandedLine.domainGuard.rules.length} 条)`,
+                                `Strict Whitelist (${expandedLine.domainGuard.rules.length})`,
+                              )
+                            : expandedLine.domainGuard?.mode === 'blacklist'
+                              ? bi(
+                                  `黑名单防串号 (${expandedLine.domainGuard.rules.length} 条)`,
+                                  `Blacklist (${expandedLine.domainGuard.rules.length})`,
+                                )
+                              : bi('未开启（全部放行）', 'Off (Allow All)')}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => {
+                          openEditModal(expandedLine)
+                          setLineModalTab('security')
+                        }}
+                      >
+                        {bi('配置防火墙 →', 'Configure →')}
+                      </button>
+                    </div>
                   </div>
                   ))}
               </div>
@@ -2020,20 +2799,66 @@ export function LinesPoolView({
         </div>
       )}
 
-      {/* Add / Edit Line Modal (Simple Paste First + 3 Plain Connection Cards + Collapsible Advanced) */}
+      {/* Add / Edit Line Modal (Clean 4-Tab Architecture: Basic & Chain | Security | Quota & Billing | Automation) */}
       {lineModalOpen && (
         <div className="modal-backdrop" onClick={() => setLineModalOpen(false)}>
           <div
             className="modal"
-            style={{ width: 'min(640px, 94vw)', maxHeight: '88vh', overflowY: 'auto' }}
+            style={{ width: 'min(660px, 94vw)', maxHeight: '88vh', overflowY: 'auto' }}
             onClick={(e) => e.stopPropagation()}
           >
-            <h3 style={{ margin: 0 }}>
-              {editingLine
-                ? bi(`编辑固定专线 · ${editingLine.name}`, `Edit Fixed Line · ${editingLine.name}`)
-                : bi('添加固定住宅 IP（粘贴即用）', 'Add Fixed Residential IP')}
-            </h3>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+              <h3 style={{ margin: 0 }}>
+                {editingLine
+                  ? bi(`编辑固定专线 · ${editingLine.name}`, `Edit Fixed Line · ${editingLine.name}`)
+                  : bi('添加固定住宅 IP（粘贴即用）', 'Add Fixed Residential IP')}
+              </h3>
+              <button type="button" className="btn btn-sm btn-ghost" onClick={() => setLineModalOpen(false)}>
+                <X size={14} />
+              </button>
+            </div>
 
+            <div className="gh-underline-tabs" role="tablist" style={{ marginTop: -4 }}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={lineModalTab === 'basic'}
+                className={`gh-underline-tab ${lineModalTab === 'basic' ? 'active' : ''}`}
+                onClick={() => setLineModalTab('basic')}
+              >
+                {bi('基础与链路', 'Basic & Chain')}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={lineModalTab === 'security'}
+                className={`gh-underline-tab ${lineModalTab === 'security' ? 'active' : ''}`}
+                onClick={() => setLineModalTab('security')}
+              >
+                {bi('安全与防火墙', 'Security & Guard')}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={lineModalTab === 'billing'}
+                className={`gh-underline-tab ${lineModalTab === 'billing' ? 'active' : ''}`}
+                onClick={() => setLineModalTab('billing')}
+              >
+                {bi('限额与账单', 'Quota & Billing')}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={lineModalTab === 'automation'}
+                className={`gh-underline-tab ${lineModalTab === 'automation' ? 'active' : ''}`}
+                onClick={() => setLineModalTab('automation')}
+              >
+                {bi('自动化（粘性/容灾）', 'Automation')}
+              </button>
+            </div>
+
+            {lineModalTab === 'basic' && (
+              <>
             <div className="field">
               <label>
                 {editingLine
@@ -2044,7 +2869,10 @@ export function LinesPoolView({
                 className="input mono"
                 value={quickPaste}
                 onChange={(e) => handleQuickPasteChange(e.target.value)}
-                placeholder="socks5://user:pass@203.0.113.18:12321#美国01 或 ip:port:user:pass"
+                placeholder={bi(
+                  'socks5://user:pass@203.0.113.18:12321#美国01 或 ip:port:user:pass',
+                  'socks5://user:pass@203.0.113.18:12321#US01 or ip:port:user:pass',
+                )}
               />
               {quickPaste.trim() && (
                 <div style={{ marginTop: 4 }}>
@@ -2052,8 +2880,8 @@ export function LinesPoolView({
                     <span className="pill pill-ok">
                       <CheckCircle2 size={11} />
                       {bi(
-                        `已自动识别：${protocol.toUpperCase()} · ${host}:${port} · ${username ? '带账号密码' : '无账密（白名单型）'}`,
-                        `Parsed: ${protocol.toUpperCase()} · ${host}:${port}`,
+                        `已自动识别：${protocol.toUpperCase()} · ${maskIpDisplay(host, masked)}:${masked ? '••••' : port} · ${username ? '带账号密码' : '无账密（白名单型）'}`,
+                        `Parsed: ${protocol.toUpperCase()} · ${maskIpDisplay(host, masked)}:${masked ? '••••' : port}`,
                       )}
                     </span>
                   ) : (
@@ -2097,36 +2925,205 @@ export function LinesPoolView({
                   gap: 10,
                 }}
               >
-                <div style={{ fontWeight: 700, fontSize: 12.5, color: 'var(--accent)' }}>
-                  {bi('固定跳板机配置（Jump VPS · 请先把跳板机公网 IP 加入住宅商家白名单）', 'Jump VPS Proxy (Add Jump IP to Residential Whitelist)')}
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div style={{ fontWeight: 700, fontSize: 12.5, color: 'var(--accent)' }}>
+                    {bi(
+                      '固定跳板机配置（Jump VPS · 请先把跳板机公网 IP 加入住宅商家白名单）',
+                      'Jump VPS Proxy (Add Jump IP to Residential Whitelist)',
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${jumpKind === 'proxy' ? 'btn-primary' : ''}`}
+                      onClick={() => setJumpKind('proxy')}
+                    >
+                      {bi('标准 SOCKS5 / HTTP 跳板', 'SOCKS5 / HTTP Jump')}
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${jumpKind === 'ssh' ? 'btn-primary' : ''}`}
+                      onClick={() => setJumpKind('ssh')}
+                    >
+                      {bi('零安装 OpenSSH 直连三跳', 'Zero-Install OpenSSH Jump')}
+                    </button>
+                    {jumpKind === 'proxy' && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => setVpsDeployOpen(true)}
+                      >
+                        <Terminal size={12} />
+                        {bi('一键部署 GOST', '1-Click Deploy GOST')}
+                      </button>
+                    )}
+                  </div>
                 </div>
-                <div className="field-row">
-                  <div className="field">
-                    <label>{bi('跳板协议', 'Jump Protocol')}</label>
-                    <select className="select" value={jumpProto} onChange={(e) => setJumpProto(e.target.value as ProxyProtocol)}>
-                      <option value="socks5">SOCKS5</option>
-                      <option value="http">HTTP / HTTPS</option>
-                    </select>
+                {jumpKind === 'proxy' ? (
+                  <>
+                    <div className="field-row">
+                      <div className="field">
+                        <label>{bi('跳板协议', 'Jump Protocol')}</label>
+                        <select className="select" value={jumpProto} onChange={(e) => setJumpProto(e.target.value as ProxyProtocol)}>
+                          <option value="socks5">SOCKS5</option>
+                          <option value="http">HTTP / HTTPS</option>
+                        </select>
+                      </div>
+                      <div className="field">
+                        <label>{bi('跳板机地址 (IP/域名)', 'Jump Host')}</label>
+                        <input className="input mono" value={jumpHost} onChange={(e) => setJumpHost(e.target.value)} placeholder="198.51.100.5" />
+                      </div>
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '100px 1fr 1fr', gap: 8 }}>
+                      <div className="field">
+                        <label>{bi('跳板端口', 'Port')}</label>
+                        <input className="input mono" value={jumpPort} onChange={(e) => setJumpPort(e.target.value)} placeholder="1080" />
+                      </div>
+                      <div className="field">
+                        <label>{bi('跳板账号（可选）', 'Jump User')}</label>
+                        <input className="input mono" value={jumpUser} onChange={(e) => setJumpUser(e.target.value)} />
+                      </div>
+                      <div className="field">
+                        <label>{bi('跳板密码（可选）', 'Jump Pass')}</label>
+                        <input className="input mono" type="password" value={jumpPass} onChange={(e) => setJumpPass(e.target.value)} />
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <div style={{ fontSize: 11.5, color: 'var(--gh-fg-muted)' }}>
+                      {bi(
+                        '无需在 Linux VPS 安装任何代理软件，纯 Rust 内存 SSH direct-tcpip 复用隧道直拨静态住宅出口（支持 TOFU 指纹防中间人）。',
+                        'Zero software needed on VPS: pure-Rust in-process SSH direct-tcpip tunnel with TOFU host-key pinning.',
+                      )}
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 90px 110px', gap: 8 }}>
+                      <div className="field">
+                        <label>{bi('VPS 公网 IP / 域名', 'VPS Host')}</label>
+                        <input
+                          className="input mono"
+                          value={sshHost}
+                          onChange={(e) => {
+                            const nextHost = e.target.value
+                            setSshHost(nextHost)
+                            setSshChallenge(null)
+                            if (
+                              editingLine?.sshJump &&
+                              nextHost.trim() === editingLine.sshJump.host &&
+                              (Number(sshPort) || 22) === (editingLine.sshJump.port || 22)
+                            ) {
+                              setSshExpectedFp(editingLine.sshJump.expectedHostFingerprint ?? null)
+                            } else {
+                              setSshExpectedFp(null)
+                            }
+                          }}
+                          placeholder="198.51.100.5"
+                        />
+                      </div>
+                      <div className="field">
+                        <label>{bi('SSH 端口', 'SSH Port')}</label>
+                        <input
+                          className="input mono"
+                          value={sshPort}
+                          onChange={(e) => {
+                            const nextPort = e.target.value
+                            setSshPort(nextPort)
+                            setSshChallenge(null)
+                            if (
+                              editingLine?.sshJump &&
+                              sshHost.trim() === editingLine.sshJump.host &&
+                              (Number(nextPort) || 22) === (editingLine.sshJump.port || 22)
+                            ) {
+                              setSshExpectedFp(editingLine.sshJump.expectedHostFingerprint ?? null)
+                            } else {
+                              setSshExpectedFp(null)
+                            }
+                          }}
+                          placeholder="22"
+                        />
+                      </div>
+                      <div className="field">
+                        <label>{bi('用户名', 'User')}</label>
+                        <input className="input mono" value={sshUser} onChange={(e) => setSshUser(e.target.value)} placeholder="root" />
+                      </div>
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '140px 1fr', gap: 8 }}>
+                      <div className="field">
+                        <label>{bi('认证方式', 'Auth')}</label>
+                        <select
+                          className="select"
+                          value={sshAuthMethod}
+                          onChange={(e) => setSshAuthMethod(e.target.value as SshAuthMethod)}
+                        >
+                          <option value="password">{bi('SSH 密码', 'Password')}</option>
+                          <option value="privateKey">{bi('OpenSSH 私钥', 'Private Key')}</option>
+                        </select>
+                      </div>
+                      <div className="field">
+                        <label>{sshAuthMethod === 'password' ? bi('SSH 密码', 'SSH Password') : bi('OpenSSH 私钥 PEM 内容', 'Private Key PEM')}</label>
+                        {sshAuthMethod === 'password' ? (
+                          <input className="input mono" type="password" value={sshSecret} onChange={(e) => setSshSecret(e.target.value)} />
+                        ) : (
+                          <textarea className="input mono" rows={2} value={sshSecret} onChange={(e) => setSshSecret(e.target.value)} placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" />
+                        )}
+                      </div>
+                    </div>
+                    {sshAuthMethod === 'privateKey' && (
+                      <div className="field">
+                        <label>{bi('私钥口令（无口令可留空）', 'Key Passphrase (Optional)')}</label>
+                        <input className="input mono" type="password" value={sshPassphrase} onChange={(e) => setSshPassphrase(e.target.value)} />
+                      </div>
+                    )}
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
+                        <input type="checkbox" checked={sshViaLocalProxy} onChange={(e) => setSshViaLocalProxy(e.target.checked)} />
+                        {bi('经由本机上游连接 VPS（国内网络推荐）', 'Connect VPS via local upstream')}
+                      </label>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={sshTestBusy || !sshHost.trim() || !hasSshCredential}
+                        onClick={() => void handleTestSshJump()}
+                      >
+                        <ShieldCheck size={12} />
+                        {sshTestBusy ? bi('校验指纹与登录中…', 'Testing SSH…') : bi('测试 SSH 并信任指纹', 'Test & Pin Host Key')}
+                      </button>
+                    </div>
+                    {sshChallenge && (
+                      <div className="gh-callout gh-callout-warn" style={{ fontSize: 12, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        <div>
+                          <strong>
+                            {sshChallenge.mismatch
+                              ? bi('⚠️ SSH 主机密钥变更警告！', '⚠️ SSH Host Key Changed!')
+                              : bi('首次连接需确认 SSH 主机指纹', 'Confirm First-Connect SSH Host Fingerprint')}
+                          </strong>{' '}
+                          <span className="mono">{maskIpDisplay(sshChallenge.host, masked)} ({sshChallenge.alg})</span>
+                        </div>
+                        <div className="mono" style={{ wordBreak: 'break-all', fontSize: 11 }}>
+                          {sshChallenge.fingerprint}
+                        </div>
+                        <div>
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            disabled={sshTestBusy}
+                            onClick={() => void handleTestSshJump(sshChallenge.fingerprint)}
+                          >
+                            {bi('确认信任此指纹并重测', 'Trust Fingerprint & Retry')}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
-                  <div className="field">
-                    <label>{bi('跳板机地址 (IP/域名)', 'Jump Host')}</label>
-                    <input className="input mono" value={jumpHost} onChange={(e) => setJumpHost(e.target.value)} placeholder="198.51.100.5" />
-                  </div>
-                </div>
-                <div style={{ display: 'grid', gridTemplateColumns: '100px 1fr 1fr', gap: 8 }}>
-                  <div className="field">
-                    <label>{bi('跳板端口', 'Port')}</label>
-                    <input className="input mono" value={jumpPort} onChange={(e) => setJumpPort(e.target.value)} placeholder="1080" />
-                  </div>
-                  <div className="field">
-                    <label>{bi('跳板账号（可选）', 'Jump User')}</label>
-                    <input className="input mono" value={jumpUser} onChange={(e) => setJumpUser(e.target.value)} />
-                  </div>
-                  <div className="field">
-                    <label>{bi('跳板密码（可选）', 'Jump Pass')}</label>
-                    <input className="input mono" type="password" value={jumpPass} onChange={(e) => setJumpPass(e.target.value)} />
-                  </div>
-                </div>
+                )}
               </div>
             )}
 
@@ -2145,13 +3142,13 @@ export function LinesPoolView({
               >
                 {showAdvancedFields ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
                 {showAdvancedFields
-                  ? bi('收起分项填写 / 到期提醒与成本', 'Hide separate fields & expiry')
-                  : bi('看不懂整串格式？点此展开逐格填写 IP / 端口 / 账号 / 密码（及到期提醒）', 'Expand separate IP, Port, Username, Password & Expiry fields')}
+                  ? bi('收起逐格手动填写 IP / 端口 / 账密', 'Hide Manual IP / Port / Auth Fields')
+                  : bi('看不懂整串格式？展开逐格填写 IP / 端口 / 账号 / 密码', 'Expand Manual IP / Port / Username / Password Fields')}
               </button>
             </div>
 
             {showAdvancedFields && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 4, borderTop: '1px solid var(--border)' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 6, borderTop: '1px solid var(--border)' }}>
                 {editingLine && (
                   <div className="field-row">
                     <div className="field">
@@ -2186,21 +3183,15 @@ export function LinesPoolView({
                     </select>
                   </div>
                   <div className="field">
-                    <label>{bi('服务商（可选，用于到期账本）', 'Provider (optional)')}</label>
-                    <input className="input" value={providerName} onChange={(e) => setProviderName(e.target.value)} placeholder="IPDeep / Cliproxy" />
-                  </div>
-                </div>
-                <div className="field-row">
-                  <div className="field">
                     <label>{bi('服务器地址 (IP 或域名)', 'Host / IP')}</label>
                     <input className="input mono" value={host} onChange={(e) => setHost(e.target.value)} placeholder="203.0.113.18" />
                   </div>
+                </div>
+                <div className="field-row" style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}>
                   <div className="field">
                     <label>{bi('端口', 'Port')}</label>
                     <input className="input mono" value={port} onChange={(e) => setPort(e.target.value)} placeholder="12321" />
                   </div>
-                </div>
-                <div className="field-row">
                   <div className="field">
                     <label>{bi('账号（可选）', 'Username')}</label>
                     <input className="input mono" value={username} onChange={(e) => setUsername(e.target.value)} />
@@ -2210,7 +3201,18 @@ export function LinesPoolView({
                     <input className="input mono" type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
                   </div>
                 </div>
-                <div className="field-row">
+              </div>
+            )}
+              </>
+            )}
+
+            {lineModalTab === 'billing' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div className="field-row" style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}>
+                  <div className="field">
+                    <label>{bi('服务商（可选，用于到期账本）', 'Provider (optional)')}</label>
+                    <input className="input" value={providerName} onChange={(e) => setProviderName(e.target.value)} placeholder="IPDeep / Cliproxy" />
+                  </div>
                   <div className="field">
                     <label>{bi('到期日期（可选，到期前 7 天提醒）', 'Expiry Date (7d reminder)')}</label>
                     <input className="input" type="date" value={expiresAt} onChange={(e) => setExpiresAt(e.target.value)} />
@@ -2301,6 +3303,15 @@ export function LinesPoolView({
                   </div>
                 </div>
 
+                <div className="field">
+                  <label>{bi('备注（可选）', 'Note (optional)')}</label>
+                  <input className="input" value={note} onChange={(e) => setNote(e.target.value)} placeholder={bi('例如：主力 Claude Code / 美区小店', 'e.g. Primary Claude / US Store')} />
+                </div>
+              </div>
+            )}
+
+            {lineModalTab === 'security' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 {/* Per-Line Gateway Domain Guard (independent opt-in switch) */}
                 <div
                   style={{
@@ -2397,7 +3408,7 @@ export function LinesPoolView({
                       </div>
                       <textarea
                         className="input mono"
-                        rows={3}
+                        rows={4}
                         value={domainGuardRulesText}
                         onChange={(e) => setDomainGuardRulesText(e.target.value)}
                         placeholder={
@@ -2409,10 +3420,139 @@ export function LinesPoolView({
                     </div>
                   )}
                 </div>
+              </div>
+            )}
 
-                <div className="field">
-                  <label>{bi('备注（可选）', 'Note (optional)')}</label>
-                  <input className="input" value={note} onChange={(e) => setNote(e.target.value)} placeholder={bi('例如：主力 Claude Code / 美区小店', 'e.g. Primary Claude / US Store')} />
+            {lineModalTab === 'automation' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div
+                  style={{
+                    border: '1px solid var(--gh-border-muted)',
+                    borderRadius: 8,
+                    padding: '10px 12px',
+                    background: 'var(--gh-subtle)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={stickyEnabled}
+                        onChange={(e) => setStickyEnabled(e.target.checked)}
+                      />
+                      <span>{bi('启用动态粘性会话淘金模板 (自动抽 A/A+ 纯净出口)', 'Enable Sticky Session Auto-Roll Template')}</span>
+                    </label>
+                    {username.trim() && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        style={{ height: 22, fontSize: 11, padding: '0 7px' }}
+                        onClick={() => {
+                          void detectStickyTemplate(username.trim()).then((det) => {
+                            if (det) {
+                              setStickyEnabled(true)
+                              setStickyTemplate(det.templateUsername)
+                              onNotify(
+                                'ok',
+                                bi(
+                                  `已识别粘性模板 (${det.matchedPattern})，可保存后点击「粘性淘金」`,
+                                  `Detected sticky template (${det.matchedPattern})`,
+                                ),
+                              )
+                            } else {
+                              onNotify(
+                                'error',
+                                bi(
+                                  '未在用户名中识别到 -session-/-sid- 参数，可手动填写含 {session} 的模板',
+                                  'No -session-/-sid- pattern found in username',
+                                ),
+                              )
+                            }
+                          })
+                        }}
+                      >
+                        {bi('从用户名自动识别', 'Auto-Detect')}
+                      </button>
+                    )}
+                  </div>
+                  {stickyEnabled && (
+                    <>
+                      <div className="field">
+                        <label>{bi('粘性用户名模板（含 {session} 占位符）', 'Sticky Username Template ({session})')}</label>
+                        <input
+                          className="input mono"
+                          value={stickyTemplate}
+                          onChange={(e) => setStickyTemplate(e.target.value)}
+                          placeholder="user123-region-us-session-{session}-sessTime-30"
+                        />
+                      </div>
+                      <div className="field-row" style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}>
+                        <div className="field">
+                          <label>{bi('会话时长 (分钟)', 'TTL (mins)')}</label>
+                          <input
+                            type="number"
+                            className="input mono"
+                            min={5}
+                            max={1440}
+                            value={stickyTtlMins}
+                            onChange={(e) => setStickyTtlMins(e.target.value)}
+                          />
+                        </div>
+                        <div className="field">
+                          <label>{bi('目标最低纯净度', 'Min Purity Grade')}</label>
+                          <select
+                            className="select"
+                            value={stickyMinGrade}
+                            onChange={(e) => setStickyMinGrade(e.target.value)}
+                          >
+                            <option value="A+">A+</option>
+                            <option value="A">A</option>
+                            <option value="B+">B+</option>
+                          </select>
+                        </div>
+                        <div className="field">
+                          <label>{bi('最多尝试次数 (≤8)', 'Max Attempts (≤8)')}</label>
+                          <input
+                            type="number"
+                            className="input mono"
+                            min={1}
+                            max={8}
+                            value={stickyMaxAttempts}
+                            onChange={(e) => setStickyMaxAttempts(e.target.value)}
+                          />
+                        </div>
+                      </div>
+                    </>
+                  )}
+                  {!standby && (
+                    <div style={{ borderTop: '1px solid var(--gh-border-muted)', paddingTop: 7, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12, cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={autoFailoverStandby}
+                          onChange={(e) => setAutoFailoverStandby(e.target.checked)}
+                        />
+                        <span>{bi('允许失联时自动从热备池接管（默认关闭 · 含 6 道防断网雪崩门禁）', 'Opt-in Standby Auto-Failover (6 anti-avalanche gates)')}</span>
+                      </label>
+                      {autoFailoverStandby && (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5 }}>
+                          <span className="muted">{bi('连续失败阈值', 'Threshold')}</span>
+                          <input
+                            type="number"
+                            className="input mono"
+                            style={{ width: 58, minHeight: 24, fontSize: 11.5 }}
+                            min={2}
+                            max={10}
+                            value={failoverThreshold}
+                            onChange={(e) => setFailoverThreshold(e.target.value)}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
             )}
@@ -2424,7 +3564,7 @@ export function LinesPoolView({
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={!host.trim() || !Number(port) || !jumpValid}
+                disabled={busy !== null}
                 onClick={() => void handleSaveLine()}
               >
                 {editingLine ? bi('保存修改并生效', 'Save Changes') : bi('保存并立即体检', 'Save & Verify Now')}
@@ -2452,8 +3592,8 @@ export function LinesPoolView({
               }}
             >
               {bi(
-                `固定本地端口 127.0.0.1:${swapTarget.localPort} 以及绑定的全部工作空间、AdsPower 环境、.anchor-ip.yaml 和 PAC 规则均保持不变。系统将先在独立临时端口实测新住宅代理，双源核验通过后才原子替换并刷新锁定基准；若新代理不可用则自动放弃、绝不影响当前专线。`,
-                `Local port 127.0.0.1:${swapTarget.localPort} and all attached Workspaces, PAC rules & AdsPower profiles remain untouched. The candidate proxy is verified on an isolated port first before atomic cutover.`,
+                `固定本地端口 127.0.0.1:${masked ? '••••' : swapTarget.localPort} 以及绑定的全部工作空间、AdsPower 环境、.anchor-ip.yaml 和 PAC 规则均保持不变。系统将先在独立临时端口实测新住宅代理，双源核验通过后才原子替换并刷新锁定基准；若新代理不可用则自动放弃、绝不影响当前专线。`,
+                `Local port 127.0.0.1:${masked ? '••••' : swapTarget.localPort} and all attached Workspaces, PAC rules & AdsPower profiles remain untouched. The candidate proxy is verified on an isolated port first before atomic cutover.`,
               )}
             </div>
             {standbyLines.length > 0 && onPromoteStandby && (
@@ -2496,7 +3636,10 @@ export function LinesPoolView({
                 className="input mono"
                 value={swapRawProxy}
                 onChange={(e) => setSwapRawProxy(e.target.value)}
-                placeholder="socks5://user:pass@203.0.113.99:12321 或 ip:port:user:pass"
+                placeholder={bi(
+                  'socks5://user:pass@203.0.113.99:12321 或 ip:port:user:pass',
+                  'socks5://user:pass@203.0.113.99:12321 or ip:port:user:pass',
+                )}
               />
             </div>
             <div className="field-row">
@@ -2538,7 +3681,7 @@ export function LinesPoolView({
         return (
         <div
           className="action-menu"
-          style={{ top: lineMenu.top, left: lineMenu.left }}
+          style={{ top: lineMenu.top, bottom: lineMenu.bottom, left: lineMenu.left }}
           onClick={(e) => e.stopPropagation()}
         >
           {!isMenuStandby && (
@@ -2697,13 +3840,13 @@ export function LinesPoolView({
                   gap: 10,
                 }}
               >
-                {/* Local Standard SOCKS5 QR Code + 3-Step Wi-Fi Guide */}
+                {/* Local Standard SOCKS5 / HTTP QR Code + 3-Step Wi-Fi Guide */}
                 {(() => {
                   const host = state.lanIp || '192.168.1.100'
                   const user = lanTarget.lanUsername ?? 'anchor'
                   const pass = lanTarget.lanPassword ?? ''
-                  const socksUri = `socks5://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${host}:${lanTarget.localPort}#${encodeURIComponent(lanTarget.name)}`
-                  const qrMatrix = encodeQrMatrix(socksUri)
+                  const shareUri = `${lanQrProto}://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${host}:${lanTarget.localPort}#${encodeURIComponent(lanTarget.name)}`
+                  const qrMatrix = encodeQrMatrix(shareUri)
                   return (
                     <div
                       style={{
@@ -2727,11 +3870,19 @@ export function LinesPoolView({
                             display: 'grid',
                             placeItems: 'center',
                           }}
-                          title={bi('标准 SOCKS5 代理二维码（纯本机离线生成）', 'Standard SOCKS5 QR (100% local offline)')}
+                          title={bi(
+                            `标准 ${lanQrProto.toUpperCase()} 代理二维码（纯本机离线生成）`,
+                            `Standard ${lanQrProto.toUpperCase()} QR (100% local offline)`,
+                          )}
                         >
                           <svg
                             viewBox={`0 0 ${qrMatrix.length} ${qrMatrix.length}`}
-                            style={{ width: 116, height: 116, display: 'block' }}
+                            style={{
+                              width: 116,
+                              height: 116,
+                              display: 'block',
+                              filter: masked ? 'blur(7px)' : undefined,
+                            }}
                             shapeRendering="crispEdges"
                           >
                             <rect width={qrMatrix.length} height={qrMatrix.length} fill="#ffffff" />
@@ -2745,15 +3896,33 @@ export function LinesPoolView({
                           </svg>
                         </div>
                       )}
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12 }}>
-                        <strong style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                          <QrCode size={14} color="var(--gh-accent)" />
-                          {bi('手机一键接入指南（同 Wi-Fi 共享固定住宅 IP）', 'Mobile Quick Connect (Same Wi-Fi)')}
-                        </strong>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                          <strong style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <QrCode size={14} color="var(--gh-accent)" />
+                            {bi('手机一键接入指南（同 Wi-Fi 共享固定住宅 IP）', 'Mobile Quick Connect (Same Wi-Fi)')}
+                          </strong>
+                          <div className="segmented" role="group">
+                            <button
+                              type="button"
+                              aria-pressed={lanQrProto === 'socks5'}
+                              onClick={() => setLanQrProto('socks5')}
+                            >
+                              SOCKS5 QR
+                            </button>
+                            <button
+                              type="button"
+                              aria-pressed={lanQrProto === 'http'}
+                              onClick={() => setLanQrProto('http')}
+                            >
+                              HTTP QR
+                            </button>
+                          </div>
+                        </div>
                         <div className="muted">
                           {bi(
-                            '• 扫码导入：使用支持标准 SOCKS5 的手机代理软件直接扫描左侧二维码即可一键填好主机、端口与账密。',
-                            '• Scan QR: Scan with any standard SOCKS5 proxy app on iOS/Android to auto-fill host, port & auth.',
+                            `• 扫码导入：使用支持标准 ${lanQrProto.toUpperCase()} 的手机代理工具直接扫描左侧二维码，一键填好主机、端口与账密。`,
+                            `• Scan QR: Scan with any standard ${lanQrProto.toUpperCase()} proxy app on iOS/Android to auto-fill host, port & auth.`,
                           )}
                         </div>
                         <div className="muted">
@@ -2784,8 +3953,8 @@ export function LinesPoolView({
                   >
                     <span style={{ color: 'var(--gh-warn-fg)', fontWeight: 600 }}>
                       {bi(
-                        `防火墙提示：尚未检测到端口 :${lanTarget.localPort} 的 Windows 专用网络入站放行规则，若手机连不上可复制右侧命令在管理员 PowerShell 放行。`,
-                        `Windows Firewall notice: Copy PowerShell allow rule if your phone cannot reach :${lanTarget.localPort}.`,
+                        `防火墙提示：尚未检测到端口 :${masked ? '••••' : lanTarget.localPort} 的 Windows 专用网络入站放行规则，若手机连不上可复制右侧命令在管理员 PowerShell 放行。`,
+                        `Windows Firewall notice: Copy PowerShell allow rule if your phone cannot reach :${masked ? '••••' : lanTarget.localPort}.`,
                       )}
                     </span>
                     <button
@@ -2807,11 +3976,19 @@ export function LinesPoolView({
                 <div className="field-row">
                   <div className="field">
                     <label>{bi('局域网服务器 (Wi-Fi 代理主机)', 'LAN Host IP')}</label>
-                    <input className="input mono" readOnly value={state.lanIp || '192.168.x.x'} />
+                    <input
+                      className="input mono"
+                      readOnly
+                      value={maskIpDisplay(state.lanIp || '192.168.x.x', masked)}
+                    />
                   </div>
                   <div className="field">
                     <label>{bi('混合端口 (HTTP & SOCKS5)', 'Mixed Port')}</label>
-                    <input className="input mono" readOnly value={String(lanTarget.localPort)} />
+                    <input
+                      className="input mono"
+                      readOnly
+                      value={masked ? '••••' : String(lanTarget.localPort)}
+                    />
                   </div>
                 </div>
                 <div className="field-row">
@@ -2997,13 +4174,13 @@ export function LinesPoolView({
 
                   {hubLogs.length > 0 && (
                     <pre className="gh-code-block mono" style={{ maxHeight: 110 }}>
-                      {hubLogs.join('\n')}
+                      {maskFreeTextIpsAndPorts(hubLogs.join('\n'), masked)}
                     </pre>
                   )}
                 </div>
               </div>
 
-              <AntidetectAuditPanel lines={config.lines} apiKey={adsApiKey} bi={bi} />
+              <AntidetectAuditPanel lines={config.lines} apiKey={adsApiKey} masked={masked} bi={bi} />
 
               {/* 2. Sequential Port Range Planner */}
               <div className="gh-box">
@@ -3029,8 +4206,10 @@ export function LinesPoolView({
                     <span className="muted mono" style={{ fontSize: 11.5 }}>
                       {activePortLines.length > 0 ? (
                         <>
-                          → :{Number(poolStartPort) || 18101} ~ :
-                          {(Number(poolStartPort) || 18101) + Math.max(0, activePortLines.length - 1)}
+                          → :{masked ? '••••' : (Number(poolStartPort) || 18101)} ~ :
+                          {masked
+                            ? '••••'
+                            : (Number(poolStartPort) || 18101) + Math.max(0, activePortLines.length - 1)}
                           {standbyLines.length > 0
                             ? bi(
                                 `（共 ${activePortLines.length} 条在网专线，${standbyLines.length} 条热备不占端口）`,
@@ -3144,14 +4323,14 @@ export function LinesPoolView({
         >
           <div
             className="gh-modal"
-            style={{ width: 'min(520px, 94vw)' }}
+            style={{ width: 'min(580px, 95vw)' }}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="gh-modal-header">
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <Stethoscope size={15} color="var(--gh-accent)" />
                 <strong style={{ fontSize: 14 }}>
-                  {bi('3 秒智能排障医生 · 连不通原因定位', '3-Second Connectivity Doctor')}
+                  {bi('3 秒智能排障医生 · 逐跳链路定位', 'Hop-by-Hop Connectivity Doctor')}
                 </strong>
               </div>
               <button
@@ -3181,30 +4360,113 @@ export function LinesPoolView({
                   }`,
                 }}
               >
-                {doctorReport.summary}
+                {maskDiagFreeText(
+                  isEn && doctorReport.stages && doctorReport.stages.length > 0
+                    ? doctorReport.rootCause === 'ok'
+                      ? 'All 4 hop-by-hop diagnostic stages passed cleanly.'
+                      : doctorReport.rootCause === 'wrong_chain_mode'
+                        ? 'Auto-rescue succeeded via alternate chain mode — click below to switch & fix.'
+                        : 'Diagnostic pinpointed a hop bottleneck below — check the highlighted stage.'
+                    : doctorReport.summary,
+                  masked,
+                )}
               </div>
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-                {doctorReport.steps.map((st, idx) => (
-                  <div
-                    key={idx}
-                    style={{
-                      border: '1px solid var(--gh-border-muted)',
-                      borderRadius: 6,
-                      padding: '8px 10px',
-                      fontSize: 12,
-                    }}
-                  >
-                    <div style={{ fontWeight: 600, color: st.ok ? 'var(--gh-success-fg)' : 'var(--gh-danger-fg)' }}>
-                      {st.ok ? '✓ ' : '✗ '}
-                      {st.title}
+              {doctorReport.stages && doctorReport.stages.length > 0 ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+                  {doctorReport.stages.map((st) => {
+                    const isOk = st.status === 'ok'
+                    const isSkipped = st.status === 'skipped'
+                    const isWarn = st.status === 'warning'
+                    const toneColor = isOk
+                      ? 'var(--gh-success-fg)'
+                      : isWarn
+                        ? 'var(--gh-warn-fg)'
+                        : isSkipped
+                          ? 'var(--gh-fg-muted)'
+                          : 'var(--gh-danger-fg)'
+                    const badgeCls = isOk
+                      ? 'pill pill-ok'
+                      : isWarn
+                        ? 'pill pill-warn'
+                        : isSkipped
+                          ? 'pill'
+                          : 'pill pill-error'
+                    const badgeText = isOk
+                      ? bi('正常', 'OK')
+                      : isWarn
+                        ? bi('注意', 'Warn')
+                        : isSkipped
+                          ? bi('免经此跳', 'Skipped')
+                          : bi('阻断', 'Failed')
+                    return (
+                      <div
+                        key={st.id}
+                        style={{
+                          border: '1px solid var(--gh-border-muted)',
+                          borderRadius: 8,
+                          padding: '9px 11px',
+                          background: isSkipped ? 'var(--gh-subtle)' : 'var(--gh-canvas)',
+                          opacity: isSkipped ? 0.76 : 1,
+                          fontSize: 12,
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 4,
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                          }}
+                        >
+                          <strong style={{ color: toneColor }}>
+                            {isOk ? '✓ ' : isSkipped ? '○ ' : isWarn ? '▲ ' : '✗ '}
+                            {maskDiagFreeText(isEn ? st.titleEn || st.title : st.title, masked)}
+                          </strong>
+                          <div className="row-actions" style={{ gap: 5 }}>
+                            {st.latencyMs != null && (
+                              <span className="mono muted" style={{ fontSize: 11 }}>
+                                {st.latencyMs}ms
+                              </span>
+                            )}
+                            <span className={badgeCls} style={{ fontSize: 10.5 }}>
+                              {badgeText}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="muted">
+                          {maskDiagFreeText(isEn ? st.detailEn || st.detail : st.detail, masked)}
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+                  {doctorReport.steps.map((st, idx) => (
+                    <div
+                      key={idx}
+                      style={{
+                        border: '1px solid var(--gh-border-muted)',
+                        borderRadius: 6,
+                        padding: '8px 10px',
+                        fontSize: 12,
+                      }}
+                    >
+                      <div style={{ fontWeight: 600, color: st.ok ? 'var(--gh-success-fg)' : 'var(--gh-danger-fg)' }}>
+                        {st.ok ? '✓ ' : '✗ '}
+                        {st.title}
+                      </div>
+                      <div className="muted" style={{ marginTop: 2 }}>
+                        {maskDiagFreeText(st.detail, masked)}
+                      </div>
                     </div>
-                    <div className="muted" style={{ marginTop: 2 }}>
-                      {st.detail}
-                    </div>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div className="gh-modal-footer">
@@ -3256,8 +4518,8 @@ export function LinesPoolView({
                     'This standby entry is still referenced by active bindings below:',
                   )
                 : bi(
-                    `该专线（:${deleteTarget.localPort}）当前仍被以下资产绑定，删除后它们将失去固定出口；如果只是更换住宅 IP，建议使用「换IP」保留原端口！`,
-                    `Line :${deleteTarget.localPort} is still referenced by active bindings below. Use "Swap" instead if you only want to replace the residential IP.`,
+                    `该专线（:${masked ? '••••' : deleteTarget.localPort}）当前仍被以下资产绑定，删除后它们将失去固定出口；如果只是更换住宅 IP，建议使用「换IP」保留原端口！`,
+                    `Line :${masked ? '••••' : deleteTarget.localPort} is still referenced by active bindings below. Use "Swap" instead if you only want to replace the residential IP.`,
                   )}
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12.5 }}>
@@ -3333,7 +4595,10 @@ export function LinesPoolView({
               className="textarea"
               value={batchText}
               onChange={(e) => setBatchText(e.target.value)}
-              placeholder={`socks5://user:pass@203.0.113.18:12321#美国01\n198.51.100.42:12322:user:pass`}
+              placeholder={bi(
+                'socks5://user:pass@203.0.113.18:12321#美国01\n198.51.100.42:12322:user:pass',
+                'socks5://user:pass@203.0.113.18:12321#US01\n198.51.100.42:12322:user:pass',
+              )}
             />
             <div className="row-actions" style={{ justifyContent: 'flex-end' }}>
               <button type="button" className="btn" onClick={() => setBatchOpen(false)}>
@@ -3354,6 +4619,48 @@ export function LinesPoolView({
         onClose={() => setBatchVerifyOpen(false)}
         onImportSelected={async (raw, cm, opts) => {
           await onBatchImport(raw, cm, opts)
+        }}
+      />
+      {benchmarkTarget && (
+        <LineBenchmarkModal
+          line={benchmarkTarget}
+          masked={masked}
+          bi={bi}
+          onClose={() => setBenchmarkTarget(null)}
+          onNotify={onNotify}
+        />
+      )}
+      {stickyRollTarget && (
+        <StickyRollModal
+          line={stickyRollTarget}
+          masked={masked}
+          bi={bi}
+          onClose={() => setStickyRollTarget(null)}
+          onCompleted={onRefreshState}
+          onNotify={onNotify}
+        />
+      )}
+      <VpsDeployModal
+        open={vpsDeployOpen}
+        initialHost={jumpHost}
+        initialSocksPort={Number(jumpPort) || 20880}
+        upstreamReachable={upstreamOk}
+        masked={masked}
+        bi={bi}
+        onClose={() => setVpsDeployOpen(false)}
+        onDeployed={(res) => {
+          setJumpProto('socks5')
+          setJumpHost(res.host)
+          setJumpPort(String(res.port))
+          setJumpUser(res.username)
+          setJumpPass(res.password)
+          onNotify(
+            'ok',
+            bi(
+              `跳板机 (${maskIpDisplay(res.host, masked)}:${masked ? '••••' : res.port}) 标准 SOCKS5 已部署完成并自动填入三跳配置！`,
+              `Jump VPS (${maskIpDisplay(res.host, masked)}:${masked ? '••••' : res.port}) SOCKS5 deployed & auto-filled!`,
+            ),
+          )
         }}
       />
     </div>

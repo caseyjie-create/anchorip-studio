@@ -128,6 +128,45 @@ export async function fetchStudioStatus({ port, token, fetchImpl = fetch, timeou
   return await res.json()
 }
 
+export async function fetchDeepDoctor({ port, token, fetchImpl = fetch, timeoutMs = 5000 }) {
+  if (!token) throw new Error('尚未配对 AnchorIP Studio 本地 API')
+  const init = { headers: { Authorization: `Bearer ${token}` } }
+  if (fetchImpl === fetch && typeof AbortSignal?.timeout === 'function' && timeoutMs > 0) {
+    init.signal = AbortSignal.timeout(timeoutMs)
+  }
+  const res = await fetchImpl(`http://127.0.0.1:${port}/api/v1/doctor/deep`, init)
+  if (!res.ok) {
+    throw new Error(`Deep Doctor API HTTP ${res.status}`)
+  }
+  return await res.json()
+}
+
+export function redactProxyEnvUrl(raw) {
+  return String(raw || '').replace(/(:\/\/)([^/@\s]+)@/g, '$1***@')
+}
+
+export function inspectLocalEnvConflicts(env = process.env) {
+  const issues = []
+  const get = (k) => (typeof env[k] === 'string' && env[k].trim() ? env[k].trim() : null)
+  if (get('HTTP_PROXY') && get('http_proxy') && get('HTTP_PROXY').toLowerCase() !== get('http_proxy').toLowerCase()) {
+    issues.push(
+      `HTTP_PROXY (${redactProxyEnvUrl(get('HTTP_PROXY'))}) conflicts with http_proxy (${redactProxyEnvUrl(get('http_proxy'))})`,
+    )
+  }
+  if (get('HTTPS_PROXY') && get('https_proxy') && get('HTTPS_PROXY').toLowerCase() !== get('https_proxy').toLowerCase()) {
+    issues.push(
+      `HTTPS_PROXY (${redactProxyEnvUrl(get('HTTPS_PROXY'))}) conflicts with https_proxy (${redactProxyEnvUrl(get('https_proxy'))})`,
+    )
+  }
+  for (const key of ['NO_PROXY', 'no_proxy']) {
+    const val = get(key)
+    if (val && val.split(',').some((tok) => tok.trim() === '*')) {
+      issues.push(`${key}=${redactProxyEnvUrl(val)} contains wildcard * which disables proxy routing for all hosts!`)
+    }
+  }
+  return issues
+}
+
 export function buildProxyEnvPatch(line, { nodeUseEnvProxy = true } = {}) {
   const httpProxy = `http://127.0.0.1:${line.localPort}`
   const socksProxy = `socks5h://127.0.0.1:${line.localPort}`
@@ -139,6 +178,7 @@ export function buildProxyEnvPatch(line, { nodeUseEnvProxy = true } = {}) {
     https_proxy: httpProxy,
     all_proxy: socksProxy,
     NO_PROXY: '127.0.0.1,localhost',
+    no_proxy: '127.0.0.1,localhost',
     ANCHOR_IP_LINE: line.name,
     ANCHOR_IP_PORT: String(line.localPort),
   }
@@ -199,10 +239,13 @@ export async function verifyLineForRun({
   }
   if (!matched && targetLineName) {
     const q = String(targetLineName).trim().toLowerCase()
+    const qPort = q.replace(/^:/, '')
     matched =
+      nonStandbyLines.find((l) => String(l.id || '').toLowerCase() === q) ||
       nonStandbyLines.find((l) => l.name.toLowerCase() === q) ||
-      nonStandbyLines.find((l) => String(l.localPort) === q) ||
+      nonStandbyLines.find((l) => String(l.localPort) === qPort) ||
       nonStandbyLines.find((l) => l.name.toLowerCase().includes(q)) ||
+      lines.find((l) => String(l.id || '').toLowerCase() === q) ||
       lines.find((l) => l.name.toLowerCase() === q) ||
       lines.find((l) => l.name.toLowerCase().includes(q)) ||
       null
@@ -272,6 +315,19 @@ export async function verifyLineForRun({
   }
 
   const probe = status.probes?.[matched.id] || null
+  if (
+    verifyExit &&
+    !probe &&
+    strictMode &&
+    matched.protectionMode &&
+    matched.protectionMode !== 'alertOnly'
+  ) {
+    const err = new Error(
+      `[Fail-Closed 阻断] 专线「${matched.name}」(:${matched.localPort}) 尚未完成首次出口体检（strict_mode=true），已拒绝执行命令`,
+    )
+    err.exitCode = 2
+    throw err
+  }
   if (verifyExit && probe) {
     if (probe.lockTriggered) {
       const err = new Error(

@@ -4,8 +4,10 @@ import fs from 'node:fs'
 import {
   buildChildProcessEnv,
   buildSpawnSpec,
+  fetchDeepDoctor,
   fetchStudioStatus,
   findProjectConfig,
+  inspectLocalEnvConflicts,
   launchWorkspaceViaApi,
   parsePairingInput,
   resolvePairingConfig,
@@ -16,9 +18,9 @@ import {
 function readCliVersion() {
   try {
     const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-    return String(pkg.version || '1.2.0')
+    return String(pkg.version || '1.3.0')
   } catch {
-    return '1.2.0'
+    return '1.3.0'
   }
 }
 
@@ -28,7 +30,7 @@ function printHelp() {
 Usage:
   anchor pair <port:token>                Save local API pairing token (~/.anchorip-cli.json)
   anchor status                           Show Studio upstream, lines, and verified exits
-  anchor doctor                           Diagnose pairing, .anchor-ip.yaml, Node proxy env & line health
+  anchor doctor [--deep]                  Diagnose pairing, .anchor-ip.yaml, env conflicts, Smart Router & bypasses
   anchor check [--line <name|port>]       Fail-Closed pre-flight check for .anchor-ip.yaml or line
   anchor run [--line <name|port>] [--no-node-proxy] -- <cmd> [args...]
                                           Verify fixed IP line then run command with proxy env + NODE_USE_ENV_PROXY=1
@@ -108,7 +110,8 @@ async function main() {
   }
 
   if (cmd === 'doctor') {
-    console.log(`[AnchorIP Doctor] Node ${process.version} (${process.platform}/${process.arch})`)
+    const deep = argv.includes('--deep')
+    console.log(`[AnchorIP Doctor${deep ? ' · Deep' : ''}] Node ${process.version} (${process.platform}/${process.arch})`)
     console.log(
       `  Pairing   : ${pairing.token ? `Configured (127.0.0.1:${pairing.port})` : 'MISSING — run: anchor pair 18199:ast_...'}`,
     )
@@ -120,6 +123,12 @@ async function main() {
     console.log(
       `  NodeFetch : ${nodeMajor >= 22 ? 'Node >=22 detected — anchor run injects NODE_USE_ENV_PROXY=1 automatically' : 'Node <22 — HTTP_PROXY/HTTPS_PROXY injected (upgrade to Node 22+ for native fetch proxy)'}`,
     )
+    const localEnvIssues = inspectLocalEnvConflicts(process.env)
+    if (deep || localEnvIssues.length > 0) {
+      console.log(
+        `  ShellEnv  : ${localEnvIssues.length === 0 ? 'OK (no conflicting HTTP_PROXY/http_proxy or NO_PROXY=*)' : `WARN — ${localEnvIssues.join('; ')}`}`,
+      )
+    }
     if (!pairing.token) process.exit(1)
 
     let status
@@ -137,6 +146,22 @@ async function main() {
     console.log(
       `  Studio API: OK (v${status.version}) · ${enabledActiveLines.length} active lines · ${paused.length} paused/verifying · DomainGuard=${status.domainGuardEnabled ? 'ON' : 'OFF'}`,
     )
+    if (deep) {
+      try {
+        const deepRep = await fetchDeepDoctor(pairing)
+        console.log(
+          `  SmartPort : ${deepRep.smartRouterListening ? `LISTENING (127.0.0.1:${deepRep.smartRouterPort})` : 'OFF'} · WSL2 Bridge=${deepRep.wslBridgeEnabled ? `ON (${(deepRep.wslSubnets || []).join(', ') || 'auto'})` : 'OFF'}`,
+        )
+        console.log(
+          `  BypassScan: ${deepRep.bypassLeakProcessCount === 0 ? 'CLEAN (0 bypassing processes)' : `ALERT (${deepRep.bypassLeakProcessCount} process(es) with direct public sockets)`}`,
+        )
+        for (const issue of deepRep.envIssues || []) {
+          console.log(`  EnvIssue  : [${String(issue.severity || 'warn').toUpperCase()}] ${issue.title} — ${issue.detail}`)
+        }
+      } catch (err) {
+        console.log(`  DeepCheck : Unavailable (${err.message || err})`)
+      }
+    }
 
     if (proj) {
       try {
@@ -185,11 +210,13 @@ async function main() {
     const { lineOpt, noNodeProxy, rest } = parseLineOption(argv.slice(1))
     const proj = findProjectConfig(process.cwd())
     const useNodeProxy = !noNodeProxy && (proj ? proj.nodeUseEnvProxy !== false : true)
+    const portOptCandidate = lineOpt ? lineOpt.trim().replace(/^:/, '') : ''
+    const isNumericPortOpt = Boolean(portOptCandidate && /^\d+$/.test(portOptCandidate))
     const result = await verifyLineForRun({
       ...pairing,
       targetLineId: lineOpt ? null : proj?.lineId || null,
-      targetLocalPort: lineOpt && /^\d+$/.test(lineOpt) ? Number(lineOpt) : lineOpt ? null : proj?.localPort || null,
-      targetLineName: lineOpt && !/^\d+$/.test(lineOpt) ? lineOpt : lineOpt ? null : proj?.line || null,
+      targetLocalPort: isNumericPortOpt ? Number(portOptCandidate) : lineOpt ? null : proj?.localPort || null,
+      targetLineName: lineOpt && !isNumericPortOpt ? lineOpt : lineOpt ? null : proj?.line || null,
       nodeUseEnvProxy: useNodeProxy,
       verifyExit: proj ? proj.verifyExit !== false : true,
       strictMode: proj ? proj.strictMode !== false : true,

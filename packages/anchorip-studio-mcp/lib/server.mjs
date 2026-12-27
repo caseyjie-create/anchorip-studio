@@ -3,9 +3,9 @@ import fs from 'node:fs'
 const PKG_VERSION = (() => {
   try {
     const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-    return String(pkg.version || '1.2.0')
+    return String(pkg.version || '1.3.0')
   } catch {
-    return '1.2.0'
+    return '1.3.0'
   }
 })()
 
@@ -39,6 +39,81 @@ export const TOOLS = [
     name: 'diagnose_status',
     description: 'Summarize AnchorIP Studio overall protection health, paused lines, upstream status, and PAC rules.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'preflight_line',
+    description: 'Read-only preflight check for a specific fixed IP line: verifies Fail-Closed gate state, live exit IP, purity grade, and remaining daily quota.',
+    inputSchema: {
+      type: 'object',
+      properties: { lineId: { type: 'string', description: 'Line ID from list_lines' } },
+      required: ['lineId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'lease_workspace',
+    description: 'Lease an explicitly allowlisted isolated browser workspace for AI Agent automation. Enforces Fail-Closed gate, 24h anti-association check, pre-launch snapshot, per-lease byte budget & allowedDomains sandbox, and returns loopback CDP endpoint. Requires opt-in authorization in AnchorIP Studio Settings.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspaceId: { type: 'string', description: 'Workspace ID from list_workspaces' },
+        purpose: { type: 'string', description: 'Short task purpose for audit trail' },
+        budgetMb: {
+          type: 'integer',
+          minimum: 10,
+          maximum: 50000,
+          description: 'Hard traffic budget in MB for this lease (10-50000 MB, <=16KB cutoff precision)',
+        },
+        allowedDomains: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional strict domain whitelist scoped strictly to this Agent lease',
+        },
+        ttlMins: {
+          type: 'integer',
+          minimum: 5,
+          maximum: 720,
+          description: 'Lease auto-expiration TTL in minutes (5-720)',
+        },
+      },
+      required: ['workspaceId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'request_human_handoff',
+    description: 'Pause AI automation and alert the human operator (desktop notification + configured Webhook) when encountering CAPTCHA, 2FA, or manual login on a leased workspace.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        leaseId: { type: 'string' },
+        reason: { type: 'string', description: 'Why human intervention is needed (e.g. Cloudflare Turnstile or SMS 2FA)' },
+      },
+      required: ['leaseId', 'reason'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_lease_status',
+    description: 'Poll an active AI Agent workspace lease for budget consumption and Human-in-the-Loop resume status.',
+    inputSchema: {
+      type: 'object',
+      properties: { leaseId: { type: 'string' } },
+      required: ['leaseId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'release_workspace',
+    description: 'Release a leased AI Agent workspace and immediately close its isolated per-lease sandbox proxy port.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        leaseId: { type: 'string' },
+      },
+      required: ['leaseId'],
+      additionalProperties: false,
+    },
   },
 ]
 
@@ -74,8 +149,27 @@ export function createStudioMcpHandler({ baseUrl, token, fetchImpl = fetch }) {
     const res = await fetchImpl(`${baseUrl}${path}`, {
       headers: { Authorization: `Bearer ${token}` },
     })
-    if (!res.ok) throw new Error(`AnchorIP Studio local API HTTP ${res.status}`)
-    return await res.json()
+    const body = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      throw new Error(body?.error || `AnchorIP Studio local API HTTP ${res.status}`)
+    }
+    return body
+  }
+
+  async function apiPost(path, payload) {
+    const res = await fetchImpl(`${baseUrl}${path}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    })
+    const body = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      throw new Error(body?.error || `AnchorIP Studio local API HTTP ${res.status}`)
+    }
+    return body
   }
 
   return async function handleJsonRpc(req) {
@@ -141,7 +235,21 @@ export function createStudioMcpHandler({ baseUrl, token, fetchImpl = fetch }) {
           }))
         } else if (name === 'get_upstream_health') {
           const st = await apiGet('/api/v1/status')
-          data = st.upstreamHealth || { reachable: false }
+          const up = st.upstreamHealth
+          data = up
+            ? {
+                reachable: Boolean(up.reachable),
+                activeSlot: up.activeSlot ?? null,
+                countryCode: up.countryCode ?? null,
+                country: up.country ?? null,
+                city: up.city ?? null,
+                latencyMs: up.latencyMs ?? null,
+                regionDrifted: Boolean(up.regionDrifted),
+                directOnline: Boolean(up.directOnline),
+                checkedAt: up.checkedAt ?? null,
+                error: up.error ?? null,
+              }
+            : { reachable: false }
         } else if (name === 'observe_domain') {
           const domain = normalizeObserveDomain(args.domain)
           data = await apiGet(`/api/v1/observe?domain=${encodeURIComponent(domain)}`)
@@ -168,6 +276,33 @@ export function createStudioMcpHandler({ baseUrl, token, fetchImpl = fetch }) {
             rotatingLines: rotating,
             pacRuleCount: (st.pacRules || []).length,
           }
+        } else if (name === 'preflight_line') {
+          const lineId = String(args.lineId || '').trim()
+          if (!lineId) throw new Error('lineId is required')
+          data = await apiGet(`/api/v1/agent/preflight?lineId=${encodeURIComponent(lineId)}`)
+        } else if (name === 'lease_workspace') {
+          const workspaceId = String(args.workspaceId || '').trim()
+          if (!workspaceId) throw new Error('workspaceId is required')
+          data = await apiPost('/api/v1/agent/lease', {
+            workspaceId,
+            purpose: args.purpose ? String(args.purpose) : 'MCP Agent Task',
+            budgetMb: typeof args.budgetMb === 'number' ? args.budgetMb : undefined,
+            allowedDomains: Array.isArray(args.allowedDomains) ? args.allowedDomains : undefined,
+            ttlMins: typeof args.ttlMins === 'number' ? args.ttlMins : undefined,
+          })
+        } else if (name === 'request_human_handoff') {
+          const leaseId = String(args.leaseId || '').trim()
+          const reason = String(args.reason || '').trim()
+          if (!leaseId || !reason) throw new Error('leaseId and reason are required')
+          data = await apiPost('/api/v1/agent/handoff', { leaseId, reason })
+        } else if (name === 'get_lease_status') {
+          const leaseId = String(args.leaseId || '').trim()
+          if (!leaseId) throw new Error('leaseId is required')
+          data = await apiGet(`/api/v1/agent/lease?leaseId=${encodeURIComponent(leaseId)}`)
+        } else if (name === 'release_workspace') {
+          const leaseId = String(args.leaseId || '').trim()
+          if (!leaseId) throw new Error('leaseId is required')
+          data = await apiPost('/api/v1/agent/release', { leaseId })
         } else {
           return { jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown tool: ${name}` } }
         }

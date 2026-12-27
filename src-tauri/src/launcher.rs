@@ -62,6 +62,31 @@ pub fn discover_browsers() -> Vec<InstalledBrowser> {
                         .join(r".cache\camoufox\camoufox.exe"),
                 ],
             ),
+            (
+                BrowserKind::CloakBrowser,
+                "CloakBrowser (Stealth Chromium)",
+                {
+                    let mut v = vec![
+                        Path::new(&local).join(r"CloakBrowser\chrome.exe"),
+                        Path::new(&local).join(r"CloakBrowser\cloakbrowser.exe"),
+                    ];
+                    let cb_root = Path::new(&std::env::var("USERPROFILE").unwrap_or_default())
+                        .join(".cloakbrowser");
+                    v.push(cb_root.join("chrome.exe"));
+                    v.push(cb_root.join(r"chromium\chrome.exe"));
+                    if let Ok(rd) = fs::read_dir(&cb_root) {
+                        for ent in rd.flatten() {
+                            let sub = ent.path();
+                            if sub.is_dir() {
+                                v.push(sub.join("chrome.exe"));
+                                v.push(sub.join(r"chrome-win64\chrome.exe"));
+                                v.push(sub.join(r"chrome-win\chrome.exe"));
+                            }
+                        }
+                    }
+                    v
+                },
+            ),
         ];
 
         for (kind, name, candidates) in specs {
@@ -102,6 +127,11 @@ pub fn discover_browsers() -> Vec<InstalledBrowser> {
                 BrowserKind::Camoufox,
                 "Camoufox (开源反检测)",
                 "/Applications/Camoufox.app/Contents/MacOS/camoufox",
+            ),
+            (
+                BrowserKind::CloakBrowser,
+                "CloakBrowser (开源隐身 Chromium)",
+                "/Applications/CloakBrowser.app/Contents/MacOS/CloakBrowser",
             ),
         ];
         for (kind, name, path) in specs {
@@ -170,24 +200,95 @@ pub fn resolve_exit_locale_and_tz(
     (tz, lang)
 }
 
-/// Builds isolated Chromium CLI flags with DNS leak prevention, optional WebRTC UDP leak block,
+/// Allocates a collision-free loopback CDP port in `19222..=19299` across saved workspaces,
+/// in-flight Agent leases, and currently bound local sockets so multiple AI Agents never collide.
+pub fn allocate_free_cdp_port(existing: &[WorkspaceConfig], exclude_ws_id: Option<&str>) -> u16 {
+    allocate_free_cdp_port_excluding(existing, exclude_ws_id, &[])
+}
+
+pub fn allocate_free_cdp_port_excluding(
+    existing: &[WorkspaceConfig],
+    exclude_ws_id: Option<&str>,
+    extra_used: &[u16],
+) -> u16 {
+    let mut used: std::collections::HashSet<u16> = existing
+        .iter()
+        .filter(|w| exclude_ws_id.is_none_or(|id| w.id != id))
+        .filter_map(|w| w.cdp_port)
+        .collect();
+    for &p in extra_used {
+        if p > 0 {
+            used.insert(p);
+        }
+    }
+    for port in 19222..=19299 {
+        if used.contains(&port) {
+            continue;
+        }
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    19222
+}
+
+pub fn ephemeral_profiles_root() -> Result<PathBuf> {
+    let dir = crate::storage::data_dir()?.join("ephemeral-profiles");
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Cleans up leftover burn-after-use sandbox directories from previous crashes/power-offs on cold boot.
+pub fn cleanup_stale_ephemeral_profiles() -> usize {
+    let Ok(root) = ephemeral_profiles_root() else {
+        return 0;
+    };
+    let Ok(rd) = fs::read_dir(&root) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() && !crate::snapshots::has_browser_profile_lock(&p) && fs::remove_dir_all(&p).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Builds isolated Chromium CLI flags with DNS leak prevention, optional QUIC/WebRTC UDP leak block,
 /// and exit-aligned locale (`--lang`) + `TZ` env var.
+/// SECURITY INVARIANT: NEVER passes `--remote-allow-origins=*` when CDP is enabled.
 pub fn build_chromium_args(
     profile_dir: &Path,
     ws: &WorkspaceConfig,
     line: &FixedLineConfig,
     probe: Option<&ProbeReport>,
 ) -> (Vec<String>, Option<String>) {
-    let proxy_http = format!("http://127.0.0.1:{}", line.local_port);
+    build_chromium_args_with_overrides(profile_dir, ws, line, probe, None, None)
+}
+
+pub fn build_chromium_args_with_overrides(
+    profile_dir: &Path,
+    ws: &WorkspaceConfig,
+    line: &FixedLineConfig,
+    probe: Option<&ProbeReport>,
+    proxy_port_override: Option<u16>,
+    cdp_port_override: Option<u16>,
+) -> (Vec<String>, Option<String>) {
+    let eff_proxy_port = proxy_port_override.unwrap_or(line.local_port);
+    let proxy_http = format!("http://127.0.0.1:{eff_proxy_port}");
     let mut args = vec![
         format!("--user-data-dir={}", profile_dir.display()),
         format!("--proxy-server={proxy_http}"),
         "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".to_owned(),
-        "--disable-quic".to_owned(),
         "--disable-features=AsyncDns,DnsOverHttps".to_owned(),
         "--no-first-run".to_owned(),
         "--no-default-browser-check".to_owned(),
     ];
+    if ws.disable_quic {
+        args.push("--disable-quic".to_owned());
+    }
 
     if ws.block_webrtc_leak {
         args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_owned());
@@ -199,9 +300,15 @@ pub fn build_chromium_args(
         args.push(format!("--lang={locale}"));
     }
 
-    // Optional loopback-only Chrome DevTools Protocol port for Playwright / Browser-Use / Claude Code
-    if ws.cdp_enabled {
-        let port = ws.cdp_port.filter(|&p| p >= 1024).unwrap_or(9222);
+    // Optional loopback-only Chrome DevTools Protocol port for Playwright / Browser-Use / Claude Code / OpenClaw
+    let effective_cdp = cdp_port_override.or_else(|| {
+        if ws.cdp_enabled {
+            Some(ws.cdp_port.filter(|&p| p >= 1024).unwrap_or(19222))
+        } else {
+            None
+        }
+    });
+    if let Some(port) = effective_cdp {
         args.push(format!("--remote-debugging-port={port}"));
         args.push("--remote-debugging-address=127.0.0.1".to_owned());
     }
@@ -229,7 +336,11 @@ pub fn build_firefox_user_js(
         format!("user_pref(\"network.proxy.socks_port\", {});", line.local_port),
         "user_pref(\"network.proxy.socks_version\", 5);".to_owned(),
         "user_pref(\"network.proxy.socks_remote_dns\", true);".to_owned(),
+        "user_pref(\"network.trr.mode\", 5);".to_owned(),
     ];
+    if ws.disable_quic {
+        lines.push("user_pref(\"network.http.http3.enabled\", false);".to_owned());
+    }
     if ws.block_webrtc_leak {
         lines.push("user_pref(\"media.peerconnection.enabled\", false);".to_owned());
         lines.push("user_pref(\"media.peerconnection.ice.proxy_only_if_behind_proxy\", true);".to_owned());
@@ -296,8 +407,19 @@ pub fn launch_workspace(
     line: &FixedLineConfig,
     probe: Option<&ProbeReport>,
 ) -> Result<(Option<u32>, String)> {
-    let proxy_http = format!("http://127.0.0.1:{}", line.local_port);
-    let proxy_socks = format!("socks5h://127.0.0.1:{}", line.local_port);
+    launch_workspace_with_overrides(ws, line, probe, None, None)
+}
+
+pub fn launch_workspace_with_overrides(
+    ws: &WorkspaceConfig,
+    line: &FixedLineConfig,
+    probe: Option<&ProbeReport>,
+    proxy_port_override: Option<u16>,
+    cdp_port_override: Option<u16>,
+) -> Result<(Option<u32>, String)> {
+    let eff_port = proxy_port_override.unwrap_or(line.local_port);
+    let proxy_http = format!("http://127.0.0.1:{eff_port}");
+    let proxy_socks = format!("socks5h://127.0.0.1:{eff_port}");
 
     match ws.kind {
         WorkspaceKind::Browser => {
@@ -327,7 +449,7 @@ pub fn launch_workspace(
                     .iter()
                     .find(|b| b.kind == preferred)
                     .or_else(|| {
-                        if preferred == BrowserKind::Camoufox {
+                        if matches!(preferred, BrowserKind::Camoufox | BrowserKind::CloakBrowser) {
                             None
                         } else {
                             browsers.first()
@@ -337,6 +459,10 @@ pub fn launch_workspace(
                         if preferred == BrowserKind::Camoufox {
                             anyhow::anyhow!(
                                 "未自动检测到本机 Camoufox 内核，请先安装 Camoufox 或改选「自定义浏览器路径」手动指定 camoufox.exe"
+                            )
+                        } else if preferred == BrowserKind::CloakBrowser {
+                            anyhow::anyhow!(
+                                "未自动检测到本机 CloakBrowser 隐身 Chromium 内核，请先从 github.com/CloakHQ/CloakBrowser 安装或改选「自定义浏览器路径」"
                             )
                         } else {
                             anyhow::anyhow!("未在本机找到 Chrome / Edge / Brave 浏览器")
@@ -352,7 +478,9 @@ pub fn launch_workspace(
             let mut tz_note = String::new();
             let is_gecko = matches!(browser_kind, BrowserKind::Firefox | BrowserKind::Camoufox);
             if is_gecko {
-                let user_js = build_firefox_user_js(ws, line, probe);
+                let mut eff_line = line.clone();
+                eff_line.local_port = eff_port;
+                let user_js = build_firefox_user_js(ws, &eff_line, probe);
                 fs::write(profile_dir.join("user.js"), user_js)?;
                 cmd.arg("-no-remote").arg("-profile").arg(&profile_dir);
                 let (tz, _) = resolve_exit_locale_and_tz(ws, Some(line), probe);
@@ -367,16 +495,22 @@ pub fn launch_workspace(
                     }
                 }
             } else {
-                let (args, tz) = build_chromium_args(&profile_dir, ws, line, probe);
+                let (args, tz) = build_chromium_args_with_overrides(
+                    &profile_dir,
+                    ws,
+                    line,
+                    probe,
+                    proxy_port_override,
+                    cdp_port_override,
+                );
                 cmd.args(args);
                 if let Some(tz_val) = tz {
                     cmd.env("TZ", &tz_val);
                     tz_note = format!("，时区 {tz_val}");
                 }
             }
-            let profile_lock_hint = !is_gecko
-                && (profile_dir.join("SingletonLock").exists()
-                    || profile_dir.join("lockfile").exists());
+            let profile_lock_hint =
+                !is_gecko && crate::snapshots::has_browser_profile_lock(&profile_dir);
             let child = cmd
                 .spawn()
                 .with_context(|| format!("启动浏览器失败: {}", browser_exe))?;
@@ -387,8 +521,15 @@ pub fn launch_workspace(
             } else {
                 "、已禁用 QUIC/DoH 绕过"
             };
-            let cdp_note = if !is_gecko && ws.cdp_enabled {
-                format!("、CDP :{}", ws.cdp_port.filter(|&p| p >= 1024).unwrap_or(9222))
+            let eff_cdp = cdp_port_override.or_else(|| {
+                if !is_gecko && ws.cdp_enabled {
+                    Some(ws.cdp_port.filter(|&p| p >= 1024).unwrap_or(19222))
+                } else {
+                    None
+                }
+            });
+            let cdp_note = if let Some(p) = eff_cdp {
+                format!("、CDP :{p}")
             } else {
                 String::new()
             };
@@ -403,7 +544,7 @@ pub fn launch_workspace(
                     "已启动独立 {} 工作空间（PID {}，固定端口 :{}，已隔离 Cookie/DNS{}{}{}{}）",
                     browser_name,
                     child.id(),
-                    line.local_port,
+                    eff_port,
                     webrtc_note,
                     tz_note,
                     cdp_note,
@@ -464,10 +605,24 @@ pub fn launch_workspace(
 
             #[cfg(not(windows))]
             {
+                let sh_esc = |s: &str| s.replace('\'', "'\\''");
+                let cd_line = cwd
+                    .as_ref()
+                    .map(|d| format!("cd '{}'\n", sh_esc(&d.display().to_string())))
+                    .unwrap_or_default();
                 let script = format!(
-                    "export HTTP_PROXY='{}' HTTPS_PROXY='{}' ALL_PROXY='{}' NO_PROXY='127.0.0.1,localhost'\n\
-                     echo '[AnchorIP Studio] 专线: {} (:{} )'\nexec $SHELL\n",
-                    proxy_http, proxy_http, proxy_socks, line.name, line.local_port
+                    "export HTTP_PROXY='{p_http}' HTTPS_PROXY='{p_http}' ALL_PROXY='{p_socks}' \
+                     http_proxy='{p_http}' https_proxy='{p_http}' all_proxy='{p_socks}' \
+                     NO_PROXY='127.0.0.1,localhost' no_proxy='127.0.0.1,localhost' \
+                     ANCHOR_IP_LINE='{name}' ANCHOR_IP_PORT='{port}'\n\
+                     {cd_line}\
+                     printf '[AnchorIP Studio] 专线: %s (:%s)\\n' '{name}' '{port}'\n\
+                     exec \"$SHELL\"\n",
+                    p_http = sh_esc(&proxy_http),
+                    p_socks = sh_esc(&proxy_socks),
+                    name = sh_esc(&line.name),
+                    port = line.local_port,
+                    cd_line = cd_line,
                 );
                 let path = profiles_dir()?.join(format!("{}.command", ws.id));
                 fs::write(&path, script)?;
@@ -663,6 +818,117 @@ pub fn open_workspace_profile_dir(workspace_id: &str) -> Result<String> {
     Ok(dir.display().to_string())
 }
 
+/// Launches a burn-after-use ephemeral isolated browser bound to `line.local_port` inside
+/// `%APPDATA%\AnchorIPStudio\ephemeral-profiles\<uuid>\`. Automatically deletes the entire
+/// temporary directory as soon as the browser exits.
+pub fn launch_ephemeral_sandbox(
+    line: &FixedLineConfig,
+    probe: Option<&ProbeReport>,
+    preferred_browser: Option<BrowserKind>,
+    startup_url: Option<&str>,
+    local_api_port: u16,
+) -> Result<(u32, String, String)> {
+    let browsers = discover_browsers();
+    let pref = preferred_browser.unwrap_or(BrowserKind::Chrome);
+    let found = browsers
+        .iter()
+        .find(|b| b.kind == pref)
+        .or_else(|| {
+            if matches!(pref, BrowserKind::Camoufox | BrowserKind::CloakBrowser) {
+                None
+            } else {
+                browsers.first()
+            }
+        })
+        .ok_or_else(|| {
+            if matches!(pref, BrowserKind::Camoufox | BrowserKind::CloakBrowser) {
+                anyhow::anyhow!("未在本机检测到所请求的隐身内核 ({pref:?})，为防指纹暴露已拒绝降级启动普通浏览器")
+            } else {
+                anyhow::anyhow!("未在本机找到可用浏览器（Chrome / Edge / Brave / Firefox）")
+            }
+        })?;
+
+    let sandbox_id = format!("tmp_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    let profile_dir = ephemeral_profiles_root()?.join(&sandbox_id);
+    fs::create_dir_all(&profile_dir)?;
+
+    let api_port = if local_api_port == 0 { 18199 } else { local_api_port };
+    let temp_ws = WorkspaceConfig {
+        id: sandbox_id.clone(),
+        name: format!("临时沙盒 ({})", line.name),
+        kind: WorkspaceKind::Browser,
+        line_id: line.id.clone(),
+        preset_id: None,
+        category: Some("ephemeral".to_owned()),
+        browser: Some(found.kind),
+        startup_urls: startup_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| vec![s.to_owned()])
+            .unwrap_or_else(|| vec![format!("http://127.0.0.1:{api_port}/verify?port={}", line.local_port)]),
+        project_dir: None,
+        app_command: None,
+        preflight_check: false,
+        block_webrtc_leak: true,
+        disable_quic: true,
+        align_timezone_lang: true,
+        cdp_enabled: false,
+        cdp_port: None,
+        custom_browser_path: None,
+        created_at: chrono::Utc::now(),
+    };
+
+    let mut cmd = Command::new(&found.executable);
+    let is_gecko = matches!(found.kind, BrowserKind::Firefox | BrowserKind::Camoufox);
+    if is_gecko {
+        let user_js = build_firefox_user_js(&temp_ws, line, probe);
+        fs::write(profile_dir.join("user.js"), user_js)?;
+        cmd.arg("-no-remote").arg("-profile").arg(&profile_dir);
+        let (tz, _) = resolve_exit_locale_and_tz(&temp_ws, Some(line), probe);
+        if let Some(tz_val) = tz {
+            cmd.env("TZ", tz_val);
+        }
+        for u in &temp_ws.startup_urls {
+            cmd.arg(u);
+        }
+    } else {
+        let (args, tz) = build_chromium_args(&profile_dir, &temp_ws, line, probe);
+        cmd.args(args);
+        if let Some(tz_val) = tz {
+            cmd.env("TZ", tz_val);
+        }
+    }
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("启动临时沙盒浏览器失败: {}", found.executable))?;
+    let pid = child.id();
+
+    let cleanup_dir = profile_dir.clone();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        // Give Chromium helper children a brief moment to release locks before wiping temp directory
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            if !crate::snapshots::has_browser_profile_lock(&cleanup_dir)
+                && fs::remove_dir_all(&cleanup_dir).is_ok()
+            {
+                return;
+            }
+        }
+        let _ = fs::remove_dir_all(&cleanup_dir);
+    });
+
+    Ok((
+        pid,
+        sandbox_id,
+        format!(
+            "已启动阅后即焚临时沙盒（{} · PID {} · 绑定 :{}），关闭窗口后将自动彻底销毁全部 Cookie 与缓存",
+            found.name, pid, line.local_port
+        ),
+    ))
+}
+
 #[cfg(windows)]
 fn resolve_windows_desktop_dir() -> Result<PathBuf> {
     use winreg::RegKey;
@@ -787,6 +1053,7 @@ mod tests {
             enabled: true,
             chain_mode: ChainMode::UpstreamChain,
             jump: None,
+            ssh_jump: None,
             exit: ProxyEndpoint {
                 protocol: ProxyProtocol::Socks5,
                 host: "203.0.113.10".to_owned(),
@@ -813,6 +1080,10 @@ mod tests {
             tags: Vec::new(),
             standby: false,
             domain_guard: anchor_gateway::LineDomainGuard::default(),
+            sticky_session: None,
+            auto_failover_standby: false,
+            failover_consecutive_threshold: 3,
+            created_at: None,
             note: String::new(),
         }
     }
@@ -831,6 +1102,7 @@ mod tests {
             app_command: None,
             preflight_check: true,
             block_webrtc_leak: true,
+            disable_quic: true,
             align_timezone_lang: true,
             cdp_enabled: true,
             cdp_port: Some(9225),

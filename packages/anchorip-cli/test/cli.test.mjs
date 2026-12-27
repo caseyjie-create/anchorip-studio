@@ -8,8 +8,11 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
   buildChildProcessEnv,
+  buildProxyEnvPatch,
   buildSpawnSpec,
+  fetchDeepDoctor,
   findProjectConfig,
+  inspectLocalEnvConflicts,
   launchWorkspaceViaApi,
   parsePairingInput,
   verifyLineForRun,
@@ -176,6 +179,23 @@ test('Fail-Closed refuses run when target line is pausedByLock, missing snapshot
         }),
       }),
     (err) => err.exitCode === 2 && /strict_mode/.test(err.message),
+  )
+
+  // Missing probe (`probes: {}`) under strictMode + exactIpLock must also fail closed
+  await assert.rejects(
+    () =>
+      verifyLineForRun({
+        port: 18199,
+        token: 'ast_test',
+        targetLineId: 'line_us_01',
+        verifyExit: true,
+        strictMode: true,
+        fetchImpl: async () => ({
+          ok: true,
+          json: async () => ({ ...mockPayload('active'), probes: {} }),
+        }),
+      }),
+    (err) => err.exitCode === 2 && /首次出口体检/.test(err.message),
   )
 
   // Opt-out disables NODE_USE_ENV_PROXY cleanly AND deletes inherited parent NODE_USE_ENV_PROXY=1
@@ -381,4 +401,43 @@ test('launchWorkspaceViaApi enforces Fail-Closed line state, rejects non-browser
       }),
     (err) => err.exitCode === 2 && /未绑定/.test(err.message),
   )
+})
+
+test('inspectLocalEnvConflicts and fetchDeepDoctor detect conflicting proxy vars and query deep endpoint', async () => {
+  const issues = inspectLocalEnvConflicts({
+    HTTP_PROXY: 'http://alice:super_secret_pw@127.0.0.1:18100',
+    http_proxy: 'http://127.0.0.1:7897',
+    NO_PROXY: '127.0.0.1,*',
+    no_proxy: '*',
+  })
+  assert.equal(issues.length, 3)
+  assert.ok(!issues.some((m) => m.includes('super_secret_pw')))
+  assert.ok(issues.some((m) => m.includes('http://***@127.0.0.1:18100')))
+  assert.ok(issues.some((m) => m.includes('NO_PROXY=127.0.0.1,*')))
+  assert.ok(issues.some((m) => m.includes('no_proxy=*')))
+
+  const patch = buildProxyEnvPatch({ name: 'US', localPort: 18101 })
+  assert.equal(patch.NO_PROXY, '127.0.0.1,localhost')
+  assert.equal(patch.no_proxy, '127.0.0.1,localhost')
+
+  const deep = await fetchDeepDoctor({
+    port: 18199,
+    token: 'ast_test',
+    fetchImpl: async (url) => {
+      assert.ok(url.endsWith('/api/v1/doctor/deep'))
+      return {
+        ok: true,
+        json: async () => ({
+          smartRouterListening: true,
+          smartRouterPort: 18100,
+          wslBridgeEnabled: true,
+          wslSubnets: ['172.24.160.0/20'],
+          bypassLeakProcessCount: 0,
+          envIssues: [],
+        }),
+      }
+    },
+  })
+  assert.equal(deep.smartRouterListening, true)
+  assert.equal(deep.smartRouterPort, 18100)
 })

@@ -2,7 +2,7 @@ import { listen } from '@tauri-apps/api/event'
 import { CheckCircle2, Download, ShieldAlert, Sparkles, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { batchVerifyProxies, isTauri } from '../api'
-import { maskIpDisplay } from '../data/geo-places'
+import { maskFreeTextIpsAndPorts, maskIpDisplay } from '../data/geo-places'
 import type {
   BatchVerifyCandidateResult,
   BatchVerifySummary,
@@ -88,15 +88,21 @@ export function BatchVerifyModal({
   useEffect(() => {
     if (!open || !isTauri()) return
     const activeRunSnapshot = runIdRef.current
+    let disposed = false
     let unlisten: (() => void) | undefined
     void listen<BatchVerifyProgressPayload>('anchorip://batch-verify-progress', (ev) => {
-      if (runIdRef.current >= activeRunSnapshot) {
+      if (!disposed && runIdRef.current >= activeRunSnapshot) {
         setProgress({ completed: ev.payload.completed, total: ev.payload.total })
       }
     }).then((fn) => {
-      unlisten = fn
+      if (disposed) {
+        fn()
+      } else {
+        unlisten = fn
+      }
     })
     return () => {
+      disposed = true
       unlisten?.()
     }
   }, [open])
@@ -417,7 +423,9 @@ export function BatchVerifyModal({
                       </td>
                       <td className="mono">
                         <div style={{ fontWeight: 600 }}>{item.label}</div>
-                        <div className="muted" style={{ fontSize: 11 }}>{item.redactedEndpoint}</div>
+                        <div className="muted" style={{ fontSize: 11 }}>
+                          {maskFreeTextIpsAndPorts(item.redactedEndpoint, privacyMasked)}
+                        </div>
                       </td>
                       <td className="mono">
                         <div>
@@ -478,7 +486,7 @@ export function BatchVerifyModal({
                           )}
                           {!item.report.ok && (
                             <span className="muted" style={{ fontSize: 11 }}>
-                              {(item.report.error ?? item.report.verdict).slice(0, 48)}
+                              {maskFreeTextIpsAndPorts(item.report.error ?? item.report.verdict, privacyMasked).slice(0, 48)}
                             </span>
                           )}
                         </div>

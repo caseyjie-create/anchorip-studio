@@ -276,6 +276,8 @@ let cfg = { port: 18199, token: '', pacEnabled: false, sniffEnabled: true }
 let currentTabId = null
 let currentDomain = ''
 let currentRootDomain = ''
+let currentTempPattern = null
+let currentMatchedRuleDomain = null
 let currentBundle = null
 let latestStatus = null
 let pendingSuggestion = null
@@ -348,6 +350,21 @@ function isBypassedHost(hostname, status) {
   return pool.some((d) => domainMatches(hostname, d))
 }
 
+function findActiveTempRoute(hostname, status) {
+  if (!hostname || !Array.isArray(status?.tempRoutes)) return null
+  const now = Date.now()
+  return (
+    status.tempRoutes.find((r) => {
+      if (!r?.pattern || !r?.lineId) return false
+      if (r.expiresAt) {
+        const exp = Date.parse(r.expiresAt)
+        if (Number.isFinite(exp) && exp <= now) return false
+      }
+      return domainMatches(hostname, r.pattern)
+    }) || null
+  )
+}
+
 function parseIpv4Uint(ip) {
   const parts = String(ip || '').trim().split('.')
   if (parts.length !== 4) return null
@@ -362,14 +379,19 @@ function parseIpv4Uint(ip) {
 }
 
 function domainMatches(host, ruleDomain) {
-  const h = String(host || '').trim().replace(/^\[|\]$/g, '').toLowerCase()
-  const r = String(ruleDomain || '').trim().replace(/^\*\./, '').replace(/^\.+/, '').toLowerCase()
+  const h = String(host || '').trim().replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase()
+  const r = String(ruleDomain || '')
+    .trim()
+    .replace(/^\*\./, '')
+    .replace(/^\.+/, '')
+    .replace(/\.+$/, '')
+    .toLowerCase()
   if (!h || !r) return false
   if (r.includes('/')) {
     const [netStr, prefixStr] = r.split('/')
     const netInt = parseIpv4Uint(netStr)
     const hostInt = parseIpv4Uint(h)
-    const prefix = Number(prefixStr)
+    const prefix = /^\d{1,2}$/.test(prefixStr || '') ? Number(prefixStr) : NaN
     if (netInt !== null && hostInt !== null && Number.isInteger(prefix) && prefix >= 0 && prefix <= 32) {
       const mask = prefix === 0 ? 0 : (~0 << (32 - prefix)) >>> 0
       return ((hostInt & mask) >>> 0) === ((netInt & mask) >>> 0)
@@ -618,18 +640,44 @@ async function refreshAll() {
     verdictCard.className = 'card verdict-neutral'
 
     if (!currentDomain) {
+      currentTempPattern = null
+      currentMatchedRuleDomain = null
       $('cur-match').textContent = '⚪ 当前为浏览器内置页或本地回环页（不走外部代理）'
+      if ($('cur-attribution')) $('cur-attribution').textContent = ''
       $('cur-observe').textContent = ''
     } else {
       const obs = await apiFetch(`/api/v1/observe?domain=${encodeURIComponent(currentDomain)}`)
-      const matched = obs.matchedRule
+      currentTempPattern = obs.tempOverride?.pattern || null
+      currentMatchedRuleDomain = obs.matchedRule?.domain || null
+      const matched = obs.tempOverride
+        ? { domain: obs.tempOverride.pattern, lineId: obs.tempOverride.lineId, isTemp: true, expiresAt: obs.tempOverride.expiresAt }
+        : obs.matchedRule
+      const attrEl = $('cur-attribution')
+      const tempClearBtn = $('temp-clear-btn')
+      if (tempClearBtn) {
+        if (obs.tempOverride) tempClearBtn.classList.remove('hidden')
+        else tempClearBtn.classList.add('hidden')
+      }
+      if (attrEl && obs.ruleAttribution) {
+        const a = obs.ruleAttribution
+        if (a.source === 'temp_override') {
+          const leftMins = a.expiresAt ? Math.max(1, Math.ceil((Date.parse(a.expiresAt) - Date.now()) / 60000)) : 15
+          attrEl.textContent = `规则归因：⏱ 15分钟临时试走 (${a.ruleDomain} → ${a.lineName || a.lineId}，剩余约 ${leftMins} 分钟)`
+        } else if (a.source === 'bypass') {
+          attrEl.textContent = `规则归因：⚡ 省流排除直连 (${a.ruleDomain})`
+        } else if (a.source === 'pac_rule') {
+          attrEl.textContent = `规则归因：📌 永久 PAC 规则 (${a.ruleDomain} → ${a.lineName || a.lineId})`
+        } else {
+          attrEl.textContent = '规则归因：默认未命中（沿用当前网络）'
+        }
+      }
       if (cfg.pacEnabled && sovereignty.hijackedByOther) {
         verdictCard.className = 'card verdict-err'
         $('cur-match').textContent = '🔴 代理控制权被其他扩展抢占（当前未走固定 IP！）'
         lockAlert.textContent =
           '🔴 严重警告：检测到 SwitchyOmega / ZeroOmega / 其他代理扩展或系统策略接管了浏览器代理设置，AnchorIP PAC 当前无法生效！请停用冲突的代理扩展后重新启用。'
         lockAlert.classList.remove('hidden')
-      } else if (obs.bypassedBy) {
+      } else if (obs.bypassedBy && !obs.tempOverride) {
         verdictCard.className = 'card verdict-warn'
         if (obs.overriddenPacRule) {
           $('cur-match').textContent = `⚠️ 直连覆盖：已被省流规则 (${obs.bypassedBy}) 置顶改为直连`
@@ -810,11 +858,14 @@ async function refreshSubdomainSniffer() {
   const bypassedHosts = []
   const unboundHosts = []
   for (const h of hosts) {
-    if (isBypassedHost(h, latestStatus)) {
+    const tempHit = Boolean(findActiveTempRoute(h, latestStatus))
+    if (!tempHit && isBypassedHost(h, latestStatus)) {
       bypassedHosts.push(h)
       continue
     }
-    const isBound = pacRules.some((r) => r.enabled && domainMatches(h, r.domain))
+    const isBound =
+      tempHit ||
+      pacRules.some((r) => r.enabled && domainMatches(h, r.domain))
     if (isBound) boundHosts.push(h)
     else unboundHosts.push(h)
   }
@@ -945,6 +996,39 @@ $('bind-btn').addEventListener('click', () => {
   void bindTargetDomain(currentDomain)
 })
 
+$('temp-route-btn')?.addEventListener('click', async () => {
+  const target = currentRootDomain || currentDomain
+  if (!target) return showMsg('当前标签页无法临时试走', true)
+  const lineId = $('line-select').value
+  if (!lineId) return showMsg('请先在客户端添加固定专线', true)
+  try {
+    const res = await apiFetch('/api/v1/temp-route', {
+      method: 'POST',
+      body: JSON.stringify({ domain: target, lineId, ttlMins: 15 }),
+    })
+    await applyChromePac(res.pacScript, res.pacHash)
+    showMsg(`⏱ 已为 ${target} 开启 15 分钟临时试走（不写入永久规则，到期自动恢复）`)
+    await refreshAll()
+  } catch (err) {
+    showMsg(err.message, true)
+  }
+})
+
+$('temp-clear-btn')?.addEventListener('click', async () => {
+  const target = currentTempPattern || currentRootDomain || currentDomain
+  if (!target) return
+  try {
+    const res = await apiFetch(`/api/v1/temp-route?domain=${encodeURIComponent(target)}`, {
+      method: 'DELETE',
+    })
+    if (cfg.pacEnabled) await applyChromePac(res.pacScript, res.pacHash)
+    showMsg(`已取消 ${target} 的临时试走覆盖`)
+    await refreshAll()
+  } catch (err) {
+    showMsg(err.message, true)
+  }
+})
+
 $('bundle-btn').addEventListener('click', async () => {
   if (!currentBundle) return
   const lineId = $('line-select').value
@@ -971,6 +1055,7 @@ $('unbind-btn').addEventListener('click', async () => {
   try {
     const targets = new Set([currentDomain])
     if (currentRootDomain) targets.add(currentRootDomain)
+    if (currentMatchedRuleDomain) targets.add(currentMatchedRuleDomain)
     if (currentBundle && Array.isArray(latestStatus?.pacRules)) {
       for (const bd of currentBundle.domains) {
         if (latestStatus.pacRules.some((r) => domainMatches(bd, r.domain) || domainMatches(r.domain, bd))) {
@@ -983,9 +1068,14 @@ $('unbind-btn').addEventListener('click', async () => {
       list.length > 1
         ? `domains=${encodeURIComponent(list.join(','))}`
         : `domain=${encodeURIComponent(currentDomain)}`
-    const res = await apiFetch(`/api/v1/pac-rules?${query}`, {
+    let res = await apiFetch(`/api/v1/pac-rules?${query}`, {
       method: 'DELETE',
     })
+    if (currentTempPattern) {
+      res = await apiFetch(`/api/v1/temp-route?domain=${encodeURIComponent(currentTempPattern)}`, {
+        method: 'DELETE',
+      })
+    }
     if (cfg.pacEnabled) await applyChromePac(res.pacScript, res.pacHash)
     else notifyBackground('SYNC_NOW')
     showMsg(`已解绑 ${currentRootDomain || currentDomain}`)
@@ -1037,6 +1127,7 @@ $('check-btn').addEventListener('click', () => {
 
 $('reset-pair').addEventListener('click', async () => {
   cfg.token = ''
+  if ($('pair-input')) $('pair-input').value = ''
   await chrome.storage.local.remove(['studioToken', 'lastStatus', 'lastPacHash'])
   $('pair-box').classList.remove('hidden')
   $('main-box').classList.add('hidden')

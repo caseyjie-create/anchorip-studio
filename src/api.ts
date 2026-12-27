@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import type {
+  AgentLeaseRecord,
   AlertSettings,
   AntidetectAuditReport,
   AntidetectProfileBinding,
@@ -10,32 +11,60 @@ import type {
   AntidetectUpdateResult,
   AppRouteBinding,
   AppRouterStatus,
+  AsnRadarReport,
   AssociationRiskCheck,
   BatchVerifySummary,
+  BrowserKind,
   ChainMode,
+  ConnectionRecord,
+  CookieExportResult,
+  CookieImportResult,
   DashboardState,
+  DeepDoctorReport,
+  DetectedStickyTemplate,
+  DualStackCheckResult,
   FixedLineConfig,
+  HealthTimelineSlot,
   L2TelemetryPayload,
   LanFirewallStatus,
+  LineBenchmarkReport,
   LineDiagnosisReport,
+  LineHealthSummary,
   LineRuntimeSnapshot,
   LocalRoutingPresetsResponse,
+  McpControlSettings,
   McpInstallResult,
+  PortfolioRoiSummary,
   ProbeReport,
   ProcessBypassAudit,
   ProtectionMode,
   ProviderCatalog,
+  ProviderRadarItem,
   ProxyEndpoint,
+  RemotePanelPairInfo,
   RemoteRoutingPresets,
   RouteVerifyResult,
+  SceneRoutine,
   SiteCheckResult,
+  SmartRouteRule,
+  SmartRouterSettings,
+  SmartRouterSnapshot,
+  SshJumpConfig,
+  SshJumpTestResult,
   StarPromptStatus,
+  StickyRollResult,
   StudioConfig,
   SyncActionResult,
   SyncDirSettings,
+  TrafficLedgerSnapshot,
   UpstreamHealth,
   UpstreamSettings,
+  VpsDeployLogEvent,
+  VpsDeployRequest,
+  VpsDeployResult,
   WorkspaceConfig,
+  WorkspaceSnapshotMeta,
+  WslBridgeSnippet,
 } from './types'
 
 export const isTauri = () =>
@@ -283,12 +312,24 @@ export async function probeLineSites(params: {
   customUrls?: string[] | null
 }): Promise<SiteCheckResult[]> {
   if (!isTauri()) {
-    const mock = previewSiteProbesForSuite(params.suite, params.customUrls ?? [])
+    const fresh = previewSiteProbesForSuite(params.suite, params.customUrls ?? [])
+    const isSingle = params.suite.trim().toLowerCase().startsWith('single:')
+    const merged = isSingle
+      ? (() => {
+          const existing = [...(previewState.siteProbes[params.lineId] ?? [])]
+          for (const item of fresh) {
+            const idx = existing.findIndex((x) => x.id === item.id)
+            if (idx >= 0) existing[idx] = item
+            else existing.push(item)
+          }
+          return existing
+        })()
+      : fresh
     previewState = {
       ...previewState,
-      siteProbes: { ...previewState.siteProbes, [params.lineId]: mock },
+      siteProbes: { ...previewState.siteProbes, [params.lineId]: merged },
     }
-    return mock
+    return merged
   }
   return invoke<SiteCheckResult[]>('probe_line_sites', params)
 }
@@ -354,7 +395,25 @@ export async function setLineLockBaseline(params: {
   lockedIp: string | null
   lockedCountryCode: string | null
 }): Promise<StudioConfig> {
-  if (!isTauri()) return previewState.config
+  if (!isTauri()) {
+    previewState = {
+      ...previewState,
+      config: {
+        ...previewState.config,
+        lines: previewState.config.lines.map((l) =>
+          l.id === params.lineId
+            ? {
+                ...l,
+                protectionMode: params.protectionMode,
+                lockedIp: params.lockedIp,
+                lockedCountryCode: params.lockedCountryCode,
+              }
+            : l,
+        ),
+      },
+    }
+    return previewState.config
+  }
   return invoke<StudioConfig>('set_line_lock_baseline', params)
 }
 
@@ -392,7 +451,27 @@ export async function toggleLinePause(
   lineId: string,
   paused: boolean,
 ): Promise<LineRuntimeSnapshot[]> {
-  if (!isTauri()) return previewState.snapshots
+  if (!isTauri()) {
+    previewState = {
+      ...previewState,
+      config: {
+        ...previewState.config,
+        lines: previewState.config.lines.map((l) =>
+          l.id === lineId ? { ...l, manualPaused: paused } : l,
+        ),
+      },
+      snapshots: previewState.snapshots.map((s) =>
+        s.lineId === lineId
+          ? {
+              ...s,
+              gateState: paused ? 'pausedManual' : 'active',
+              pauseReason: paused ? '已手动暂停该专线转发' : null,
+            }
+          : s,
+      ),
+    }
+    return previewState.snapshots
+  }
   return invoke<LineRuntimeSnapshot[]>('toggle_line_pause', { lineId, paused })
 }
 
@@ -577,7 +656,7 @@ export async function previewTelemetryPayload(): Promise<L2TelemetryPayload> {
       schemaVersion: 2,
       deviceHash: '9f84c2a17e0d5b31a6c8e412',
       installCohortDate: '2026-12-25',
-      appVersion: '1.2.0',
+      appVersion: '1.3.0',
       buildChannel: 'official',
       os: 'windows',
       arch: 'x86_64',
@@ -779,18 +858,150 @@ export async function diagnoseLineConnectivity(lineId: string): Promise<LineDiag
   if (!isTauri()) {
     const line = previewState.config.lines.find((l) => l.id === lineId) ?? previewState.config.lines[0]
     const probe = line ? previewState.probes[line.id] : undefined
+    const exitIp = probe?.exitIp ?? '203.0.113.18'
     return {
       lineId,
       rootCause: 'ok',
-      summary: `当前专线「${line?.name ?? ''}」连接正常（实测出口 ${probe?.exitIp ?? '203.0.113.18'}），若偶发卡顿可点击体检刷新。`,
+      summary: `当前专线「${line?.name ?? ''}」连接正常（实测出口 ${exitIp}），若偶发卡顿可点击体检刷新。`,
       suggestedChainMode: null,
       steps: [
         { title: '1. 检查本机前置上网通道', ok: true, detail: '本机前置上网通道在线 (:7897 · 64ms)。' },
-        { title: '2. 实测当前连接方式握手与出口', ok: true, detail: `已成功打通，返回固定出口 ${probe?.exitIp ?? '203.0.113.18'}。` },
+        { title: '2. 实测当前连接方式握手与出口', ok: true, detail: `已成功打通，返回固定出口 ${exitIp}。` },
+      ],
+      stages: [
+        {
+          id: 'local_port',
+          title: '第 1 跳 · 本机混合监听口',
+          titleEn: 'Hop 1 · Local Mixed Listener',
+          status: 'ok',
+          latencyMs: 1,
+          detail: `127.0.0.1:${line?.localPort ?? 18101} 监听正常，闸门放行中`,
+          detailEn: `127.0.0.1:${line?.localPort ?? 18101} listening & gate active`,
+        },
+        {
+          id: 'upstream_hop',
+          title: '第 2 跳 · 本机前置上网通道',
+          titleEn: 'Hop 2 · Local Upstream Gateway',
+          status: line?.chainMode === 'direct' ? 'skipped' : 'ok',
+          latencyMs: line?.chainMode === 'direct' ? null : 64,
+          detail:
+            line?.chainMode === 'direct'
+              ? '当前为直连模式，无需经过本机前置代理'
+              : '本机前置代理 127.0.0.1:7897 握手成功',
+          detailEn:
+            line?.chainMode === 'direct'
+              ? 'Skipped in Direct mode'
+              : 'Local upstream 127.0.0.1:7897 reachable',
+        },
+        {
+          id: 'jump_vps',
+          title: '第 3 跳 · 海外跳板 VPS',
+          titleEn: 'Hop 3 · Overseas Jump VPS',
+          status: line?.chainMode === 'jumpChain' ? 'ok' : 'skipped',
+          latencyMs: line?.chainMode === 'jumpChain' ? 118 : null,
+          detail:
+            line?.chainMode === 'jumpChain'
+              ? `跳板机 ${line.jump?.host ?? 'VPS'}:${line.jump?.port ?? 1080} 认证通过`
+              : '当前为免跳板模式，直接转发至静态住宅出口',
+          detailEn:
+            line?.chainMode === 'jumpChain'
+              ? 'Jump VPS SOCKS5 authenticated'
+              : 'Skipped (no Jump VPS required)',
+        },
+        {
+          id: 'exit_purity',
+          title: '终点 · 静态住宅出口与防轮换',
+          titleEn: 'Exit · Static Residential IP',
+          status: 'ok',
+          latencyMs: probe?.latencyMs ?? 172,
+          detail: `实测出口 ${exitIp} (${probe?.countryCode ?? 'US'})，多源一致`,
+          detailEn: `Verified exit ${exitIp} (${probe?.countryCode ?? 'US'})`,
+        },
       ],
     }
   }
   return invoke<LineDiagnosisReport>('diagnose_line_connectivity', { lineId })
+}
+
+export async function pollGatewayConnectionsSince(
+  sinceMs: number,
+  lineId?: string | null,
+): Promise<ConnectionRecord[]> {
+  if (!isTauri()) {
+    const scoped = lineId && lineId !== 'all' ? lineId : null
+    return previewState.connections.filter(
+      (c) =>
+        (c.active || new Date(c.startedAt).getTime() >= sinceMs) &&
+        (!scoped || c.lineId === scoped),
+    )
+  }
+  return invoke<ConnectionRecord[]>('poll_gateway_connections_since', {
+    sinceMs,
+    lineId: lineId ?? null,
+  })
+}
+
+export async function clearLineHealthHistory(
+  lineId: string,
+): Promise<Record<string, LineHealthSummary>> {
+  if (!isTauri()) {
+    const next = { ...previewState.healthSummaries }
+    delete next[lineId]
+    previewState = { ...previewState, healthSummaries: next }
+    return next
+  }
+  return invoke<Record<string, LineHealthSummary>>('clear_line_health_history', { lineId })
+}
+
+export async function checkLineIpFamilies(lineId: string): Promise<DualStackCheckResult> {
+  if (!isTauri()) {
+    const line = previewState.config.lines.find((l) => l.id === lineId)
+    const probe = previewState.probes[lineId]
+    const v4 = probe?.exitIp ?? line?.lockedIp ?? '203.0.113.18'
+    return {
+      lineId,
+      ipv4Ok: true,
+      ipv4Exit: v4,
+      ipv4LatencyMs: probe?.latencyMs ?? 168,
+      ipv4MatchesLock: true,
+      ipv6Reachable: false,
+      ipv6Exit: null,
+      ipv6LatencyMs: null,
+      verdictLevel: 'ok',
+      summary: `纯净单栈 IPv4 出口 (${v4})，代理侧未透出 IPv6，无双栈分流串号风险。`,
+      summaryEn: `Clean single-stack IPv4 exit (${v4}); IPv6 disabled on proxy exit (no dual-stack leak).`,
+      checkedAt: new Date().toISOString(),
+    }
+  }
+  return invoke<DualStackCheckResult>('check_line_ip_families', { lineId })
+}
+
+export async function deployVpsJumpGost(request: VpsDeployRequest): Promise<VpsDeployResult> {
+  if (!isTauri()) {
+    const demoFp = 'SHA256:nThbg6kXUpJWGl7E1IGOCspRomTxdCARLviKw6E5SY8'
+    if (!request.expectedHostFingerprint) {
+      throw new Error(
+        `SSH_HOST_KEY_VERIFY_REQUIRED|host=${request.host}:${request.sshPort}|alg=ssh-ed25519|fingerprint=${demoFp}|预览模式首次连接服务器指纹核验`,
+      )
+    }
+    return {
+      host: request.host,
+      port: request.socksPort,
+      username: 'aip_demo01',
+      password: 'PreviewGeneratedPass24',
+      protocol: 'socks5',
+    }
+  }
+  return invoke<VpsDeployResult>('deploy_vps_jump_gost', { request })
+}
+
+export async function subscribeVpsDeployLogs(
+  onEvent: (ev: VpsDeployLogEvent) => void,
+): Promise<() => void> {
+  if (!isTauri()) return () => {}
+  return listen<VpsDeployLogEvent>('anchorip://vps-deploy-log', (event) => {
+    if (event.payload) onEvent(event.payload)
+  })
 }
 
 export async function verifyTargetRoute(
@@ -974,8 +1185,14 @@ const previewCatalog: ProviderCatalog = {
             '支持 HTTP 和 SOCKS5 协议，多月订阅享阶梯折扣',
             '中文后台，支持支付宝与微信支付按汇率结算',
           ],
+          highlightsEn: [
+            'HTTP & SOCKS5 supported with multi-month tiered discounts',
+            'Alipay & WeChat Pay supported with clear region selection',
+          ],
           tags: ['稳定', '国内友好'],
+          tagsEn: ['Stable', 'Alipay/WeChat'],
           payments: ['支付宝', '微信支付'],
+          paymentsEn: ['Alipay', 'WeChat Pay'],
           ctaText: '查看 IPDeep',
           ctaTextEn: 'Visit IPDeep',
           url: 'https://api.anchor-ip.cc/go/ipdeep',
@@ -1000,8 +1217,11 @@ const previewCatalog: ProviderCatalog = {
           summary: '按地区和运营商选购长期使用的静态 IP。',
           summaryEn: 'Select long-term static ISP proxies by region and carrier.',
           highlights: ['可选不同租期', '部分地区可细选运营商'],
+          highlightsEn: ['Flexible lease terms', 'Carrier-level selection in key regions'],
           tags: ['便宜'],
+          tagsEn: ['Budget'],
           payments: ['支付宝', '信用卡'],
+          paymentsEn: ['Alipay', 'Credit Card'],
           ctaText: '查看 Cliproxy',
           ctaTextEn: 'Visit Cliproxy',
           url: 'https://api.anchor-ip.cc/go/cliproxy',
@@ -1018,12 +1238,19 @@ const previewCatalog: ProviderCatalog = {
           order: 30,
           highlight: 'none',
           positionTag: '单 IP 起购',
+          positionTagEn: 'Single-IP Starter',
           price: '$2.99 / 单 IP',
+          priceEn: '$2.99 / IP',
           summary: '可先买一个地址测试，再按使用量增加数量。',
+          summaryEn: 'Test with a single dedicated static IP first and scale on demand.',
           highlights: ['支持 HTTP 和 SOCKS5'],
+          highlightsEn: ['HTTP & SOCKS5 supported'],
           tags: ['便宜', '国内友好'],
+          tagsEn: ['Budget', 'Alipay'],
           payments: ['支付宝', 'PayPal', '信用卡'],
+          paymentsEn: ['Alipay', 'PayPal', 'Credit Card'],
           ctaText: '查看 MarsProxies',
+          ctaTextEn: 'Visit MarsProxies',
           url: 'https://api.anchor-ip.cc/go/marsproxies',
         },
         {
@@ -1032,12 +1259,19 @@ const previewCatalog: ProviderCatalog = {
           order: 40,
           highlight: 'none',
           positionTag: '多种租期',
+          positionTagEn: 'Multi-Duration Plans',
           price: '$15 / 5 IP · 30 天',
+          priceEn: '$15 / 5 IPs · 30d',
           summary: '多个工作空间需要独立地址时，可按数量和期限选购。',
+          summaryEn: 'Bundle multiple static ISP addresses across flexible lease periods.',
           highlights: ['不限流量，支持 SOCKS5'],
+          highlightsEn: ['Unmetered bandwidth with SOCKS5'],
           tags: ['国内友好', '稳定'],
+          tagsEn: ['Alipay/WeChat', 'Stable'],
           payments: ['支付宝', '微信支付', 'PayPal'],
+          paymentsEn: ['Alipay', 'WeChat Pay', 'PayPal'],
           ctaText: '查看 IPRoyal',
+          ctaTextEn: 'Visit IPRoyal',
           url: 'https://api.anchor-ip.cc/go/iproyal',
         },
         {
@@ -1046,12 +1280,19 @@ const previewCatalog: ProviderCatalog = {
           order: 50,
           highlight: 'none',
           positionTag: '独享静态出口',
+          positionTagEn: 'Dedicated Static Exit',
           price: '$7.99 / 月起',
+          priceEn: 'From $7.99 / mo',
           summary: '可按目标国家选择独享住宅代理，支持 HTTP 和 SOCKS5。',
+          summaryEn: 'Dedicated country-specific residential proxies with HTTP and SOCKS5.',
           highlights: ['支持 HTTP 和 SOCKS5'],
+          highlightsEn: ['HTTP & SOCKS5 supported'],
           tags: ['国内友好'],
+          tagsEn: ['Alipay/WeChat'],
           payments: ['支付宝', '微信支付', 'USDT'],
+          paymentsEn: ['Alipay', 'WeChat Pay', 'USDT'],
           ctaText: '查看 IPFoxy',
+          ctaTextEn: 'Visit IPFoxy',
           url: 'https://api.anchor-ip.cc/go/ipfoxy',
         },
       ],
@@ -1075,12 +1316,19 @@ const previewCatalog: ProviderCatalog = {
           badge: '推荐',
           badgeEn: 'Pick',
           positionTag: '年付 KVM',
+          positionTagEn: 'Annual KVM VPS',
           price: '$21.99 / 年起',
+          priceEn: 'From $21.99 / yr',
           summary: '年付入门套餐可作轻量跳板，购买前确认机房库存。',
+          summaryEn: 'Entry-level annual KVM VPS suitable as a lightweight 3-hop jump host.',
           highlights: ['1 GB 内存，20 GB SSD'],
+          highlightsEn: ['1 GB RAM, 20 GB SSD'],
           tags: ['便宜', '国内友好'],
+          tagsEn: ['Budget', 'Alipay'],
           payments: ['支付宝', 'PayPal', 'USDT'],
+          paymentsEn: ['Alipay', 'PayPal', 'USDT'],
           ctaText: '查看 RackNerd',
+          ctaTextEn: 'Visit RackNerd',
           url: 'https://api.anchor-ip.cc/go/racknerd',
         },
         {
@@ -1092,12 +1340,19 @@ const previewCatalog: ProviderCatalog = {
           badge: '推荐',
           badgeEn: 'Pick',
           positionTag: '多机房 KVM',
+          positionTagEn: 'Multi-DC KVM VPS',
           price: '$99.99 / 年 · 40 GB',
+          priceEn: '$99.99 / yr · 40 GB',
           summary: '可用 KiwiVM 管理服务器，部分套餐支持迁移机房。',
+          summaryEn: 'Managed via KiwiVM with datacenter migration on eligible plans.',
           highlights: ['含独立 IPv4'],
+          highlightsEn: ['Dedicated IPv4 included'],
           tags: ['稳定'],
+          tagsEn: ['Stable'],
           payments: ['PayPal', '信用卡'],
+          paymentsEn: ['PayPal', 'Credit Card'],
           ctaText: '查看搬瓦工',
+          ctaTextEn: 'Visit BandwagonHost',
           url: 'https://api.anchor-ip.cc/go/bandwagonhost',
         },
       ],
@@ -1121,12 +1376,19 @@ const previewCatalog: ProviderCatalog = {
           badge: '推荐',
           badgeEn: 'Pick',
           positionTag: '多账号指纹浏览器',
+          positionTagEn: 'Multi-Account Antidetect',
           price: '含免费环境 / 按环境数计费',
+          priceEn: 'Free tier + per-profile plans',
           summary: '支持批量导入本地端口池代理，为跨境店铺与社媒矩阵提供独立浏览器指纹环境。',
+          summaryEn: 'Batch-imports AnchorIP local port pools for isolated multi-store browser profiles.',
           highlights: ['原生适配 AnchorIP 端口池格式', '支持 Windows / macOS'],
+          highlightsEn: ['Native AnchorIP port-pool CSV/API support', 'Windows & macOS'],
           tags: ['稳定', '国内友好'],
+          tagsEn: ['Stable', 'Alipay/WeChat'],
           payments: ['支付宝', '微信支付', 'PayPal'],
+          paymentsEn: ['Alipay', 'WeChat Pay', 'PayPal'],
           ctaText: '查看 AdsPower',
+          ctaTextEn: 'Visit AdsPower',
           url: 'https://api.anchor-ip.cc/go/adspower',
         },
       ],
@@ -1151,6 +1413,75 @@ export async function clearConnectionRecords(): Promise<void> {
     return
   }
   return invoke<void>('clear_connection_records')
+}
+
+export async function closeActiveConnection(connId: string): Promise<boolean> {
+  if (!isTauri()) {
+    let closed = false
+    const nowIso = new Date().toISOString()
+    previewState = {
+      ...previewState,
+      connections: previewState.connections.map((c) => {
+        if (c.id === connId && c.active) {
+          closed = true
+          return { ...c, active: false, upBps: 0, downBps: 0, closedAt: nowIso }
+        }
+        return c
+      }),
+    }
+    return closed
+  }
+  return invoke<boolean>('close_active_connection', { connId })
+}
+
+export async function closeAllActiveConnections(lineId?: string | null): Promise<number> {
+  if (!isTauri()) {
+    let count = 0
+    const nowIso = new Date().toISOString()
+    const scoped = lineId && lineId !== 'all' ? lineId : null
+    previewState = {
+      ...previewState,
+      connections: previewState.connections.map((c) => {
+        if (c.active && (!scoped || c.lineId === scoped)) {
+          count += 1
+          return { ...c, active: false, upBps: 0, downBps: 0, closedAt: nowIso }
+        }
+        return c
+      }),
+    }
+    return count
+  }
+  return invoke<number>('close_all_active_connections', { lineId: lineId ?? null })
+}
+
+export async function resetTrafficLedger(
+  scope: 'daily' | 'all',
+): Promise<TrafficLedgerSnapshot> {
+  if (!isTauri()) {
+    const emptyPeriod = (key: string) => ({
+      periodKey: key,
+      bytesUp: 0,
+      bytesDown: 0,
+      totalBytes: 0,
+      totalConnections: 0,
+      blockedCount: 0,
+      topDomains: [],
+      topProcesses: [],
+      byLine: [],
+    })
+    const prev = previewState.trafficLedger
+    const next: TrafficLedgerSnapshot = {
+      daily: emptyPeriod(prev?.daily.periodKey ?? '2026-12-26'),
+      monthly:
+        scope === 'all'
+          ? emptyPeriod(prev?.monthly.periodKey ?? '2026-12')
+          : (prev?.monthly ?? emptyPeriod('2026-12')),
+      updatedAt: new Date().toISOString(),
+    }
+    previewState = { ...previewState, trafficLedger: next }
+    return next
+  }
+  return invoke<TrafficLedgerSnapshot>('reset_traffic_ledger', { scope })
 }
 
 export async function checkWorkspaceAssociationRisk(
@@ -1438,7 +1769,7 @@ export async function generateDiagnosticReport(): Promise<string> {
     return JSON.stringify(
       {
         app: 'AnchorIP Studio',
-        version: '1.0.0',
+        version: '1.3.0',
         privacyNote: 'Redacted: zero passwords, tokens, webhook URLs, or full IPs included.',
         lines: previewState.config.lines.length,
         workspaces: previewState.config.workspaces.length,
@@ -1498,6 +1829,13 @@ function previewSiteProbesForSuite(suite: string, customUrls: string[]): SiteChe
       { id: 'openai-api', name: 'OpenAI API', url: 'https://api.openai.com/', category: 'ai', status: 'reachable', httpStatus: 401, latencyMs: 162, detail: 'HTTP 401 · API 网关直通', checkedAt: now },
       { id: 'gemini', name: 'Gemini', url: 'https://gemini.google.com/', category: 'ai', status: 'reachable', httpStatus: 200, latencyMs: 158, detail: 'HTTP 200 · 可直通', checkedAt: now },
     ],
+    social: [
+      { id: 'x-twitter', name: 'X (Twitter)', url: 'https://x.com/', category: 'social', status: 'reachable', httpStatus: 200, latencyMs: 188, detail: 'HTTP 200 · 可直通', checkedAt: now },
+      { id: 'tiktok', name: 'TikTok', url: 'https://www.tiktok.com/', category: 'social', status: 'reachable', httpStatus: 200, latencyMs: 214, detail: 'HTTP 200 · 可直通', checkedAt: now },
+      { id: 'instagram', name: 'Instagram', url: 'https://www.instagram.com/', category: 'social', status: 'reachable', httpStatus: 200, latencyMs: 196, detail: 'HTTP 200 · 可直通', checkedAt: now },
+      { id: 'reddit', name: 'Reddit', url: 'https://www.reddit.com/', category: 'social', status: 'reachable', httpStatus: 200, latencyMs: 209, detail: 'HTTP 200 · 可直通', checkedAt: now },
+      { id: 'discord', name: 'Discord', url: 'https://discord.com/', category: 'social', status: 'reachable', httpStatus: 200, latencyMs: 173, detail: 'HTTP 200 · 可直通', checkedAt: now },
+    ],
     ecommerce: [
       { id: 'amazon', name: 'Amazon Seller', url: 'https://sellercentral.amazon.com/', category: 'ecommerce', status: 'reachable', httpStatus: 200, latencyMs: 245, detail: 'HTTP 200 · 可直通', checkedAt: now },
       { id: 'tiktok-shop', name: 'TikTok Shop', url: 'https://seller-us.tiktok.com/', category: 'ecommerce', status: 'reachable', httpStatus: 200, latencyMs: 230, detail: 'HTTP 200 · 可直通', checkedAt: now },
@@ -1509,16 +1847,34 @@ function previewSiteProbesForSuite(suite: string, customUrls: string[]): SiteChe
       { id: 'paypal', name: 'PayPal', url: 'https://www.paypal.com/', category: 'finance', status: 'reachable', httpStatus: 200, latencyMs: 218, detail: 'HTTP 200 · 可直通', checkedAt: now },
       { id: 'wise', name: 'Wise', url: 'https://wise.com/', category: 'finance', status: 'reachable', httpStatus: 200, latencyMs: 205, detail: 'HTTP 200 · 可直通', checkedAt: now },
     ],
+    streaming: [
+      { id: 'netflix', name: 'Netflix', url: 'https://www.netflix.com/title/81280792', category: 'streaming', status: 'reachable', httpStatus: 200, latencyMs: 226, detail: 'HTTP 200 · 全量非自制剧解锁 (US)', region: 'US', unlockTier: 'full', checkedAt: now },
+      { id: 'youtube-premium', name: 'YouTube Premium', url: 'https://www.youtube.com/premium', category: 'streaming', status: 'reachable', httpStatus: 200, latencyMs: 164, detail: 'HTTP 200 · 可开通区域 (US)', region: 'US', unlockTier: 'full', checkedAt: now },
+      { id: 'disney-plus', name: 'Disney+', url: 'https://www.disneyplus.com/', category: 'streaming', status: 'reachable', httpStatus: 200, latencyMs: 241, detail: 'HTTP 200 · 可直通 (US)', region: 'US', unlockTier: 'full', checkedAt: now },
+      { id: 'spotify', name: 'Spotify', url: 'https://www.spotify.com/', category: 'streaming', status: 'reachable', httpStatus: 200, latencyMs: 179, detail: 'HTTP 200 · 可直通 (US)', region: 'US', unlockTier: 'full', checkedAt: now },
+      { id: 'openai-region', name: 'OpenAI Edge Region', url: 'https://chatgpt.com/cdn-cgi/trace', category: 'streaming', status: 'reachable', httpStatus: 200, latencyMs: 148, detail: 'HTTP 200 · 边缘识别地区 US', region: 'US', unlockTier: 'full', checkedAt: now },
+    ],
   }
-  const base =
-    sets[suite] ?? [
-      sets.ai[0],
-      sets.ai[2],
-      sets.ai[4],
-      sets.ecommerce[0],
-      sets.ecommerce[1],
-      sets.finance[0],
-    ]
+  const allBuiltin = [
+    ...sets.ai,
+    ...sets.social,
+    ...sets.streaming,
+    ...sets.ecommerce,
+    ...sets.finance,
+  ]
+  const lowSuite = suite.trim().toLowerCase()
+  const base = lowSuite.startsWith('single:')
+    ? allBuiltin.filter((x) => x.id === lowSuite.slice('single:'.length).trim())
+    : lowSuite === 'all_deep'
+      ? allBuiltin
+      : (sets[lowSuite] ?? [
+          sets.ai[0],
+          sets.ai[2],
+          sets.ai[4],
+          sets.ecommerce[0],
+          sets.ecommerce[1],
+          sets.finance[0],
+        ])
   const extras: SiteCheckResult[] = customUrls
     .map((u) => u.trim())
     .filter(Boolean)
@@ -1537,6 +1893,15 @@ function previewSiteProbesForSuite(suite: string, customUrls: string[]): SiteChe
       }
     })
   return [...base, ...extras]
+}
+
+function buildPreviewSlots(baseLatency: number, driftedIdx?: number): HealthTimelineSlot[] {
+  const now = Date.now()
+  return Array.from({ length: 36 }, (_, idx) => ({
+    ts: new Date(now - (35 - idx) * 300_000).toISOString(),
+    status: idx === driftedIdx ? 'drifted' : 'ok',
+    latencyMs: baseLatency + ((idx * 7) % 19),
+  }))
 }
 
 let previewState: DashboardState = {
@@ -1646,7 +2011,7 @@ let previewState: DashboardState = {
         blockWebrtcLeak: true,
         alignTimezoneLang: true,
         cdpEnabled: true,
-        cdpPort: 9222,
+        cdpPort: 19222,
         createdAt: new Date().toISOString(),
       },
       {
@@ -1676,7 +2041,7 @@ let previewState: DashboardState = {
         blockWebrtcLeak: true,
         alignTimezoneLang: true,
         cdpEnabled: true,
-        cdpPort: 9222,
+        cdpPort: 19223,
         createdAt: new Date().toISOString(),
       },
       {
@@ -1692,7 +2057,7 @@ let previewState: DashboardState = {
         blockWebrtcLeak: true,
         alignTimezoneLang: true,
         cdpEnabled: true,
-        cdpPort: 9222,
+        cdpPort: 19224,
         createdAt: new Date().toISOString(),
       },
       {
@@ -1708,7 +2073,7 @@ let previewState: DashboardState = {
         blockWebrtcLeak: true,
         alignTimezoneLang: true,
         cdpEnabled: true,
-        cdpPort: 9222,
+        cdpPort: 19225,
         createdAt: new Date().toISOString(),
       },
       {
@@ -1724,7 +2089,7 @@ let previewState: DashboardState = {
         blockWebrtcLeak: true,
         alignTimezoneLang: true,
         cdpEnabled: true,
-        cdpPort: 9222,
+        cdpPort: 19226,
         createdAt: new Date().toISOString(),
       },
       {
@@ -1740,7 +2105,7 @@ let previewState: DashboardState = {
         blockWebrtcLeak: true,
         alignTimezoneLang: true,
         cdpEnabled: true,
-        cdpPort: 9222,
+        cdpPort: 19227,
         createdAt: new Date().toISOString(),
       },
     ],
@@ -1882,6 +2247,7 @@ let previewState: DashboardState = {
       d30: { sampleCount: 1920, okCount: 1906, uptimePct: 99.3, avgLatencyMs: 185, incidentCount: 2, driftCount: 0, longestOutageSecs: 600, observedSecs: 576000 },
       consecutiveFailures: 0,
       lastSampleAt: new Date().toISOString(),
+      recentSlots: buildPreviewSlots(170),
     },
     demo_jp: {
       lineId: 'demo_jp',
@@ -1890,6 +2256,7 @@ let previewState: DashboardState = {
       d30: { sampleCount: 1800, okCount: 1788, uptimePct: 99.3, avgLatencyMs: 96, incidentCount: 2, driftCount: 1, longestOutageSecs: 300, observedSecs: 540000 },
       consecutiveFailures: 0,
       lastSampleAt: new Date().toISOString(),
+      recentSlots: buildPreviewSlots(88, 12),
     },
   },
   workspaceRuntime: {
@@ -2126,14 +2493,123 @@ let previewState: DashboardState = {
       estimatedDaysRemaining: 124.8,
     },
   },
+  trafficLedger: {
+    daily: {
+      periodKey: '2026-12-26',
+      bytesUp: 2_840_000,
+      bytesDown: 21_330_000,
+      totalBytes: 24_170_000,
+      totalConnections: 148,
+      blockedCount: 1,
+      topDomains: [
+        { key: 'claude.ai', label: 'claude.ai', bytesUp: 920_000, bytesDown: 8_450_000, totalBytes: 9_370_000, connections: 42 },
+        { key: 'chatgpt.com', label: 'chatgpt.com', bytesUp: 610_000, bytesDown: 6_180_000, totalBytes: 6_790_000, connections: 38 },
+        { key: 'x.com', label: 'x.com', bytesUp: 430_000, bytesDown: 4_120_000, totalBytes: 4_550_000, connections: 29 },
+        { key: 'pbs.twimg.com', label: 'pbs.twimg.com', bytesUp: 180_000, bytesDown: 2_580_000, totalBytes: 2_760_000, connections: 24 },
+      ],
+      topProcesses: [
+        { key: 'chrome.exe', label: 'chrome.exe', bytesUp: 1_820_000, bytesDown: 14_900_000, totalBytes: 16_720_000, connections: 96 },
+        { key: 'AdsPower.exe', label: 'AdsPower.exe', bytesUp: 610_000, bytesDown: 4_310_000, totalBytes: 4_920_000, connections: 34 },
+        { key: 'node.exe', label: 'node.exe', bytesUp: 410_000, bytesDown: 2_120_000, totalBytes: 2_530_000, connections: 18 },
+      ],
+      byLine: [
+        { key: 'demo_us', label: '美国洛杉矶独享 01', bytesUp: 2_210_000, bytesDown: 17_530_000, totalBytes: 19_740_000, connections: 109 },
+        { key: 'demo_jp', label: '日本东京住宅 02', bytesUp: 630_000, bytesDown: 3_800_000, totalBytes: 4_430_000, connections: 39 },
+      ],
+    },
+    monthly: {
+      periodKey: '2026-12',
+      bytesUp: 214_000_000,
+      bytesDown: 1_636_000_000,
+      totalBytes: 1_850_000_000,
+      totalConnections: 8420,
+      blockedCount: 6,
+      topDomains: [
+        { key: 'claude.ai', label: 'claude.ai', bytesUp: 82_000_000, bytesDown: 640_000_000, totalBytes: 722_000_000, connections: 3120 },
+        { key: 'chatgpt.com', label: 'chatgpt.com', bytesUp: 54_000_000, bytesDown: 498_000_000, totalBytes: 552_000_000, connections: 2450 },
+        { key: 'x.com', label: 'x.com', bytesUp: 41_000_000, bytesDown: 312_000_000, totalBytes: 353_000_000, connections: 1760 },
+      ],
+      topProcesses: [
+        { key: 'chrome.exe', label: 'chrome.exe', bytesUp: 145_000_000, bytesDown: 1_180_000_000, totalBytes: 1_325_000_000, connections: 5890 },
+        { key: 'AdsPower.exe', label: 'AdsPower.exe', bytesUp: 69_000_000, bytesDown: 456_000_000, totalBytes: 525_000_000, connections: 2530 },
+      ],
+      byLine: [
+        { key: 'demo_us', label: '美国洛杉矶独享 01', bytesUp: 175_000_000, bytesDown: 1_380_000_000, totalBytes: 1_555_000_000, connections: 6710 },
+        { key: 'demo_jp', label: '日本东京住宅 02', bytesUp: 39_000_000, bytesDown: 256_000_000, totalBytes: 295_000_000, connections: 1710 },
+      ],
+    },
+    updatedAt: new Date().toISOString(),
+  },
 }
 
 export async function allowDomainGuardHost(
   lineId: string,
   host: string,
 ): Promise<StudioConfig> {
-  if (!isTauri()) return previewState.config
+  if (!isTauri()) {
+    const clean = host.trim().toLowerCase()
+    previewState = {
+      ...previewState,
+      config: {
+        ...previewState.config,
+        lines: previewState.config.lines.map((l) => {
+          if (l.id !== lineId) return l
+          const guard = l.domainGuard ?? { mode: 'off', rules: [], blockHeavyUpdates: false }
+          if (guard.mode === 'strictWhitelist') {
+            return {
+              ...l,
+              domainGuard: {
+                ...guard,
+                rules: guard.rules.includes(clean) ? guard.rules : [...guard.rules, clean],
+              },
+            }
+          }
+          return {
+            ...l,
+            domainGuard: {
+              ...guard,
+              rules: guard.rules.filter((r) => r.trim().toLowerCase() !== clean),
+            },
+          }
+        }),
+      },
+    }
+    return previewState.config
+  }
   return invoke<StudioConfig>('allow_domain_guard_host', { lineId, host })
+}
+
+export async function blockDomainGuardHost(
+  lineId: string,
+  host: string,
+): Promise<StudioConfig> {
+  if (!isTauri()) {
+    const clean = host.trim().toLowerCase()
+    previewState = {
+      ...previewState,
+      config: {
+        ...previewState.config,
+        domainGuardEnabled: true,
+        lines: previewState.config.lines.map((l) => {
+          if (l.id !== lineId) return l
+          const guard = l.domainGuard ?? { mode: 'off', rules: [], blockHeavyUpdates: false }
+          const nextMode = guard.mode === 'off' ? 'blacklist' : guard.mode
+          const nextRules =
+            nextMode === 'strictWhitelist'
+              ? guard.rules.filter((r) => r.trim().toLowerCase() !== clean)
+              : guard.rules.includes(clean)
+                ? guard.rules
+                : [...guard.rules, clean]
+          return {
+            ...l,
+            domainGuard: { ...guard, mode: nextMode, rules: nextRules },
+          }
+        }),
+      },
+    }
+    return previewState.config
+  }
+  return invoke<StudioConfig>('block_domain_guard_host', { lineId, host })
 }
 
 export async function panicPauseAllLines(): Promise<StudioConfig> {
@@ -2146,6 +2622,11 @@ export async function panicPauseAllLines(): Promise<StudioConfig> {
           l.enabled && !l.standby ? { ...l, manualPaused: true } : l,
         ),
       },
+      snapshots: previewState.snapshots.map((s) => ({
+        ...s,
+        gateState: 'pausedManual',
+        pauseReason: '已触发全局紧急物理熔断',
+      })),
     }
     return previewState.config
   }
@@ -2308,4 +2789,567 @@ export async function installIdeMcpConfig(target: 'claude' | 'cursor'): Promise<
     }
   }
   return invoke<McpInstallResult>('install_ide_mcp_config', { target })
+}
+
+export async function saveSmartRouterSettings(
+  settings: SmartRouterSettings,
+): Promise<SmartRouterSnapshot> {
+  if (!isTauri()) {
+    previewState = {
+      ...previewState,
+      config: { ...previewState.config, smartRouter: settings },
+      smartRouterStatus: {
+        enabled: settings.enabled,
+        listening: settings.enabled,
+        listenPort: settings.listenPort || 18100,
+        fallbackMode: settings.fallbackMode,
+        allowWslDockerBridge: settings.allowWslDockerBridge,
+        lanShare: settings.lanShare,
+        activeConnections: settings.enabled ? 2 : 0,
+        totalConnections: settings.enabled ? 18 : 0,
+        routedToLineCount: settings.enabled ? 12 : 0,
+        routedToFallbackCount: settings.enabled ? 6 : 0,
+        blockedCount: 0,
+        wslSubnets: settings.allowWslDockerBridge ? ['172.24.160.0/20'] : [],
+        lastError: null,
+      },
+    }
+    return previewState.smartRouterStatus!
+  }
+  return invoke<SmartRouterSnapshot>('save_smart_router_settings', { settings })
+}
+
+export async function getSmartRouterStatus(): Promise<SmartRouterSnapshot> {
+  if (!isTauri()) {
+    return (
+      previewState.smartRouterStatus ?? {
+        enabled: false,
+        listening: false,
+        listenPort: 18100,
+        fallbackMode: 'upstreamOrDirect',
+        allowWslDockerBridge: false,
+        lanShare: false,
+        activeConnections: 0,
+        totalConnections: 0,
+        routedToLineCount: 0,
+        routedToFallbackCount: 0,
+        blockedCount: 0,
+        wslSubnets: [],
+        lastError: null,
+      }
+    )
+  }
+  return invoke<SmartRouterSnapshot>('get_smart_router_status')
+}
+
+export async function getWslBridgeSnippet(): Promise<WslBridgeSnippet> {
+  if (!isTauri()) {
+    const port = previewState.config.smartRouter?.listenPort || 18100
+    return {
+      port,
+      enabled: Boolean(previewState.config.smartRouter?.enabled),
+      listening: Boolean(previewState.config.smartRouter?.enabled),
+      allowWslDockerBridge: Boolean(previewState.config.smartRouter?.allowWslDockerBridge),
+      wslSubnets: previewState.smartRouterStatus?.wslSubnets ?? [],
+      lanIp: previewState.lanIp ?? '192.168.1.88',
+      loopbackHttp: `http://127.0.0.1:${port}`,
+      loopbackSocks5: `socks5h://127.0.0.1:${port}`,
+      wslBash: `export HTTP_PROXY="http://127.0.0.1:${port}"\nexport HTTPS_PROXY="http://127.0.0.1:${port}"\nexport NODE_USE_ENV_PROXY=1`,
+      powershell: `$env:HTTP_PROXY="http://127.0.0.1:${port}"\n$env:HTTPS_PROXY="http://127.0.0.1:${port}"\n$env:NODE_USE_ENV_PROXY="1"`,
+      dockerEnv: `HTTP_PROXY=http://host.docker.internal:${port}\nHTTPS_PROXY=http://host.docker.internal:${port}\nNODE_USE_ENV_PROXY=1`,
+    }
+  }
+  return invoke<WslBridgeSnippet>('get_wsl_bridge_snippet')
+}
+
+export async function testSshJumpConnection(
+  sshJump: SshJumpConfig,
+): Promise<SshJumpTestResult> {
+  if (!isTauri()) {
+    return {
+      ok: true,
+      host: sshJump.host,
+      port: sshJump.port || 22,
+      latencyMs: 64,
+      viaUpstream: sshJump.viaLocalProxy ? 'primary:http://127.0.0.1:7897' : null,
+      message: '预览模式：OpenSSH 跳板校验通过 (64ms)',
+    }
+  }
+  return invoke<SshJumpTestResult>('test_ssh_jump_connection', { sshJump })
+}
+
+export async function benchmarkLineQuality(params: {
+  lineId: string
+  targetHost?: string | null
+  streamFrames?: number | null
+  streamIntervalMs?: number | null
+}): Promise<LineBenchmarkReport> {
+  if (!isTauri()) {
+    const line = previewState.config.lines.find((l) => l.id === params.lineId)
+    return {
+      lineId: params.lineId,
+      lineName: line?.name ?? 'US Residential',
+      targetHost: params.targetHost || 'api.anthropic.com',
+      segments: [
+        { role: 'upstream', label: 'http://127.0.0.1:7897', connectMs: 1, handshakeMs: 36, totalMs: 37 },
+        { role: 'exit', label: 'socks5://203.0.113.10:12321', connectMs: 0, handshakeMs: 112, totalMs: 112 },
+      ],
+      targetTtfbMs: 74,
+      totalWaterfallMs: 223,
+      bottleneckRole: 'exit',
+      bottleneckAdvice: '各跳耗时分布较均衡（总耗时 223ms）',
+      samplesMs: [215, 223, 219, 241, 228, 220],
+      p50Ms: 223,
+      p95Ms: 241,
+      jitterMs: 10,
+      lossPct: 0,
+      stream: {
+        mode: 'sse',
+        targetFrames: 10,
+        receivedFrames: 10,
+        durationMs: 27420,
+        maxGapMs: 3040,
+        droppedEarly: false,
+        stable: true,
+        verdict: 'SSE 流式保活优秀（10/10 帧零断流），适合 Claude Code / Cursor 长时间输出',
+        error: null,
+      },
+      testedAt: new Date().toISOString(),
+    }
+  }
+  return invoke<LineBenchmarkReport>('benchmark_line_quality', {
+    lineId: params.lineId,
+    targetHost: params.targetHost ?? null,
+    streamFrames: params.streamFrames ?? null,
+    streamIntervalMs: params.streamIntervalMs ?? null,
+  })
+}
+
+let previewSnapshots: Record<string, WorkspaceSnapshotMeta[]> = {}
+
+export async function saveMcpControlSettings(
+  settings: McpControlSettings,
+): Promise<StudioConfig> {
+  if (!isTauri()) {
+    previewState = {
+      ...previewState,
+      config: { ...previewState.config, mcpControl: settings },
+    }
+    return previewState.config
+  }
+  return invoke<StudioConfig>('save_mcp_control_settings', { settings })
+}
+
+export async function listWorkspaceSnapshots(
+  workspaceId: string,
+): Promise<WorkspaceSnapshotMeta[]> {
+  if (!isTauri()) {
+    return previewSnapshots[workspaceId] ?? []
+  }
+  return invoke<WorkspaceSnapshotMeta[]>('list_workspace_snapshots', { workspaceId })
+}
+
+export async function createWorkspaceSnapshot(
+  workspaceId: string,
+  label?: string | null,
+): Promise<WorkspaceSnapshotMeta> {
+  if (!isTauri()) {
+    const meta: WorkspaceSnapshotMeta = {
+      id: `snap_${Math.random().toString(16).slice(2, 10)}`,
+      workspaceId,
+      label: label?.trim() || '纯净快照 (预览)',
+      autoCreated: false,
+      fileCount: 4,
+      payloadBytes: 420_000,
+      createdAt: new Date().toISOString(),
+    }
+    previewSnapshots[workspaceId] = [meta, ...(previewSnapshots[workspaceId] ?? [])]
+    return meta
+  }
+  return invoke<WorkspaceSnapshotMeta>('create_workspace_snapshot', {
+    workspaceId,
+    label: label ?? null,
+  })
+}
+
+export async function restoreWorkspaceSnapshot(
+  workspaceId: string,
+  snapshotId: string,
+): Promise<number> {
+  if (!isTauri()) return 4
+  return invoke<number>('restore_workspace_snapshot', { workspaceId, snapshotId })
+}
+
+export async function deleteWorkspaceSnapshot(
+  workspaceId: string,
+  snapshotId: string,
+): Promise<void> {
+  if (!isTauri()) {
+    previewSnapshots[workspaceId] = (previewSnapshots[workspaceId] ?? []).filter(
+      (s) => s.id !== snapshotId,
+    )
+    return
+  }
+  return invoke<void>('delete_workspace_snapshot', { workspaceId, snapshotId })
+}
+
+export async function launchEphemeralSandbox(params: {
+  lineId: string
+  browser?: BrowserKind | null
+  startupUrl?: string | null
+}): Promise<string> {
+  if (!isTauri()) {
+    return '预览模式：已模拟启动阅后即焚临时沙盒（关闭后自动销毁全部 Cookie）'
+  }
+  return invoke<string>('launch_ephemeral_sandbox', {
+    lineId: params.lineId,
+    browser: params.browser ?? null,
+    startupUrl: params.startupUrl ?? null,
+  })
+}
+
+export async function exportWorkspaceCookies(
+  workspaceId: string,
+  format: 'playwright' | 'json' | 'netscape',
+): Promise<CookieExportResult> {
+  if (!isTauri()) {
+    const sample =
+      format === 'playwright'
+        ? JSON.stringify(
+            {
+              cookies: [
+                {
+                  name: 'sessionKey',
+                  value: 'demo_preview_cookie',
+                  domain: '.claude.ai',
+                  path: '/',
+                  expires: Math.floor(Date.now() / 1000) + 86400 * 30,
+                  httpOnly: true,
+                  secure: true,
+                  sameSite: 'Lax',
+                },
+              ],
+              origins: [],
+            },
+            null,
+            2,
+          )
+        : format === 'netscape'
+          ? '# Netscape HTTP Cookie File\n.claude.ai\tTRUE\t/\tTRUE\t1893456000\tsessionKey\tdemo_preview_cookie\n'
+          : JSON.stringify(
+              [{ name: 'sessionKey', value: 'demo_preview_cookie', domain: '.claude.ai', path: '/' }],
+              null,
+              2,
+            )
+    return {
+      format,
+      cookieCount: 1,
+      content: sample,
+      health: [
+        {
+          domain: 'claude.ai',
+          totalCookies: 1,
+          expiringSoon: 0,
+          expired: 0,
+          earliestExpiry: new Date(Date.now() + 86400 * 30 * 1000).toISOString(),
+          status: 'healthy',
+        },
+      ],
+    }
+  }
+  return invoke<CookieExportResult>('export_workspace_cookies', { workspaceId, format })
+}
+
+export async function importWorkspaceCookies(
+  workspaceId: string,
+  rawContent: string,
+): Promise<CookieImportResult> {
+  if (!isTauri()) {
+    return {
+      importedCount: 1,
+      skippedCount: 0,
+      message: '预览模式：已模拟导入 Cookie',
+    }
+  }
+  return invoke<CookieImportResult>('import_workspace_cookies', { workspaceId, rawContent })
+}
+
+export async function listAgentLeases(): Promise<AgentLeaseRecord[]> {
+  if (!isTauri()) return previewState.agentLeases ?? []
+  return invoke<AgentLeaseRecord[]>('list_agent_leases')
+}
+
+export async function completeAgentHandoff(leaseId: string): Promise<AgentLeaseRecord> {
+  if (!isTauri()) {
+    const list = (previewState.agentLeases ?? []).map((l) =>
+      l.leaseId === leaseId ? { ...l, state: 'resumed' as const, handoffReason: null } : l,
+    )
+    previewState = { ...previewState, agentLeases: list }
+    return list.find((l) => l.leaseId === leaseId)!
+  }
+  return invoke<AgentLeaseRecord>('complete_agent_handoff', { leaseId })
+}
+
+export async function releaseAgentLease(leaseId: string): Promise<AgentLeaseRecord> {
+  if (!isTauri()) {
+    const list = (previewState.agentLeases ?? []).map((l) =>
+      l.leaseId === leaseId ? { ...l, state: 'released' as const } : l,
+    )
+    previewState = { ...previewState, agentLeases: list }
+    return list.find((l) => l.leaseId === leaseId)!
+  }
+  return invoke<AgentLeaseRecord>('release_agent_lease', { leaseId })
+}
+
+export async function upsertSceneRoutine(scene: SceneRoutine): Promise<StudioConfig> {
+  if (!isTauri()) {
+    const scenes = [...(previewState.config.scenes ?? [])]
+    const id = scene.id || `scene_${Math.random().toString(16).slice(2, 8)}`
+    const next = { ...scene, id }
+    const idx = scenes.findIndex((s) => s.id === id)
+    if (idx >= 0) scenes[idx] = next
+    else scenes.push(next)
+    previewState = { ...previewState, config: { ...previewState.config, scenes } }
+    return previewState.config
+  }
+  return invoke<StudioConfig>('upsert_scene_routine', { scene })
+}
+
+export async function deleteSceneRoutine(sceneId: string): Promise<StudioConfig> {
+  if (!isTauri()) {
+    const scenes = (previewState.config.scenes ?? []).filter((s) => s.id !== sceneId)
+    previewState = { ...previewState, config: { ...previewState.config, scenes } }
+    return previewState.config
+  }
+  return invoke<StudioConfig>('delete_scene_routine', { sceneId })
+}
+
+export async function runSceneRoutine(
+  sceneId: string,
+): Promise<{ sceneName: string; launched: number; failed: number; errors: string[] }> {
+  if (!isTauri()) {
+    return { sceneName: '预览场景', launched: 1, failed: 0, errors: [] }
+  }
+  return invoke('run_scene_routine', { sceneId })
+}
+
+export async function tidySceneRoutine(
+  sceneId: string,
+): Promise<{ sceneName: string; pausedLines: number; cleanedEphemeral: number }> {
+  if (!isTauri()) {
+    return { sceneName: '预览场景', pausedLines: 1, cleanedEphemeral: 0 }
+  }
+  return invoke('tidy_scene_routine', { sceneId })
+}
+
+export async function detectStickyTemplate(
+  username: string,
+): Promise<DetectedStickyTemplate | null> {
+  if (!isTauri()) {
+    const m = /(-session-|_session-|-sid-|-sessid-)([A-Za-z0-9]+)/i.exec(username)
+    if (!m) return null
+    return {
+      templateUsername: username.replace(m[0], `${m[1]}{session}`),
+      currentSessionId: m[2],
+      matchedPattern: m[1],
+    }
+  }
+  return invoke<DetectedStickyTemplate | null>('detect_sticky_template_cmd', { username })
+}
+
+export async function rollStickySession(lineId: string): Promise<StickyRollResult> {
+  if (!isTauri()) {
+    return {
+      lineId,
+      matched: true,
+      cancelled: false,
+      appliedSessionId: 'demo789abc',
+      appliedExitIp: '198.51.100.42',
+      appliedGrade: 'A+',
+      attempts: [
+        {
+          attempt: 1,
+          sessionId: 'demo123xyz',
+          ok: true,
+          exitIp: '198.51.100.11',
+          countryCode: 'US',
+          asn: 'AS7922',
+          score: 72,
+          grade: 'B+',
+          collisionReason: null,
+          radarWarning: null,
+          accepted: false,
+          reason: '纯净度 B+ (72分) 低于目标门槛 A',
+        },
+        {
+          attempt: 2,
+          sessionId: 'demo789abc',
+          ok: true,
+          exitIp: '198.51.100.42',
+          countryCode: 'US',
+          asn: 'AS7922',
+          score: 97,
+          grade: 'A+',
+          collisionReason: null,
+          radarWarning: null,
+          accepted: true,
+          reason: '命中纯净出口 198.51.100.42 (A+ · 97分)',
+        },
+      ],
+      summary: '第 2 次淘金命中 198.51.100.42 (A+级)，已原子落锁并热切',
+    }
+  }
+  return invoke<StickyRollResult>('roll_sticky_session', { lineId })
+}
+
+export async function cancelStickyRoll(lineId: string): Promise<boolean> {
+  if (!isTauri()) return true
+  return invoke<boolean>('cancel_sticky_roll', { lineId })
+}
+
+export async function queryAsnRadar(asn: string): Promise<AsnRadarReport> {
+  if (!isTauri()) {
+    return {
+      asn,
+      status: 'ok',
+      samples: 42,
+      dualIspPct: 88,
+      aGradePct: 91,
+      claudePassPct: 93,
+      chatgptPassPct: 95,
+      amazonPassPct: 90,
+      tiktokPassPct: 84,
+      stripePassPct: 92,
+      ssePassPct: 96,
+      riskLevel: 'good',
+      warning: null,
+    }
+  }
+  return invoke<AsnRadarReport>('query_asn_radar_cmd', { asn })
+}
+
+export async function queryProviderRadar(): Promise<ProviderRadarItem[]> {
+  if (!isTauri()) {
+    return [
+      {
+        providerBucket: 'ipdeep',
+        samples: 128,
+        aGradePct: 94,
+        dualIspPct: 91,
+        claudePassPct: 95,
+        amazonPassPct: 92,
+      },
+      {
+        providerBucket: 'cliproxy',
+        samples: 86,
+        aGradePct: 89,
+        dualIspPct: 84,
+        claudePassPct: 90,
+        amazonPassPct: 88,
+      },
+    ]
+  }
+  return invoke<ProviderRadarItem[]>('query_provider_radar_cmd')
+}
+
+export async function getPortfolioRoi(): Promise<PortfolioRoiSummary> {
+  if (!isTauri()) {
+    return (
+      previewState.roiSummary ?? {
+        totalMonthlyCostUsd: 7,
+        zombieCount: 0,
+        zombieMonthlyWasteUsd: 0,
+        items: [],
+        computedAt: new Date().toISOString(),
+      }
+    )
+  }
+  return invoke<PortfolioRoiSummary>('get_portfolio_roi')
+}
+
+export async function runDeepDoctor(): Promise<DeepDoctorReport> {
+  if (!isTauri()) {
+    return {
+      smartRouterListening: Boolean(previewState.smartRouterStatus?.listening),
+      smartRouterPort: previewState.config.smartRouter?.listenPort || 18100,
+      wslBridgeEnabled: Boolean(previewState.config.smartRouter?.allowWslDockerBridge),
+      wslSubnets: [],
+      activeLineCount: previewState.config.lines.length,
+      pausedLineCount: 0,
+      bypassLeakProcessCount: 0,
+      envIssues: [],
+      checkedAt: new Date().toISOString(),
+    }
+  }
+  return invoke<DeepDoctorReport>('run_deep_doctor')
+}
+
+export async function saveRemotePanelSettings(
+  enabled: boolean,
+  listenPort = 18198,
+): Promise<RemotePanelPairInfo> {
+  if (!isTauri()) {
+    previewState = {
+      ...previewState,
+      remotePanelListening: enabled,
+      config: {
+        ...previewState.config,
+        remotePanel: { enabled, listenPort },
+      },
+    }
+    return {
+      enabled,
+      listening: enabled,
+      listenPort,
+      lanIp: '192.168.1.88',
+      pairUrl: null,
+      expiresAt: null,
+    }
+  }
+  return invoke<RemotePanelPairInfo>('save_remote_panel_settings', { enabled, listenPort })
+}
+
+export async function generateRemotePanelPair(): Promise<RemotePanelPairInfo> {
+  if (!isTauri()) {
+    const port = previewState.config.remotePanel?.listenPort || 18198
+    return {
+      enabled: true,
+      listening: true,
+      listenPort: port,
+      lanIp: '192.168.1.88',
+      pairUrl: `http://192.168.1.88:${port}/panel?pair=preview_single_use_nonce`,
+      expiresAt: new Date(Date.now() + 120_000).toISOString(),
+    }
+  }
+  return invoke<RemotePanelPairInfo>('generate_remote_panel_pair')
+}
+
+export async function revokeRemotePanelSessions(): Promise<string> {
+  if (!isTauri()) return '预览模式：已轮换会话密钥并踢出全部已配对手机'
+  return invoke<string>('revoke_remote_panel_sessions')
+}
+
+export async function setTempRoute(
+  domain: string,
+  lineId: string,
+  ttlMins = 15,
+): Promise<SmartRouteRule[]> {
+  if (!isTauri()) return []
+  return invoke<SmartRouteRule[]>('set_temp_route', { domain, lineId, ttlMins })
+}
+
+export async function removeTempRoute(domain: string): Promise<SmartRouteRule[]> {
+  if (!isTauri()) return []
+  return invoke<SmartRouteRule[]>('remove_temp_route', { domain })
+}
+
+export async function savePanicHotkey(hotkey: string | null): Promise<string | null> {
+  if (!isTauri()) {
+    previewState = {
+      ...previewState,
+      config: { ...previewState.config, panicHotkey: hotkey },
+    }
+    return hotkey
+  }
+  return invoke<string | null>('save_panic_hotkey', { hotkey })
 }

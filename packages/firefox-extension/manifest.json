@@ -1,0 +1,26 @@
+{
+  "manifest_version": 2,
+  "name": "AnchorIP Studio · Firefox Container Router",
+  "version": "1.3.0",
+  "description": "Maps each Firefox Multi-Account Container to an isolated AnchorIP Studio fixed residential IP local port (127.0.0.1:18101+) with zero credential storage.",
+  "permissions": [
+    "proxy",
+    "cookies",
+    "contextualIdentities",
+    "storage",
+    "<all_urls>"
+  ],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "browser_action": {
+    "default_title": "AnchorIP Studio Container Router",
+    "default_popup": "popup.html"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "container-router@anchor-ip.cc",
+      "strict_min_version": "109.0"
+    }
+  }
+}

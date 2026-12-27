@@ -2,6 +2,7 @@ import {
   Activity,
   AlertTriangle,
   Anchor,
+  Bot,
   Compass,
   Eye,
   EyeOff,
@@ -9,13 +10,15 @@ import {
   LayoutDashboard,
   Moon,
   Network,
+  RefreshCw,
   Rocket,
+  Search,
   Settings,
   ShieldCheck,
   Store,
   Sun,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   addBypassDomain,
   allowDomainGuardHost,
@@ -23,11 +26,15 @@ import {
   batchImportLines,
   batchSetLinesLock,
   batchUpsertPacRules,
+  blockDomainGuardHost,
   checkUpstreamHealth,
   checkWorkspaceAssociationRisk,
   clearConnectionRecords,
   clearGuardEvents,
+  clearLineHealthHistory,
   clearWorkspaceCache,
+  closeActiveConnection,
+  closeAllActiveConnections,
   confirmExitSwapAndResume,
   createWorkspaceShortcut,
   deleteAppRoute,
@@ -46,9 +53,11 @@ import {
   importBackupBundle,
   importRulePack,
   importWorkspaceBundle,
+  launchEphemeralSandbox,
   launchWorkspace,
   openLocalRoutingPresetsFile,
   openWorkspaceProfileDir,
+  panicPauseAllLines,
   probeAdhocProxy,
   probeAdhocSites,
   probeAllLines,
@@ -57,6 +66,8 @@ import {
   promoteStandbyToLine,
   removeBypassDomain,
   replaceLineExit,
+  resetTrafficLedger,
+  runSceneRoutine,
   saveLocalRoutingPresets,
   saveStudioSettings,
   setLineLockBaseline,
@@ -72,6 +83,7 @@ import {
   upsertWorkspace,
   writeProjectEnv,
 } from './api'
+import { CommandPalette } from './components/CommandPalette'
 import { DashboardView } from './components/DashboardView'
 import { LinesPoolView } from './components/LinesPoolView'
 import { ProvidersView } from './components/ProvidersView'
@@ -86,7 +98,7 @@ import {
   mergeSiteRoutingPresets,
   SITE_ROUTING_PRESETS,
 } from './data/routing-presets'
-import { maskIpDisplay } from './data/geo-places'
+import { maskFreeTextIpsAndPorts, maskIpDisplay } from './data/geo-places'
 import type {
   AlertSettings,
   AppRouteBinding,
@@ -106,7 +118,7 @@ import type {
 
 type NavTab = 'dashboard' | 'monitor' | 'workspaces' | 'pool' | 'providers' | 'settings'
 
-const FALLBACK_APP_VERSION = '1.2.0'
+const FALLBACK_APP_VERSION = '1.3.0'
 const UPDATE_SKIP_STORAGE_KEY = 'anchorip_skipped_release_ver'
 const UPDATE_SNOOZE_STORAGE_KEY = 'anchorip_snoozed_release_until'
 
@@ -116,7 +128,7 @@ function isNewerSemver(remoteVer?: string | null, localVer = FALLBACK_APP_VERSIO
     v
       .trim()
       .replace(/^v/i, '')
-      .split('-')[0]
+      .split(/[-+]/)[0]
       .split('.')
       .map((n) => Number(n) || 0)
   const r = clean(remoteVer)
@@ -132,8 +144,25 @@ export function App() {
   const [tab, setTab] = useState<NavTab>('dashboard')
   const [routingSubTab, setRoutingSubTab] = useState<RoutingSubTab>('pac')
   const [focusLineId, setFocusLineId] = useState<string | null>(null)
+  const [settingsFocusSection, setSettingsFocusSection] = useState<string | null>(null)
   const [showGuide, setShowGuide] = useState(false)
   const [privacyMasked, setPrivacyMasked] = useState(false)
+  const [paletteOpen, setPaletteOpen] = useState(false)
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        if (e.isComposing || e.keyCode === 229) return
+        if (!paletteOpen && document.querySelector('.modal-backdrop, .gh-modal-backdrop')) {
+          return
+        }
+        e.preventDefault()
+        setPaletteOpen((v) => !v)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [paletteOpen])
   const [state, setState] = useState<DashboardState | null>(null)
   const [catalog, setCatalog] = useState<ProviderCatalog | null>(() => getInitialPreviewCatalog())
   const [localPresets, setLocalPresets] = useState<LocalRoutingPresetsResponse | null>(null)
@@ -145,8 +174,13 @@ export function App() {
   } | null>(null)
   const [updateModalOpen, setUpdateModalOpen] = useState(false)
   const [autoPromptedVersion, setAutoPromptedVersion] = useState<string | null>(null)
+  const privacyMaskedRef = useRef(privacyMasked)
+  useEffect(() => {
+    privacyMaskedRef.current = privacyMasked
+  }, [privacyMasked])
 
-  const notify = useCallback((kind: 'ok' | 'error', text: string) => {
+  const notify = useCallback((kind: 'ok' | 'error', rawText: string) => {
+    const text = maskFreeTextIpsAndPorts(rawText, privacyMaskedRef.current)
     setToast({ kind, text })
     window.setTimeout(() => {
       setToast((prev) => (prev?.text === text ? null : prev))
@@ -188,23 +222,27 @@ export function App() {
     void reload()
     void reloadCatalog(false)
     void reloadLocalPresets()
+    let disposed = false
     let unlisten: (() => void) | undefined
     let unlistenPresets: (() => void) | undefined
     let unlistenStar: (() => void) | undefined
     void subscribeCatalogUpdates((next) => {
-      setCatalog(next)
+      if (!disposed) setCatalog(next)
     }).then((fn) => {
-      unlisten = fn
+      if (disposed) fn()
+      else unlisten = fn
     })
     void subscribeLocalRoutingPresetsUpdates((next) => {
-      setLocalPresets(next)
+      if (!disposed) setLocalPresets(next)
     }).then((fn) => {
-      unlistenPresets = fn
+      if (disposed) fn()
+      else unlistenPresets = fn
     })
     void subscribeStarPromptReady((starStatus) => {
-      setState((prev) => (prev ? { ...prev, starPrompt: starStatus } : prev))
+      if (!disposed) setState((prev) => (prev ? { ...prev, starPrompt: starStatus } : prev))
     }).then((fn) => {
-      unlistenStar = fn
+      if (disposed) fn()
+      else unlistenStar = fn
     })
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
@@ -217,6 +255,7 @@ export function App() {
       void reload()
     }, 3000)
     return () => {
+      disposed = true
       window.clearInterval(timer)
       document.removeEventListener('visibilitychange', onVisible)
       unlisten?.()
@@ -329,7 +368,7 @@ export function App() {
     return `127.0.0.1:${ports[0]}–${ports[ports.length - 1]}`
   }, [state?.config.lines, privacyMasked])
 
-  const runAction = async (key: string, fn: () => Promise<string | void>) => {
+  const runAction = async (key: string, fn: () => Promise<string | void>, rethrow = false) => {
     setBusy(key)
     try {
       const msg = await fn()
@@ -337,6 +376,7 @@ export function App() {
       if (msg) notify('ok', msg)
     } catch (err) {
       notify('error', String(err))
+      if (rethrow) throw err
     } finally {
       setBusy(null)
     }
@@ -379,7 +419,9 @@ export function App() {
           if (report.ok && (report.lockTriggered || report.rotationDetected)) {
             notify(
               'error',
-              report.lockMessage ??
+              (report.lockMessage
+                ? maskFreeTextIpsAndPorts(report.lockMessage, privacyMasked)
+                : null) ??
                 bi(
                   `已保存「${saved.name}」(${portLabelZh})，但检出多源/双建连出口跳变（疑似动态轮换代理），已触发防漏拦截！`,
                   `Saved "${saved.name}" (${portLabelEn}), but rotating exit IPs detected — blocked by Drift Lock!`,
@@ -436,6 +478,30 @@ export function App() {
 
   const handleSafeLaunchWorkspace = async (workspaceId: string) => {
     const ws = state?.config.workspaces.find((w) => w.id === workspaceId)
+    if (ws) {
+      const boundLine = state?.config.lines.find((l) => l.id === ws.lineId)
+      const boundSnap = state?.snapshots.find((s) => s.lineId === ws.lineId)
+      if (!boundLine || !boundLine.enabled || boundLine.standby) {
+        notify(
+          'error',
+          bi(
+            `工作空间「${ws.name}」绑定的专线未启用或处于热备池，请先启用专线或改绑`,
+            `Workspace "${ws.name}" is bound to a disabled or standby line`,
+          ),
+        )
+        return
+      }
+      if (boundSnap && boundSnap.gateState !== 'active') {
+        notify(
+          'error',
+          bi(
+            `工作空间「${ws.name}」绑定的专线「${boundLine.name}」当前处于防漏暂停/复核状态，已阻止启动`,
+            `Line "${boundLine.name}" is paused/verifying — launch blocked (Fail-Closed)`,
+          ),
+        )
+        return
+      }
+    }
     if (ws && ws.kind === 'browser') {
       try {
         const risk = await checkWorkspaceAssociationRisk(workspaceId)
@@ -541,13 +607,17 @@ export function App() {
   }
 
   const handleBatchUpsertPac = async (domains: string[], lineId: string, note?: string) => {
-    await runAction('pacBatch', async () => {
-      const [count] = await batchUpsertPacRules({ domains, lineId, note })
-      return bi(
-        `已勾选「${note ?? '网站套件'}」(${count} 个关联域名)，日常浏览器插件将自动同步`,
-        `Enabled "${note ?? 'site bundle'}" (${count} domain(s))`,
-      )
-    })
+    await runAction(
+      'pacBatch',
+      async () => {
+        const [count] = await batchUpsertPacRules({ domains, lineId, note })
+        return bi(
+          `已勾选「${note ?? '网站套件'}」(${count} 个关联域名)，日常浏览器插件将自动同步`,
+          `Enabled "${note ?? 'site bundle'}" (${count} domain(s))`,
+        )
+      },
+      true,
+    )
   }
 
   const handleBatchDeletePac = async (domains: string[], label?: string) => {
@@ -555,6 +625,93 @@ export function App() {
       await batchDeletePacRules(domains)
       return bi(`已取消勾选「${label ?? '网站套件'}」`, `Disabled "${label ?? 'site bundle'}"`)
     })
+  }
+
+  const handleBatchAddBypassDomains = async (domains: string[]) => {
+    const clean = Array.from(
+      new Set(
+        domains
+          .map((d) => d.trim().toLowerCase().replace(/^\*\./, '').replace(/^\.+|\.+$/g, ''))
+          .filter(Boolean),
+      ),
+    )
+    if (clean.length === 0) return
+    await runAction(
+      'batchBypass',
+      async () => {
+        const fresh = await getDashboardState()
+        const existing = fresh.config.bypassDomains ?? []
+        const merged = Array.from(new Set([...existing, ...clean]))
+        await saveStudioSettings({ bypassDomains: merged })
+        return bi(
+          `已将 ${clean.length} 个统计/遥测域名批量加入省流排除名单（直连不走住宅 IP）`,
+          `Added ${clean.length} domain(s) to Data-Saver Bypass`,
+        )
+      },
+      true,
+    )
+  }
+
+  const handleSyncLineWhitelist = async (lineId: string, domains: string[]) => {
+    if (domains.length === 0) return
+    await runAction(
+      `syncWl:${lineId}`,
+      async () => {
+        const fresh = await getDashboardState()
+        const target = fresh.config.lines.find((l) => l.id === lineId)
+        if (!target) return
+        const cleanIncoming = domains
+          .map((d) => d.trim().toLowerCase().replace(/^\*\./, '').replace(/^\.+|\.+$/g, ''))
+          .filter(Boolean)
+        const guard = target.domainGuard ?? { mode: 'off', rules: [], blockHeavyUpdates: false }
+        if (guard.mode === 'blacklist') {
+          for (const dom of cleanIncoming) {
+            await allowDomainGuardHost(lineId, dom)
+          }
+          return bi(
+            `已在「${target.name}」域名防火墙中放行 ${cleanIncoming.length} 条录制域名`,
+            `Allowed ${cleanIncoming.length} recorded domain(s) on "${target.name}"`,
+          )
+        }
+        const normalizeRuleKey = (r: string) => {
+          const t = r.trim().toLowerCase()
+          if (t.includes('/')) return t
+          return t.replace(/^\*\./, '').replace(/^\.+|\.+$/g, '')
+        }
+        const seedPac =
+          guard.mode === 'off'
+            ? fresh.config.pacRules
+                .filter((r) => r.enabled && r.lineId === lineId)
+                .map((r) => r.domain)
+            : []
+        const dedupMap = new Map<string, string>()
+        for (const raw of [...(guard.rules ?? []), ...seedPac, ...cleanIncoming]) {
+          const k = normalizeRuleKey(raw)
+          if (k && !dedupMap.has(k)) {
+            dedupMap.set(k, k)
+          }
+        }
+        const mergedRules = Array.from(dedupMap.values())
+        await upsertLine({
+          ...target,
+          domainGuard: {
+            ...guard,
+            mode: 'strictWhitelist',
+            rules: mergedRules,
+          },
+        })
+        return fresh.config.domainGuardEnabled
+          ? bi(
+              `已同步更新「${target.name}」严格白名单防火墙（共放行 ${mergedRules.length} 条规则）`,
+              `Updated Strict Whitelist on "${target.name}" (${mergedRules.length} allowed rules)`,
+            )
+          : bi(
+              `已写入「${target.name}」白名单规则（${mergedRules.length} 条；前往设置开启「专线域名防火墙总开关」即可生效）`,
+              `Saved ${mergedRules.length} allowlist rules on "${target.name}" (enable Global Domain Guard in Settings to enforce)`,
+            )
+      },
+      true,
+    )
   }
 
   const listeningCount = state.snapshots.filter((s) => s.listening).length
@@ -705,29 +862,258 @@ export function App() {
           </div>
 
           <div className="topbar-actions">
-            {state.upstreamHealth?.reachable ? (
-              <span className="gh-label">
-                <span className="dot dot-ok" />
-                {bi('本机通道就绪', 'Gateway OK')} · {state.upstreamHealth.countryCode ?? '—'} ·{' '}
-                <span className="mono">{state.upstreamHealth.latencyMs ?? 0}ms</span>
-              </span>
-            ) : state.config.lines.length > 0 &&
-              state.config.lines.every((l) => l.chainMode === 'direct') ? (
-              <span className="gh-label">
-                <span className="dot dot-ok" />
-                {bi('直连模式运行中', 'Direct Mode')}
-              </span>
-            ) : state.config.lines.length === 0 ? (
-              <span className="gh-label">
-                <span className="dot dot-blue" />
-                {bi('待添加第一条固定 IP', 'Ready for First IP')}
-              </span>
-            ) : (
-              <span className="gh-label gh-label-warn">
-                <span className="dot dot-warn" />
-                {bi('本机上网通道未开启', 'Local Proxy Offline')}
-              </span>
-            )}
+            <button
+              type="button"
+              className="cmd-search-trigger"
+              onClick={() => setPaletteOpen(true)}
+              title={bi('全局快捷命令面板：搜专线、工作空间、场景或紧急熔断 (Ctrl+K)', 'Global Command Palette: search lines, workspaces, scenes, or panic kill (Ctrl+K)')}
+            >
+              <Search size={13} />
+              <span className="cmd-search-label">{bi('搜索命令、专线、空间…', 'Search commands…')}</span>
+              <kbd className="kbd-chip">Ctrl K</kbd>
+            </button>
+            {(() => {
+              const liveLeases = (state.agentLeases ?? []).filter(
+                (l) =>
+                  l.state === 'active' ||
+                  l.state === 'waitingHuman' ||
+                  l.state === 'resumed',
+              )
+              if (liveLeases.length === 0) return null
+              const waitingCount = liveLeases.filter((l) => l.state === 'waitingHuman').length
+              return (
+                <button
+                  type="button"
+                  className={`ai-lease-pill ${waitingCount > 0 ? 'ai-lease-pill-handoff' : ''}`}
+                  onClick={() => {
+                    setRoutingSubTab('isolated')
+                    setTab('workspaces')
+                  }}
+                  title={
+                    waitingCount > 0
+                      ? bi(
+                          `有 ${waitingCount} 个 AI Agent 正在等待人工协助（如验证码/二次确认），点击立即处理`,
+                          `${waitingCount} AI Agent lease(s) waiting for human handoff — click to handle`,
+                        )
+                      : bi(
+                          `当前有 ${liveLeases.length} 个 AI Agent 正在租借隔离浏览器，点击查看或释放`,
+                          `${liveLeases.length} active AI Agent browser lease(s) — click to manage`,
+                        )
+                  }
+                >
+                  <Bot size={13} />
+                  <span>
+                    {waitingCount > 0
+                      ? bi(`待人工接管 (${waitingCount})`, `Handoff (${waitingCount})`)
+                      : bi(`AI 租借中 (${liveLeases.length})`, `AI Leases (${liveLeases.length})`)}
+                  </span>
+                </button>
+              )
+            })()}
+            {(() => {
+              const up = state.upstreamHealth
+              const enabledActiveLines = state.config.lines.filter((l) => l.enabled && !l.standby)
+              const hasConfiguredUpstream = Boolean(
+                state.config.upstream.primary ||
+                  state.config.upstream.backup ||
+                  up?.detectedOsProxy.endpoint,
+              )
+              const needsLocalUpstream = enabledActiveLines.some(
+                (l) =>
+                  l.chainMode === 'upstreamChain' ||
+                  (l.chainMode === 'jumpChain' && hasConfiguredUpstream),
+              )
+              const formatEpMasked = (
+                ep: { protocol: string; host: string; port: number } | null | undefined,
+              ) => {
+                if (!ep) return ''
+                const hostMasked =
+                  ep.host === '127.0.0.1' || ep.host.toLowerCase() === 'localhost'
+                    ? ep.host
+                    : maskIpDisplay(ep.host, privacyMasked)
+                const portMasked = privacyMasked ? '••••' : String(ep.port)
+                return `${ep.protocol}://${hostMasked}:${portMasked}`
+              }
+              const triggerRecheck = () =>
+                void runAction('upstream', async () => {
+                  const h = await checkUpstreamHealth()
+                  if (h.reachable) {
+                    const ep =
+                      h.activeSlot === 'backup'
+                        ? h.effectiveBackup
+                        : (h.effectivePrimary ?? h.detectedOsProxy.endpoint)
+                    const portTag = ep ? ` (${formatEpMasked(ep)})` : ''
+                    return bi(
+                      `本机上网通道就绪${portTag} · ${h.country ?? h.countryCode ?? '在线'} · ${h.latencyMs ?? 0}ms`,
+                      `Local gateway ready${portTag} · ${h.latencyMs ?? 0}ms`,
+                    )
+                  }
+                  if (h.directOnline) {
+                    return bi(
+                      '本机已直接联网（TUN / 无系统代理端口）：直连专线可直接使用，两跳专线可在设置中填写本地代理端口或切为直连模式',
+                      'Direct/TUN network is online (no local proxy port detected). Direct lines work out-of-the-box.',
+                    )
+                  }
+                  return h.error ?? bi('未检测到本机上网通道', 'No local proxy detected')
+                })
+
+              if (up?.reachable) {
+                const ep =
+                  up.activeSlot === 'backup'
+                    ? up.effectiveBackup
+                    : (up.effectivePrimary ?? up.detectedOsProxy.endpoint)
+                const viaTunLoopback =
+                  up.activeSlot !== 'backup' &&
+                  up.detectedOsProxy.source === 'loopback-port-readonly'
+                const drifted = up.regionDrifted && state.config.upstream.alertOnRegionChange
+                const epLabel = formatEpMasked(ep)
+                const tip = epLabel
+                  ? bi(
+                      `${viaTunLoopback ? '已只读兼容 TUN / 本地回环代理端口' : up.activeSlot === 'backup' ? '当前由备用上游接管' : '已只读识别本机代理端口'} ${epLabel}${drifted ? ' · 上游出口地区发生切换（固定住宅 IP 出口保持锁定不变）' : ''}（点击重新检测）`,
+                      `Active gateway ${epLabel}${drifted ? ' · upstream region changed' : ''} (click to re-check)`,
+                    )
+                  : bi('点击重新检测本机上网通道', 'Click to re-check local gateway')
+                return (
+                  <button
+                    type="button"
+                    className={`gh-label ${drifted ? 'gh-label-warn' : ''}`}
+                    disabled={busy !== null}
+                    onClick={triggerRecheck}
+                    title={tip}
+                  >
+                    <span className={`dot ${drifted ? 'dot-warn' : 'dot-ok'}`} />
+                    {drifted
+                      ? bi('本机通道已切区', 'Gateway Shifted')
+                      : bi('本机通道就绪', 'Gateway OK')}{' '}
+                    · {up.countryCode ?? 'OK'} ·{' '}
+                    <span className="mono">{up.latencyMs ?? 0}ms</span>
+                  </button>
+                )
+              }
+
+              if (state.config.lines.length === 0) {
+                return (
+                  <button
+                    type="button"
+                    className="gh-label"
+                    disabled={busy !== null}
+                    onClick={triggerRecheck}
+                    title={bi('点击重新检测本机网络与本地代理端口', 'Click to re-detect local network & proxy port')}
+                  >
+                    <span className={`dot ${up?.directOnline ? 'dot-ok' : 'dot-blue'}`} />
+                    {up?.directOnline
+                      ? bi('网络已连通 · 待添加固定 IP', 'Online · Add First IP')
+                      : bi('待添加第一条固定 IP', 'Ready for First IP')}
+                  </button>
+                )
+              }
+
+              if (enabledActiveLines.length === 0) {
+                return (
+                  <button
+                    type="button"
+                    className="gh-label"
+                    disabled={busy !== null}
+                    onClick={() => setTab('pool')}
+                    title={bi('当前专线均处于停用或热备池状态，点击前往固定 IP 池启用', 'No active enabled line; click to open Fixed IP Pool')}
+                  >
+                    <span className="dot dot-blue" />
+                    {bi('待启用固定专线', 'No Active Line')}
+                  </button>
+                )
+              }
+
+              if (!needsLocalUpstream && up?.directOnline === true) {
+                return (
+                  <button
+                    type="button"
+                    className="gh-label"
+                    disabled={busy !== null}
+                    onClick={triggerRecheck}
+                    title={bi('当前启用专线无需本机前置代理端口且本机网络已连通，点击可重新检测', 'Active lines run directly without a local upstream proxy; click to re-check')}
+                  >
+                    <span className="dot dot-ok" />
+                    {bi('直连模式运行中', 'Direct Mode OK')}
+                  </button>
+                )
+              }
+
+              if (up == null) {
+                return (
+                  <button
+                    type="button"
+                    className="gh-label"
+                    disabled={busy !== null}
+                    onClick={triggerRecheck}
+                    title={bi('正在检测本机上网通道…', 'Checking local gateway…')}
+                  >
+                    <span className="dot dot-blue" />
+                    {bi('正在检测本机通道…', 'Checking Gateway…')}
+                  </button>
+                )
+              }
+
+              if (up.directOnline) {
+                return (
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <button
+                      type="button"
+                      className="gh-label gh-label-warn"
+                      disabled={busy !== null}
+                      onClick={triggerRecheck}
+                      title={
+                        up.error ??
+                        bi(
+                          '本机已联网（TUN / 无系统代理端口），但存在两跳专线需要本地代理端口；点击重新探测或点右侧齿轮指定端口 / 将专线改为直连模式',
+                          'Network is online (TUN/Direct), but 2-Hop lines require a local proxy port. Click to re-detect or configure.',
+                        )
+                      }
+                    >
+                      <span className="dot dot-warn" />
+                      {bi('已联网 · 未检出代理端口', 'Online · No Proxy Port')}
+                      <RefreshCw size={11} style={{ marginLeft: 3 }} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      style={{ padding: '0 6px', minHeight: 24 }}
+                      onClick={() => setTab('settings')}
+                      title={bi('前往设置指定本地代理端口，或在固定 IP 池将专线改为直连模式', 'Open Local Gateway settings')}
+                    >
+                      <Settings size={12} />
+                    </button>
+                  </div>
+                )
+              }
+
+              return (
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <button
+                    type="button"
+                    className="gh-label gh-label-warn"
+                    disabled={busy !== null}
+                    onClick={triggerRecheck}
+                    title={
+                      up.error ??
+                      bi('未检测到本机上网通道，点击立即重新检测', 'Local proxy offline — click to re-check now')
+                    }
+                  >
+                    <span className="dot dot-warn" />
+                    {bi('本机上网通道未开启', 'Local Proxy Offline')}
+                    <RefreshCw size={11} style={{ marginLeft: 3 }} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    style={{ padding: '0 6px', minHeight: 24 }}
+                    onClick={() => setTab('settings')}
+                    title={bi('前往「设置 → 本机上网通道」查看或手动填写端口', 'Open Local Gateway settings')}
+                  >
+                    <Settings size={12} />
+                  </button>
+                </div>
+              )
+            })()}
 
             {hasNewRelease && latestRelease && (
               <button
@@ -802,7 +1188,7 @@ export function App() {
                   const h = await checkUpstreamHealth()
                   return h.reachable
                     ? bi(
-                        `本机上网通道正常 (${h.country ?? h.exitIp}, ${h.latencyMs}ms)`,
+                        `本机上网通道正常 (${h.country ?? maskIpDisplay(h.exitIp, privacyMasked)}, ${h.latencyMs}ms)`,
                         `Local gateway OK (${h.latencyMs}ms)`,
                       )
                     : h.error ?? bi('未检测到本机上网通道，海外用户可直接使用直连模式', 'No local proxy detected')
@@ -811,8 +1197,9 @@ export function App() {
               onProbeLine={(lineId) =>
                 void runAction(`probe:${lineId}`, async () => {
                   const r = await probeLine(lineId)
+                  const ipStr = maskIpDisplay(r.exitIp, privacyMasked)
                   return r.ok
-                    ? bi(`实测出口 ${r.exitIp} · ${r.grade} (${r.verdict})`, `Verified ${r.exitIp} · ${r.grade}`)
+                    ? bi(`实测出口 ${ipStr} · ${r.grade} (${r.verdict})`, `Verified ${ipStr} · ${r.grade}`)
                     : r.error ?? bi('探测失败', 'Probe failed')
                 })
               }
@@ -825,7 +1212,8 @@ export function App() {
               onConfirmSwap={(lineId) =>
                 void runAction(`swap:${lineId}`, async () => {
                   const r = await confirmExitSwapAndResume(lineId)
-                  return bi(`已确认新出口 ${r.exitIp} 并恢复放行`, `Confirmed new exit ${r.exitIp}`)
+                  const ipStr = maskIpDisplay(r.exitIp, privacyMasked)
+                  return bi(`已确认新出口 ${ipStr} 并恢复放行`, `Confirmed new exit ${ipStr}`)
                 })
               }
               onClearEvents={() =>
@@ -847,6 +1235,41 @@ export function App() {
               onGoLines={(lineId?: string) => {
                 if (lineId) setFocusLineId(lineId)
                 setTab('pool')
+              }}
+              onRunScene={(sceneId: string) =>
+                void runAction(`scene:${sceneId}`, async () => {
+                  const res = await runSceneRoutine(sceneId)
+                  if (res.failed > 0) {
+                    const firstErrZh = res.errors?.[0] ? `（${res.errors[0]}）` : ''
+                    const firstErrEn = res.errors?.[0] ? ` (${res.errors[0]})` : ''
+                    notify(
+                      'error',
+                      bi(
+                        `场景「${res.sceneName}」已启动 ${res.launched} 个，${res.failed} 个失败${firstErrZh}`,
+                        `Scene "${res.sceneName}" launched ${res.launched}, ${res.failed} failed${firstErrEn}`,
+                      ),
+                    )
+                    return
+                  }
+                  return bi(
+                    `场景「${res.sceneName}」已启动 ${res.launched} 个工作空间`,
+                    `Scene "${res.sceneName}" launched ${res.launched} workspace(s)`,
+                  )
+                })
+              }
+              onLaunchSandbox={(lineId: string) =>
+                void runAction(`sandbox:${lineId}`, async () => {
+                  await launchEphemeralSandbox({ lineId })
+                  const lineName = state.config.lines.find((l) => l.id === lineId)?.name ?? lineId
+                  return bi(
+                    `已启动阅后即焚临时沙盒（${lineName}），关闭浏览器后自动彻底抹除目录`,
+                    `Launched burn-after-use sandbox (${lineName}); profile auto-wipes on close`,
+                  )
+                })
+              }
+              onGoSettingsSection={(section: string) => {
+                setSettingsFocusSection(section)
+                setTab('settings')
               }}
             />
           )}
@@ -952,6 +1375,8 @@ export function App() {
                   return bi(`已将 ${domain} 加入省流排除列表（直连不走住宅 IP）`, `Added ${domain} to data-saver bypass`)
                 })
               }}
+              onBatchAddBypassDomains={handleBatchAddBypassDomains}
+              onSyncLineWhitelist={handleSyncLineWhitelist}
               onRemoveBypassDomain={async (domain) => {
                 await runAction('rmBypass', async () => {
                   await removeBypassDomain(domain)
@@ -1013,21 +1438,46 @@ export function App() {
                 })
               }}
               onCopyText={copyTextWithToast}
+              onRefreshState={reload}
+              onNotify={notify}
             />
           )}
 
           {tab === 'monitor' && (
             <TrafficMonitorView
               state={state}
+              sitePresets={effectiveSitePresets}
               bi={bi}
               busy={busy}
               masked={privacyMasked}
               onClearConnections={() =>
                 void runAction('clearConns', async () => {
                   await clearConnectionRecords()
-                  return bi('已清空已结束的连接历史记录', 'Cleared closed connection records')
+                  return bi('已清空已结束的连接历史记录（流量账本已持久保留）', 'Cleared closed connection records (ledger preserved)')
                 })
               }
+              onCloseConnection={async (connId) => {
+                await runAction(`killConn:${connId}`, async () => {
+                  const closed = await closeActiveConnection(connId)
+                  return closed
+                    ? bi('已断开该条活跃连接', 'Closed active connection')
+                    : bi('该连接已自然结束', 'Connection already finished')
+                })
+              }}
+              onCloseAllConnections={async (scopedLineId) => {
+                await runAction('killAllConns', async () => {
+                  const n = await closeAllActiveConnections(scopedLineId)
+                  return bi(`已断开 ${n} 条活跃连接（专线端口保持正常监听）`, `Closed ${n} active connection(s)`)
+                })
+              }}
+              onResetTrafficLedger={async (scope) => {
+                await runAction(`resetLedger:${scope}`, async () => {
+                  await resetTrafficLedger(scope)
+                  return scope === 'daily'
+                    ? bi('已清零今日流量账本', "Cleared today's traffic ledger")
+                    : bi('已清零今日与本月全部流量账本', 'Cleared daily & monthly traffic ledger')
+                })
+              }}
               onBatchUpsertPacRules={handleBatchUpsertPac}
               onAddBypassDomain={async (domain) => {
                 await runAction('addBypass', async () => {
@@ -1035,19 +1485,31 @@ export function App() {
                   return bi(`已将 ${domain} 加入大文件省流排除列表（直连不走住宅 IP）`, `Added ${domain} to data-saver bypass`)
                 })
               }}
+              onBatchAddBypassDomains={handleBatchAddBypassDomains}
+              onSyncLineWhitelist={handleSyncLineWhitelist}
               onAllowDomainGuardHost={async (lineId, host) => {
                 await runAction('allowGuardHost', async () => {
                   await allowDomainGuardHost(lineId, host)
                   return bi(`已热更新专线域名防火墙，放行 ${host}`, `Hot-allowed ${host} in per-line Domain Guard`)
                 })
               }}
-              onProbeCoreSites={(lineId) =>
+              onBlockDomainGuardHost={async (lineId, host) => {
+                await runAction('blockGuardHost', async () => {
+                  await blockDomainGuardHost(lineId, host)
+                  return bi(`已将 ${host} 加入该专线域名防火墙黑名单并切断活跃连接`, `Blocked ${host} in per-line Domain Guard`)
+                })
+              }}
+              onGoIsolatedWorkspaces={() => {
+                setRoutingSubTab('isolated')
+                setTab('workspaces')
+              }}
+              onProbeCoreSites={(lineId, suite = 'core') =>
                 void runAction(`sites:${lineId}`, async () => {
-                  const res = await probeLineSites({ lineId, suite: 'core', customUrls: null })
+                  const res = await probeLineSites({ lineId, suite, customUrls: null })
                   const okCount = res.filter((r) => r.status === 'reachable').length
                   return bi(
-                    `核心 6 站直通健康率复测完成：${okCount}/${res.length} 可直通`,
-                    `Core 6 reachability re-test finished: ${okCount}/${res.length} reachable`,
+                    `平台直通与地区解锁拨测完成：${okCount}/${res.length} 可直通`,
+                    `Platform reachability & unlock check finished: ${okCount}/${res.length} reachable`,
                   )
                 })
               }
@@ -1056,7 +1518,7 @@ export function App() {
                   const h = await checkUpstreamHealth()
                   return h.reachable
                     ? bi(
-                        `本机上网通道正常 (${h.country ?? h.exitIp}, ${h.latencyMs}ms)`,
+                        `本机上网通道正常 (${h.country ?? maskIpDisplay(h.exitIp, privacyMasked)}, ${h.latencyMs}ms)`,
                         `Local gateway OK (${h.latencyMs}ms)`,
                       )
                     : h.error ?? bi('未检测到本机上网通道', 'No local proxy detected')
@@ -1101,18 +1563,20 @@ export function App() {
               onReplaceLineExit={async (params) => {
                 await runAction(`replace:${params.lineId}`, async () => {
                   const [, report] = await replaceLineExit(params)
+                  const ipStr = maskIpDisplay(report.exitIp, privacyMasked)
                   return bi(
-                    `保端口平滑换 IP 成功！新出口 ${report.exitIp} (${report.grade} · ${report.score}分)，所有绑定关系未受影响`,
-                    `Swapped exit cleanly to ${report.exitIp} (${report.grade}), local port & bindings kept`,
+                    `保端口平滑换 IP 成功！新出口 ${ipStr} (${report.grade} · ${report.score}分)，所有绑定关系未受影响`,
+                    `Swapped exit cleanly to ${ipStr} (${report.grade}), local port & bindings kept`,
                   )
                 })
               }}
               onPromoteStandby={async (targetLineId, standbyLineId) => {
                 await runAction(`promote:${targetLineId}`, async () => {
                   const [, report] = await promoteStandbyToLine(targetLineId, standbyLineId)
+                  const ipStr = maskIpDisplay(report.exitIp, privacyMasked)
                   return bi(
-                    `热备池顶替成功！新出口 ${report.exitIp} (${report.grade})，原本地端口与所有绑定零改动`,
-                    `Promoted standby IP ${report.exitIp} (${report.grade}) while preserving local port & bindings`,
+                    `热备池顶替成功！新出口 ${ipStr} (${report.grade})，原本地端口与所有绑定零改动`,
+                    `Promoted standby IP ${ipStr} (${report.grade}) while preserving local port & bindings`,
                   )
                 })
               }}
@@ -1150,8 +1614,9 @@ export function App() {
               onProbeLine={(lineId) =>
                 void runAction(`probe:${lineId}`, async () => {
                   const r = await probeLine(lineId)
+                  const ipStr = maskIpDisplay(r.exitIp, privacyMasked)
                   return r.ok
-                    ? bi(`实测出口 ${r.exitIp} · ${r.grade} (${r.verdict})`, `Verified ${r.exitIp} · ${r.grade}`)
+                    ? bi(`实测出口 ${ipStr} · ${r.grade} (${r.verdict})`, `Verified ${ipStr} · ${r.grade}`)
                     : r.error ?? bi('探测失败', 'Probe failed')
                 })
               }
@@ -1198,9 +1663,16 @@ export function App() {
               onConfirmSwap={(lineId) =>
                 void runAction(`swap:${lineId}`, async () => {
                   const r = await confirmExitSwapAndResume(lineId)
-                  return bi(`已确认新出口 ${r.exitIp} 并解除熔断`, `Accepted ${r.exitIp}`)
+                  const ipStr = maskIpDisplay(r.exitIp, privacyMasked)
+                  return bi(`已确认新出口 ${ipStr} 并解除熔断`, `Accepted ${ipStr}`)
                 })
               }
+              onClearHealthHistory={async (lineId) => {
+                await runAction(`clearHealth:${lineId}`, async () => {
+                  await clearLineHealthHistory(lineId)
+                  return bi('已清空该专线的历史健康巡检样本', 'Cleared line health history')
+                })
+              }}
               onTogglePause={(lineId, paused) =>
                 void runAction('pause', async () => {
                   await toggleLinePause(lineId, paused)
@@ -1220,6 +1692,7 @@ export function App() {
               }}
               onProbeAdhoc={probeAdhocProxy}
               onProbeAdhocSites={probeAdhocSites}
+              onRefreshState={reload}
               onCopyText={copyTextWithToast}
               onNotify={notify}
             />
@@ -1255,6 +1728,8 @@ export function App() {
               appVersion={liveAppVersion}
               latestRelease={latestRelease}
               hasUpdate={hasNewRelease}
+              focusSection={settingsFocusSection}
+              onConsumeFocusSection={() => setSettingsFocusSection(null)}
               onOpenUpdateModal={() => setUpdateModalOpen(true)}
               onCheckUpdate={() =>
                 void runAction('checkUpdate', async () => {
@@ -1322,7 +1797,9 @@ export function App() {
                 })
               }}
               onConfigSynced={(nextCfg) => {
-                setState((prev) => (prev ? { ...prev, config: nextCfg } : prev))
+                if (nextCfg) {
+                  setState((prev) => (prev ? { ...prev, config: nextCfg } : prev))
+                }
                 void reload()
               }}
               onCopyDiagnostic={() =>
@@ -1333,6 +1810,8 @@ export function App() {
                 })
               }
               onCopyText={copyTextWithToast}
+              onNotify={notify}
+              masked={privacyMasked}
             />
           )}
         </main>
@@ -1366,7 +1845,7 @@ export function App() {
                   pendingAssocRisk.risk.riskLevel === 'high' ? 'var(--red)' : 'var(--amber)',
               }}
             >
-              {pendingAssocRisk.risk.message}
+              {maskFreeTextIpsAndPorts(pendingAssocRisk.risk.message, privacyMasked)}
             </div>
             <div className="muted" style={{ fontSize: 12, lineHeight: 1.5 }}>
               {bi(
@@ -1429,6 +1908,67 @@ export function App() {
           onNotify={notify}
         />
       )}
+
+      <CommandPalette
+        open={paletteOpen}
+        state={state}
+        masked={privacyMasked}
+        bi={bi}
+        onClose={() => setPaletteOpen(false)}
+        onNavigate={(t) => setTab(t as NavTab)}
+        onGoRoutingTab={(sub) => {
+          setRoutingSubTab(sub)
+          setTab('workspaces')
+        }}
+        onGoSettingsSection={(section) => {
+          setSettingsFocusSection(section)
+          setTab('settings')
+        }}
+        onFocusLine={(lineId) => {
+          setFocusLineId(lineId)
+          setTab('pool')
+        }}
+        onLaunchWorkspace={(wsId) => {
+          void handleSafeLaunchWorkspace(wsId)
+        }}
+        onLaunchSandbox={(lineId) => {
+          void runAction(`sandbox:${lineId}`, async () => {
+            await launchEphemeralSandbox({ lineId })
+            const lineName = state.config.lines.find((l) => l.id === lineId)?.name ?? lineId
+            return bi(
+              `已启动阅后即焚临时沙盒（${lineName}），关闭浏览器后自动彻底抹除目录`,
+              `Launched burn-after-use sandbox (${lineName}); profile auto-wipes on close`,
+            )
+          })
+        }}
+        onRunScene={(sceneId) => {
+          void runAction(`scene:${sceneId}`, async () => {
+            const res = await runSceneRoutine(sceneId)
+            if (res.failed > 0) {
+              const firstErrZh = res.errors?.[0] ? `（${res.errors[0]}）` : ''
+              const firstErrEn = res.errors?.[0] ? ` (${res.errors[0]})` : ''
+              notify(
+                'error',
+                bi(
+                  `场景「${res.sceneName}」已启动 ${res.launched} 个，${res.failed} 个失败${firstErrZh}`,
+                  `Scene "${res.sceneName}" launched ${res.launched}, ${res.failed} failed${firstErrEn}`,
+                ),
+              )
+              return
+            }
+            return bi(
+              `场景「${res.sceneName}」已启动 ${res.launched} 个工作空间`,
+              `Scene "${res.sceneName}" launched ${res.launched} workspace(s)`,
+            )
+          })
+        }}
+        onPanicPauseAll={() => {
+          void runAction('panicAll', async () => {
+            await panicPauseAllLines()
+            return bi('已紧急物理暂停全部固定专线与 AI 租借沙盒', 'Emergency paused all lines & agent leases')
+          })
+        }}
+      />
 
       {toast && <div className={`toast ${toast.kind}`}>{toast.text}</div>}
     </div>

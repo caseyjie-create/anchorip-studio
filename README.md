@@ -46,9 +46,9 @@
 | --- | --- | --- |
 | **已有本地代理软件（自动只读识别）** | **Clash Verge Rev / Clash Meta (Mihomo) / Clash for Windows / ClashX / FlClash / v2rayN / Surge / Sing-box** 等 | 严格**只读**嗅探系统当前本地代理端口（如 `7890` / `7897` / `10808` / `10809`），支持主/备双上游无缝故障切换；海外直连网络也可直接选「直连模式」。 |
 | **静态住宅代理导入格式（整串快粘 & 批量导入）** | `socks5://user:pass@ip:port#备注` · `http://user:pass@ip:port` · `ip:port:user:pass` · `user:pass@ip:port` · `ip:port` | 自动解析协议、主机、端口、账密与备注，一键分配连续本地混合端口 `:18101 ~ :18199+`（单端口同时支持 HTTP & SOCKS5）。 |
-| **指纹浏览器一键联动** | **AdsPower**（自动探测 `:50325` API）· **比特浏览器 BitBrowser**（自动探测 `:54345` API）· **HubStudio** | 一键批量推送本地固定端口并创建环境，或导出零密码 CSV/TXT 清单；支持「保端口平滑换 IP」，换出口时指纹浏览器零改动。 |
-| **独立隔离浏览器内核** | **Chrome · Edge · Brave · Firefox · Camoufox（开源反检测）· 自定义浏览器路径** | 自动独立 Cookie 目录、锁定 WebRTC 防泄漏、自动对齐出口时区与语言，并支持回环 **CDP `:9222`** 供 Playwright / AI Agent 接管。 |
-| **AI 开发者与日常浏览器** | **Chrome / Edge MV3 扩展** · **`anchor` 零依赖 CLI** · **Claude Code / Cursor 只读 MCP** | 38 站+16 软件一键勾选，终端执行 `anchor run -- claude` 自动做 Fail-Closed 防漂移预检。 |
+| **指纹浏览器一键联动** | **AdsPower**（自动探测 `:50325` API）· **比特浏览器 BitBrowser**（自动探测 `:54345` API）· **MoreLogin**（`:40000` 只读巡检）· **HubStudio** | 一键批量推送本地固定端口或反向无损改绑已有环境（自动留备份、不丢 Cookie）；支持「保端口平滑换 IP」。 |
+| **独立隔离浏览器内核** | **Chrome · Edge · Brave · Firefox · CloakBrowser（开源隐身 Chromium）· Camoufox（开源反检测）· 自定义路径** | 独立 Cookie 目录、锁定 WebRTC & 禁用 QUIC、自动对齐出口时区语言、AES-256-GCM 纯净快照、离线回环 CDP Cookie 桥接（兼容 Chrome 127+）。 |
+| **AI Agent 身份底座与开发者** | **`:18100` 单端口智能分流总口** · **Claude Code / Cursor MCP 双门禁编排** · **Chrome MV3 & Firefox 容器双扩展** · **`anchor` CLI** | 单端口 TLS SNI 自动分线（免 PAC 接管 IDE / CLI / WSL2 / Docker / 手机）；支持 Per-Lease 流量硬断沙盒租借与人工接管 2FA。 |
 
 ---
 
@@ -196,11 +196,12 @@ AnchorIP Studio 内置三道省流护栏：① 默认开启**大文件省流排�
 
 本仓库包含完整桌面端源码及 3 个零依赖配套套件：
 
-- `crates/anchor-gateway` — 纯 Rust 单端口双协议本地链式代理与 Fail-Closed 引擎
-- `src-tauri/` & `src/` — Tauri 2 + React 19 UI 3.0 桌面工作台
-- `packages/browser-extension` — Chrome / Edge MV3 自动同步扩展
-- `packages/anchorip-cli` — `anchor run / check / status / pair` 零依赖开发者 CLI
-- `packages/anchorip-studio-mcp` — Claude Code / Cursor 本地只读 MCP 服务
+- `crates/anchor-gateway` — 纯 Rust 单端口双协议本地链式代理、`:18100` TLS SNI 智能总口、Per-Lease 流量预算沙盒与 Fail-Closed 引擎
+- `src-tauri/` & `src/` — Tauri 2 + React 19 UI 3.5 桌面工作台（含内置 `russh` 零装软件 SSH 三跳、离线 CDP Cookie 桥接、粘性淘金、ASN 口碑雷达与 `:18198` 手机遥控台）
+- `packages/browser-extension` — Chrome / Edge MV3 自动同步扩展（支持 15 分钟临时试走、子域名防漏嗅探与规则归因）
+- `packages/firefox-extension` — Firefox Multi-Account Containers 容器级固定 IP 分流扩展
+- `packages/anchorip-cli` — `anchor run / check / status / doctor --deep / pair` 零依赖开发者 CLI
+- `packages/anchorip-studio-mcp` — Claude Code / Cursor 本地 MCP 服务（默认只读 + 显式双门禁 AI Agent 浏览器租借编排）
 
 ```powershell
 # 本地安装与构建

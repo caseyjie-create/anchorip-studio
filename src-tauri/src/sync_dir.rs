@@ -41,6 +41,8 @@ pub struct PortableWorkspace {
     #[serde(default = "default_true")]
     pub block_webrtc_leak: bool,
     #[serde(default = "default_true")]
+    pub disable_quic: bool,
+    #[serde(default = "default_true")]
     pub align_timezone_lang: bool,
     #[serde(default)]
     pub cdp_enabled: bool,
@@ -68,6 +70,8 @@ pub struct PortableSyncPayload {
     pub lines: Vec<FixedLineConfig>,
     pub pac_rules: Vec<PacRule>,
     pub workspaces: Vec<PortableWorkspace>,
+    #[serde(default)]
+    pub scenes: Option<Vec<crate::model::SceneRoutine>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,10 +116,24 @@ pub fn extract_portable_payload(cfg: &StudioConfig) -> PortableSyncPayload {
             startup_urls: w.startup_urls.clone(),
             preflight_check: w.preflight_check,
             block_webrtc_leak: w.block_webrtc_leak,
+            disable_quic: w.disable_quic,
             align_timezone_lang: w.align_timezone_lang,
             cdp_enabled: w.cdp_enabled,
             cdp_port: w.cdp_port,
             created_at: w.created_at,
+        })
+        .collect();
+
+    // Strip machine-local `ssh_jump.key_path` (OS paths differ between Windows and macOS)
+    let lines: Vec<FixedLineConfig> = cfg
+        .lines
+        .iter()
+        .map(|l| {
+            let mut copy = l.clone();
+            if let Some(ssh) = copy.ssh_jump.as_mut() {
+                ssh.key_path = None;
+            }
+            copy
         })
         .collect();
 
@@ -125,9 +143,10 @@ pub fn extract_portable_payload(cfg: &StudioConfig) -> PortableSyncPayload {
         bypass_domains: cfg.bypass_domains.clone(),
         domain_guard_enabled: cfg.domain_guard_enabled,
         rule_suggestions_enabled: cfg.rule_suggestions_enabled,
-        lines: cfg.lines.clone(),
+        lines,
         pac_rules: cfg.pac_rules.clone(),
         workspaces,
+        scenes: Some(cfg.scenes.clone()),
     }
 }
 
@@ -170,8 +189,13 @@ pub fn merge_portable_into_local(
             let changed = match old_lines_by_id.get(line.id.as_str()) {
                 None => true,
                 Some(prev) => {
+                    let mut prev_ssh_norm = prev.ssh_jump.clone();
+                    if let Some(s) = prev_ssh_norm.as_mut() {
+                        s.key_path = None;
+                    }
                     prev.exit != line.exit
                         || prev.jump != line.jump
+                        || prev_ssh_norm != line.ssh_jump
                         || prev.chain_mode != line.chain_mode
                         || (!prev.enabled && line.enabled)
                         || (prev.standby && !line.standby)
@@ -192,7 +216,23 @@ pub fn merge_portable_into_local(
     next.bypass_domains = payload.bypass_domains;
     next.domain_guard_enabled = payload.domain_guard_enabled;
     next.rule_suggestions_enabled = payload.rule_suggestions_enabled;
-    next.lines = payload.lines;
+    next.lines = payload
+        .lines
+        .into_iter()
+        .map(|mut line| {
+            // Preserve machine-local `ssh_jump.key_path` on the local machine
+            if let (Some(ssh), Some(old_key_path)) = (
+                line.ssh_jump.as_mut(),
+                old_lines_by_id
+                    .get(line.id.as_str())
+                    .and_then(|old| old.ssh_jump.as_ref())
+                    .and_then(|old_ssh| old_ssh.key_path.clone()),
+            ) {
+                ssh.key_path = Some(old_key_path);
+            }
+            line
+        })
+        .collect();
     next.pac_rules = payload.pac_rules;
     next.workspaces = payload
         .workspaces
@@ -215,6 +255,7 @@ pub fn merge_portable_into_local(
                 app_command,
                 preflight_check: pw.preflight_check,
                 block_webrtc_leak: pw.block_webrtc_leak,
+                disable_quic: pw.disable_quic,
                 align_timezone_lang: pw.align_timezone_lang,
                 cdp_enabled: pw.cdp_enabled,
                 cdp_port: pw.cdp_port,
@@ -223,6 +264,9 @@ pub fn merge_portable_into_local(
             }
         })
         .collect();
+    if let Some(scenes) = payload.scenes {
+        next.scenes = scenes;
+    }
 
     (next, lines_needing_verify)
 }
@@ -533,6 +577,7 @@ mod tests {
             enabled: true,
             chain_mode: ChainMode::UpstreamChain,
             jump: None,
+            ssh_jump: None,
             exit: ProxyEndpoint {
                 protocol: ProxyProtocol::Socks5,
                 host: "203.0.113.44".to_owned(),
@@ -559,6 +604,10 @@ mod tests {
             tags: vec!["AI".to_owned()],
             standby: false,
             domain_guard: anchor_gateway::LineDomainGuard::default(),
+            sticky_session: None,
+            auto_failover_standby: false,
+            failover_consecutive_threshold: 3,
+            created_at: None,
             note: String::new(),
         });
         cfg_a.workspaces.push(WorkspaceConfig {
@@ -574,6 +623,7 @@ mod tests {
             app_command: None,
             preflight_check: true,
             block_webrtc_leak: true,
+            disable_quic: true,
             align_timezone_lang: true,
             cdp_enabled: false,
             cdp_port: None,
@@ -618,6 +668,7 @@ mod tests {
             app_command: Some("/Applications/Cursor.app/Contents/MacOS/Cursor".to_owned()),
             preflight_check: true,
             block_webrtc_leak: true,
+            disable_quic: true,
             align_timezone_lang: true,
             cdp_enabled: false,
             cdp_port: None,

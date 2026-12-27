@@ -120,12 +120,45 @@ export function resolveRouteGeo(
 export function maskIpDisplay(ip: string | null | undefined, masked: boolean): string {
   if (!ip) return '—'
   if (!masked) return ip
-  const clean = ip.trim()
-  if (clean.includes(':')) {
+  const clean = ip.trim().replace(/^\[|\]$/g, '')
+  const colonCount = (clean.match(/:/g) ?? []).length
+  if (colonCount >= 2) {
+    if (/^::ffff:\d+\.\d+\.\d+\.\d+$/i.test(clean)) {
+      const v4 = clean.slice(7).split('.')
+      return `::ffff:${v4[0]}.${v4[1]}.•••.•••`
+    }
     const parts = clean.split(':')
-    return parts.length >= 2 ? `${parts[0]}:${parts[1]}:••••` : '••••:••••'
+    return `${parts[0] || '0'}:${parts[1] || '0'}:••••`
+  }
+  if (colonCount === 1) {
+    const [hostPart] = clean.split(':')
+    const v4 = (hostPart ?? '').split('.')
+    if (v4.length === 4 && v4.every((o) => /^\d+$/.test(o))) {
+      return `${v4[0]}.${v4[1]}.•••.•••:••••`
+    }
+    return `${hostPart || '•••'}:••••`
   }
   const parts = clean.split('.')
-  if (parts.length === 4) return `${parts[0]}.${parts[1]}.•••.•••`
+  if (parts.length === 4 && parts.every((o) => /^\d+$/.test(o))) {
+    return `${parts[0]}.${parts[1]}.•••.•••`
+  }
   return '•••.•••.•••.•••'
+}
+
+export function maskFreeTextIpsAndPorts(
+  text: string | null | undefined,
+  masked: boolean,
+  maskAllPorts = true,
+): string {
+  if (!text) return ''
+  if (!masked) return text
+  const out = text
+    .replace(/\b(\d{1,3}\.\d{1,3})\.\d{1,3}\.\d{1,3}(\/\d{1,2})?\b/g, (_m, p1: string, cidr?: string) =>
+      `${p1}.•••.•••${cidr ?? ''}`,
+    )
+    .replace(
+      /(?:^|(?<![0-9a-f:]))([0-9a-f]{1,4}:[0-9a-f]{0,4})(?::[0-9a-f]{0,4}){1,6}(?![0-9a-f])/gi,
+      (_m, h12: string) => `${h12.split(':')[0] || '0'}:••••`,
+    )
+  return maskAllPorts ? out.replace(/:(\d{2,5})\b/g, ':••••') : out
 }

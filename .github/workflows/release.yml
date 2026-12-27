@@ -32,9 +32,12 @@ jobs:
       - run: cargo test --workspace
       - run: node --check packages/browser-extension/popup.js
       - run: node --check packages/browser-extension/background.js
+      - run: node --check packages/firefox-extension/popup.js
+      - run: node --check packages/firefox-extension/background.js
       - run: node --check scripts/audit-routing-presets.mjs
       - run: node --test packages/anchorip-studio-mcp/test/mcp.test.mjs
       - run: node --test packages/anchorip-cli/test/cli.test.mjs
+      - run: node --test packages/cloudflare-telemetry/test/worker.test.mjs
       - run: node --test scripts/audit-routing-presets.test.mjs
 
   build:
@@ -68,6 +71,22 @@ jobs:
           targets: ${{ matrix.os == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || 'x86_64-pc-windows-msvc' }}
       - uses: swatinem/rust-cache@v2
       - run: pnpm install --frozen-lockfile
+      - name: Verify Official Release Secrets on Version Tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          PUBKEY_HEX: ${{ secrets.ANCHORIP_CATALOG_PUBKEY_HEX }}
+          BUILD_KEY: ${{ secrets.ANCHORIP_OFFICIAL_BUILD_KEY }}
+        run: |
+          if [ -z "$BUILD_KEY" ]; then
+            echo "::warning::ANCHORIP_OFFICIAL_BUILD_KEY secret is not set; building without official HMAC attestation key."
+          fi
+          if [ -z "$PUBKEY_HEX" ]; then
+            echo "::warning::ANCHORIP_CATALOG_PUBKEY_HEX secret is not set; building without pinned Ed25519 catalog public key."
+          elif ! [[ "$PUBKEY_HEX" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "ERROR: ANCHORIP_CATALOG_PUBKEY_HEX must be 64 hex chars!"
+            exit 1
+          fi
       - name: Build Tauri Release Bundle
         env:
           # Official release attestation & Ed25519 catalog verification keys (set in GitHub Repo Secrets)
@@ -76,6 +95,8 @@ jobs:
         run: pnpm exec tauri build ${{ matrix.args }}
       - name: Collect Release Artifacts & SHA-256
         shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.os }}
         run: |
           mkdir -p release-artifacts
           while IFS= read -r -d '' file; do
@@ -83,6 +104,10 @@ jobs:
             clean="${base// /-}"
             cp "$file" "release-artifacts/$clean"
           done < <(find target src-tauri/target -type f \( -name "*-setup.exe" -o -name "*.dmg" \) -print0 2>/dev/null)
+          if [ "$MATRIX_OS" = "windows-latest" ]; then
+            VER="$(node -p "require('./package.json').version")"
+            powershell.exe -NoProfile -Command "Compress-Archive -Path 'packages/browser-extension/*' -DestinationPath 'release-artifacts/AnchorIP-Chrome-Extension_v${VER}.zip' -Force; Compress-Archive -Path 'packages/firefox-extension/*' -DestinationPath 'release-artifacts/AnchorIP-Firefox-Extension_v${VER}.zip' -Force"
+          fi
           cd release-artifacts
           if [ -z "$(ls -A)" ]; then
             echo "ERROR: No release installers found under target/ or src-tauri/target/"

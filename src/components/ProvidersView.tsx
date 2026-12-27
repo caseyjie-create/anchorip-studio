@@ -10,13 +10,14 @@ import {
   Sparkles,
 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
-import { openExternal, recordPartnerClick } from '../api'
+import { openExternal, queryProviderRadar, recordPartnerClick } from '../api'
 import type {
   CatalogBanner,
   DashboardState,
   ProviderCatalog,
   ProviderCategory,
   ProviderItem,
+  ProviderRadarItem,
   ScenarioAdvisorItem,
 } from '../types'
 
@@ -147,6 +148,17 @@ export function ProvidersView({
   const [expandedCats, setExpandedCats] = useState<Record<string, boolean>>({})
   const [advisorOpen, setAdvisorOpen] = useState<boolean>(false)
   const [selectedScenarioId, setSelectedScenarioId] = useState<string>('ai-dev')
+  const [providerRadar, setProviderRadar] = useState<Record<string, ProviderRadarItem>>({})
+
+  useEffect(() => {
+    void queryProviderRadar()
+      .then((items) => {
+        const map: Record<string, ProviderRadarItem> = {}
+        for (const it of items) map[it.providerBucket.toLowerCase()] = it
+        setProviderRadar(map)
+      })
+      .catch(() => {})
+  }, [])
 
   // Strictly obey remote catalog ordering (explicit `order` field, then exact JSON array order).
   // Zero hardcoded category or provider order overrides so remote hot-updates work freely!
@@ -363,89 +375,207 @@ export function ProvidersView({
     )
   }
 
-  const renderLedgerBox = () => (
-    <section className="gh-box">
-      <div className="gh-box-header">
-        <h3 className="gh-box-title">
-          <CalendarClock size={14} color="var(--gh-accent)" />
-          {bi('已购专线到期与月度成本账本', 'Asset Expiry & Monthly Cost Ledger')}
-          <span className="gh-counter">{assetLedger.length}</span>
-        </h3>
-        <span className="gh-label gh-label-info mono">
-          {bi(`月度合计 $${totalMonthlyUsd.toFixed(2)}`, `Monthly $${totalMonthlyUsd.toFixed(2)}`)}
-        </span>
-      </div>
+  const roiByLineId = useMemo(() => {
+    const map = new Map<string, NonNullable<DashboardState['roiSummary']>['items'][number]>()
+    for (const item of state.roiSummary?.items ?? []) {
+      map.set(item.lineId, item)
+    }
+    return map
+  }, [state.roiSummary])
 
-      {assetLedger.length === 0 ? (
-        <div className="gh-box-body">
-          <div className="empty-state">
-            {bi(
-              '添加专线时填写服务商、到期日和月度成本，即可在此集中跟踪续费提醒与月度总支出。',
-              'Fill in provider, expiry date, and monthly cost on your lines to track renewals here.',
+  const expiringSoonCount = useMemo(
+    () => assetLedger.filter((x) => x.daysLeft != null && x.daysLeft <= 7).length,
+    [assetLedger],
+  )
+
+  const renderLedgerBox = () => {
+    const roi = state.roiSummary
+    const displayMonthlyUsd = roi ? roi.totalMonthlyCostUsd : totalMonthlyUsd
+    return (
+      <section className="gh-box">
+        <div className="gh-box-header">
+          <h3 className="gh-box-title">
+            <CalendarClock size={14} color="var(--gh-accent)" />
+            {bi('到期与 ROI 资产账本', 'Asset Expiry & ROI Ledger')}
+            <span className="gh-counter">{assetLedger.length}</span>
+          </h3>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <span className="pill mono">
+              {bi('月总支出', 'Monthly')}: ${displayMonthlyUsd.toFixed(2)}
+            </span>
+            {expiringSoonCount > 0 && (
+              <span className="pill pill-warn">
+                {bi(`${expiringSoonCount} 条 7 天内临期`, `${expiringSoonCount} expiring ≤7d`)}
+              </span>
+            )}
+            {roi && roi.items.length > 0 && (
+              roi.zombieCount > 0 ? (
+                <span className="pill pill-error">
+                  <Sparkles size={11} />
+                  {bi(
+                    `${roi.zombieCount} 条僵尸闲置（可省 $${roi.zombieMonthlyWasteUsd.toFixed(2)}/月）`,
+                    `${roi.zombieCount} zombie ($${roi.zombieMonthlyWasteUsd.toFixed(2)}/mo)`,
+                  )}
+                </span>
+              ) : (
+                <span className="pill pill-ok">
+                  <Sparkles size={11} />
+                  {bi('零僵尸浪费', 'Zero Zombie Waste')}
+                </span>
+              )
             )}
           </div>
         </div>
-      ) : (
-        <div style={{ overflowX: 'auto' }}>
-          <table className="table">
-            <thead>
-              <tr>
-                <th>{bi('专线', 'Line')}</th>
-                <th>{bi('服务商', 'Provider')}</th>
-                <th>{bi('到期日期', 'Expiry')}</th>
-                <th>{bi('剩余天数', 'Remaining')}</th>
-                <th>{bi('月度成本', 'Monthly Cost')}</th>
-                <th style={{ width: 132 }}>{bi('续费 / 换 IP', 'Action')}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {assetLedger.map(({ line, daysLeft }) => (
-                <tr key={line.id}>
-                  <td>
-                    <strong>{line.name}</strong>{' '}
-                    {line.standby || !line.localPort ? (
-                      <span className="pill pill-info" style={{ fontSize: 10.5, padding: '0 6px' }}>
-                        {bi('热备', 'Standby')}
-                      </span>
-                    ) : (
-                      <span className="mono muted">:{masked ? '••••' : line.localPort}</span>
-                    )}
-                  </td>
-                  <td>{line.providerName ?? '—'}</td>
-                  <td className="mono">{line.expiresAt ?? bi('未设置', 'Not set')}</td>
-                  <td>
-                    {daysLeft == null ? (
-                      <span className="muted">—</span>
-                    ) : daysLeft < 0 ? (
-                      <span className="pill pill-error">{bi('已过期', 'Expired')}</span>
-                    ) : daysLeft === 0 ? (
-                      <span className="pill pill-error">{bi('今日到期', 'Due Today')}</span>
-                    ) : daysLeft <= 7 ? (
-                      <span className="pill pill-warn">{bi(`剩 ${daysLeft} 天`, `${daysLeft}d left`)}</span>
-                    ) : (
-                      <span className="pill pill-ok">{bi(`剩 ${daysLeft} 天`, `${daysLeft}d left`)}</span>
-                    )}
-                  </td>
-                  <td className="mono">
-                    {line.monthlyCostUsd != null ? `$${line.monthlyCostUsd.toFixed(2)}` : '—'}
-                  </td>
-                  <td style={{ whiteSpace: 'nowrap' }}>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => onGoLines(line.id)}
-                    >
-                      {bi('去换 IP / 管理 →', 'Manage →')}
-                    </button>
-                  </td>
+
+        {assetLedger.length === 0 ? (
+          <div className="gh-box-body">
+            <div className="empty-state">
+              {bi(
+                '添加专线时填写服务商、到期日和月度成本，即可在此集中跟踪续费提醒、真实流量单价与僵尸闲置告警。',
+                'Fill in provider, expiry date, and monthly cost on your lines to track renewals, $/GB unit cost, and idle zombie alerts here.',
+              )}
+            </div>
+          </div>
+        ) : (
+          <div style={{ overflowX: 'auto' }}>
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>{bi('专线 / 服务商', 'Line / Provider')}</th>
+                  <th>{bi('到期倒计时', 'Expiry')}</th>
+                  <th>{bi('本月流量 / 30d 可用率', '30d Traffic / Uptime')}</th>
+                  <th>{bi('月成本 / $/GB', 'Cost / $/GB')}</th>
+                  <th>{bi('ROI 诊断建议', 'ROI Diagnosis')}</th>
+                  <th style={{ width: 120 }}>{bi('管理', 'Action')}</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-    </section>
-  )
+              </thead>
+              <tbody>
+                {assetLedger.map(({ line, daysLeft }) => {
+                  const item = roiByLineId.get(line.id)
+                  const trafficLabel = item
+                    ? item.bytes30d >= 1024 * 1024 * 1024
+                      ? `${(item.bytes30d / (1024 * 1024 * 1024)).toFixed(2)} GB`
+                      : `${(item.bytes30d / (1024 * 1024)).toFixed(1)} MB`
+                    : '—'
+                  return (
+                    <tr key={line.id}>
+                      <td>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <strong>{line.name}</strong>
+                          {line.standby || !line.localPort ? (
+                            <span className="pill pill-info" style={{ fontSize: 10.5, padding: '0 6px' }}>
+                              {bi('热备', 'Standby')}
+                            </span>
+                          ) : (
+                            <span className="mono muted" style={{ fontSize: 11.5 }}>
+                              :{masked ? '••••' : line.localPort}
+                            </span>
+                          )}
+                        </div>
+                        {line.providerName && (
+                          <div className="muted" style={{ fontSize: 11, marginTop: 1 }}>
+                            {line.providerName}
+                          </div>
+                        )}
+                      </td>
+                      <td>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          {daysLeft == null ? (
+                            <span className="muted">—</span>
+                          ) : daysLeft < 0 ? (
+                            <span className="pill pill-error">{bi('已过期', 'Expired')}</span>
+                          ) : daysLeft === 0 ? (
+                            <span className="pill pill-error">{bi('今日到期', 'Due Today')}</span>
+                          ) : daysLeft <= 7 ? (
+                            <span className="pill pill-warn">{bi(`剩 ${daysLeft} 天`, `${daysLeft}d left`)}</span>
+                          ) : (
+                            <span className="pill pill-ok">{bi(`剩 ${daysLeft} 天`, `${daysLeft}d left`)}</span>
+                          )}
+                        </div>
+                        {line.expiresAt && (
+                          <div className="mono muted" style={{ fontSize: 11, marginTop: 1 }}>
+                            {line.expiresAt}
+                          </div>
+                        )}
+                      </td>
+                      <td className="mono">
+                        <div>{trafficLabel}</div>
+                        <div className="muted" style={{ fontSize: 11 }}>
+                          {item?.uptime30dPct != null
+                            ? `${bi('可用率', 'Uptime')} ${item.uptime30dPct.toFixed(1)}%`
+                            : '—'}
+                        </div>
+                      </td>
+                      <td className="mono">
+                        <div>
+                          {line.monthlyCostUsd != null ? `$${line.monthlyCostUsd.toFixed(2)}` : '—'}
+                        </div>
+                        <div className="muted" style={{ fontSize: 11 }}>
+                          {item?.costPerGbUsd != null ? `$${item.costPerGbUsd.toFixed(2)}/GB` : '—'}
+                        </div>
+                      </td>
+                      <td>
+                        {item ? (
+                          <span
+                            className={`pill ${
+                              item.isZombie
+                                ? 'pill-error'
+                                : item.recommendation === 'low_uptime'
+                                  ? 'pill-warn'
+                                  : item.recommendation === 'high_value'
+                                    ? 'pill-ok'
+                                    : ''
+                            }`}
+                          >
+                            {(() => {
+                              switch (item.recommendation) {
+                                case 'standby':
+                                  return bi(item.reason, 'Standby pool hot-spare (excluded from idle waste)')
+                                case 'new_line':
+                                  return bi(
+                                    item.reason,
+                                    `Active ${item.ageDays}d — observing (<14d exempt from zombie flagging)`,
+                                  )
+                                case 'zombie_release':
+                                  return bi(
+                                    item.reason,
+                                    `Active ${item.ageDays}d with 0 B traffic — consider retiring to save ${item.monthlyCostUsd != null ? `$${item.monthlyCostUsd.toFixed(2)}/mo` : 'monthly cost'}`,
+                                  )
+                                case 'low_uptime':
+                                  return bi(
+                                    item.reason,
+                                    `30d uptime ${(item.uptime30dPct ?? 0).toFixed(1)}% (<95%) — check with provider or swap IP`,
+                                  )
+                                case 'high_value':
+                                  return bi(item.reason, 'High-activity & stable core line — keep renewing')
+                                default:
+                                  return bi(item.reason, 'Healthy utilization')
+                              }
+                            })()}
+                          </span>
+                        ) : (
+                          <span className="muted">—</span>
+                        )}
+                      </td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => onGoLines(line.id)}
+                        >
+                          {bi('管理 / 换 IP →', 'Manage →')}
+                        </button>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+    )
+  }
 
   return (
     <div className="stack">
@@ -663,7 +793,9 @@ export function ProvidersView({
       )}
 
       {tab === 'assets' ? (
-        renderLedgerBox()
+        <div className="stack" style={{ gap: 12 }}>
+          {renderLedgerBox()}
+        </div>
       ) : (
         <>
           {visibleCategories.map((cat) => {
@@ -726,12 +858,27 @@ export function ProvidersView({
                     const tags = pickList(p.tags, p.tagsEn)
                     const payments = pickList(p.payments, p.paymentsEn)
                     const cta = pickText(p.ctaText, p.ctaTextEn) || bi('查看服务', 'Visit')
+                    const liveRadar = providerRadar[p.id.toLowerCase()]
 
                     return (
                       <article key={p.id} className={rowClass}>
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 5, minWidth: 0 }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
                             <strong style={{ fontSize: 14.5, color: 'var(--gh-fg)' }}>{name}</strong>
+                            {liveRadar && (
+                              <span
+                                className="pill pill-ok mono"
+                                title={bi(
+                                  `近30天全网匿名实测 ${liveRadar.samples} 样本`,
+                                  `30d global anonymous radar (${liveRadar.samples} samples)`,
+                                )}
+                              >
+                                {bi(
+                                  `口碑 A级 ${liveRadar.aGradePct}%${liveRadar.claudePassPct != null ? ` · Claude ${liveRadar.claudePassPct}%` : ''}`,
+                                  `Radar ${liveRadar.aGradePct}% A${liveRadar.claudePassPct != null ? ` · Claude ${liveRadar.claudePassPct}%` : ''}`,
+                                )}
+                              </span>
+                            )}
                             {pickBadge && (
                               <span
                                 className="pick-badge"

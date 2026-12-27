@@ -21,8 +21,21 @@ pub struct ProxyEndpoint {
 }
 
 impl ProxyEndpoint {
+    /// Unbracketed trimmed host suitable for `TcpStream::connect((host, port))` and `IpAddr::from_str`.
+    pub fn dial_host(&self) -> &str {
+        self.host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+    }
+
     pub fn addr_string(&self) -> String {
-        format!("{}:{}", self.host.trim(), self.port)
+        let h = self.dial_host();
+        if h.contains(':') {
+            format!("[{h}]:{}", self.port)
+        } else {
+            format!("{h}:{}", self.port)
+        }
     }
 
     pub fn redacted_label(&self) -> String {
@@ -30,7 +43,7 @@ impl ProxyEndpoint {
             ProxyProtocol::Http => "http",
             ProxyProtocol::Socks5 => "socks5",
         };
-        format!("{proto}://{}:{}", self.host.trim(), self.port)
+        format!("{proto}://{}", self.addr_string())
     }
 }
 
@@ -172,6 +185,10 @@ pub struct ConnectionRecord {
     pub client_process: Option<String>,
     pub bytes_up: u64,
     pub bytes_down: u64,
+    #[serde(default)]
+    pub up_bps: u64,
+    #[serde(default)]
+    pub down_bps: u64,
     pub started_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<DateTime<Utc>>,

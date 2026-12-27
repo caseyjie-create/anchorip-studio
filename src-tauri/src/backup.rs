@@ -115,6 +115,7 @@ pub fn build_redacted_diagnostic_report(
                 "localPort": l.local_port,
                 "enabled": l.enabled,
                 "chainMode": l.chain_mode,
+                "hasSshJump": l.ssh_jump.is_some(),
                 "exitProtocol": l.exit.protocol,
                 "protectionMode": l.protection_mode,
                 "hasAuth": l.exit.username.as_deref().is_some_and(|u| !u.is_empty()),
@@ -153,6 +154,22 @@ pub fn build_redacted_diagnostic_report(
             "appRoutes": config.app_routes.len(),
         },
         "alertsEnabled": config.alerts.enabled,
+        "smartRouter": {
+            "enabled": config.smart_router.enabled,
+            "listenPort": config.smart_router.listen_port,
+            "fallbackMode": config.smart_router.fallback_mode,
+            "allowWslDockerBridge": config.smart_router.allow_wsl_docker_bridge,
+            "lanShare": config.smart_router.lan_share,
+        },
+        "mcpControl": {
+            "allowBrowserOrchestration": config.mcp_control.allow_browser_orchestration,
+            "allowedWorkspaceCount": config.mcp_control.allowed_workspace_ids.len(),
+        },
+        "remotePanel": {
+            "enabled": config.remote_panel.enabled,
+            "listenPort": config.remote_panel.listen_port,
+        },
+        "sceneCount": config.scenes.len(),
         "lines": redacted_lines,
         "recentEvents": events.iter().take(15).map(|e| serde_json::json!({
             "ts": e.ts,
@@ -167,9 +184,9 @@ pub fn build_redacted_diagnostic_report(
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ArchivedProfileFile {
-    rel_path: String,
-    data_b64: String,
+pub(crate) struct ArchivedProfileFile {
+    pub(crate) rel_path: String,
+    pub(crate) data_b64: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,8 +234,24 @@ fn is_critical_cookie_rel(rel: &str) -> bool {
     let norm = rel.replace('\\', "/").to_ascii_lowercase();
     norm.ends_with("/cookies")
         || norm == "cookies"
+        || norm.ends_with("/cookies-wal")
+        || norm == "cookies-wal"
+        || norm.ends_with("/cookies-journal")
+        || norm == "cookies-journal"
         || norm.ends_with("/cookies.sqlite")
         || norm == "cookies.sqlite"
+        || norm.ends_with("/cookies.sqlite-wal")
+        || norm == "cookies.sqlite-wal"
+        || norm.ends_with("/local state")
+        || norm == "local state"
+        || norm.ends_with("/key4.db")
+        || norm == "key4.db"
+        || norm.ends_with("/logins.json")
+        || norm == "logins.json"
+}
+
+pub(crate) fn is_managed_session_profile_rel(rel: &str) -> bool {
+    should_include_profile_rel(rel)
 }
 
 fn should_include_profile_rel(rel: &str) -> bool {
@@ -261,6 +294,7 @@ fn should_include_profile_rel(rel: &str) -> bool {
         || norm.ends_with("sessionstore.jsonlz4")
         || norm.contains("local storage/leveldb/")
         || norm.contains("session storage/")
+        || norm.contains("indexeddb/")
 }
 
 fn collect_profile_files(
@@ -272,8 +306,31 @@ fn collect_profile_files(
     let Ok(rd) = std::fs::read_dir(cur) else {
         return Ok(());
     };
+    // Sort entries so critical root/cookie decryption keys (`Local State`, `Cookies`, `key4.db`)
+    // AND Chromium `Default/` + `Network/` subdirectories are ALWAYS archived BEFORE bulky
+    // `IndexedDB` / `Local Storage` directories can exhaust the 64 MiB bundle budget.
+    let mut entries: Vec<std::fs::DirEntry> = rd.flatten().collect();
+    entries.sort_by_key(|e| {
+        let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+        let prio = if !is_dir
+            && (name == "local state"
+                || name.starts_with("cookies")
+                || name == "key4.db"
+                || name == "logins.json")
+        {
+            0u8
+        } else if is_dir && (name == "default" || name == "network" || name == "profile 1") {
+            1u8
+        } else if !is_dir {
+            2u8
+        } else {
+            3u8
+        };
+        (prio, name)
+    });
     let b64 = base64::engine::general_purpose::STANDARD;
-    for entry in rd.flatten() {
+    for entry in entries {
         let path = entry.path();
         let Ok(meta) = entry.metadata() else {
             continue;
@@ -372,7 +429,16 @@ pub fn export_encrypted_workspace_bundle(
     Ok(serde_json::to_string_pretty(&bundle)?)
 }
 
-fn is_safe_archive_rel_path(rel: &str) -> bool {
+pub(crate) fn collect_profile_files_public(
+    root: &std::path::Path,
+    cur: &std::path::Path,
+    out: &mut Vec<ArchivedProfileFile>,
+    total_bytes: &mut u64,
+) -> Result<()> {
+    collect_profile_files(root, cur, out, total_bytes)
+}
+
+pub(crate) fn is_safe_archive_rel_path(rel: &str) -> bool {
     let trimmed = rel.trim();
     if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('\\') || trimmed.contains(':') {
         return false;
@@ -532,6 +598,7 @@ mod tests {
             app_command: None,
             preflight_check: true,
             block_webrtc_leak: true,
+            disable_quic: true,
             align_timezone_lang: true,
             cdp_enabled: false,
             cdp_port: None,

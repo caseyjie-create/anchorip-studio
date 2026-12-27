@@ -151,12 +151,18 @@ pub struct TelemetryStore {
     pub install_cohort_date: String,
     #[serde(default = "default_random_id")]
     pub fallback_salt_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id_mode: Option<String>,
     #[serde(default)]
     pub active_usage_secs: u64,
     #[serde(default)]
     pub total_drift_blocks: u64,
     #[serde(default)]
     pub last_heartbeat_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_heartbeat_local_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_heartbeat_unix: Option<i64>,
     #[serde(default)]
     pub pending_partner_clicks: BTreeMap<String, u32>,
     #[serde(default)]
@@ -178,9 +184,12 @@ impl Default for TelemetryStore {
         Self {
             install_cohort_date: default_today_utc(),
             fallback_salt_id: default_random_id(),
+            device_id_mode: Some("v2_composite".to_owned()),
             active_usage_secs: 0,
             total_drift_blocks: 0,
             last_heartbeat_date: None,
+            last_heartbeat_local_date: None,
+            last_heartbeat_unix: None,
             pending_partner_clicks: BTreeMap::new(),
             star_snoozed_until: None,
             star_prompt_count: 0,
@@ -362,9 +371,77 @@ fn read_os_machine_id_once() -> Option<String> {
         .filter(|s| s.len() >= 8)
 }
 
+/// Detects bogus or well-known un-sysprepped Ghost/VM template `MachineGuid` values so cloned
+/// studio / cloud-VPS Windows images never collapse dozens of distinct machines into 1 device.
+pub fn is_bogus_or_cloned_machine_guid(raw: &str) -> bool {
+    let clean = raw.trim().trim_matches(|c| c == '{' || c == '}').to_ascii_lowercase();
+    if clean.len() < 8 {
+        return true;
+    }
+    let hex_only: String = clean.chars().filter(|c| *c != '-').collect();
+    if hex_only.is_empty()
+        || hex_only.bytes().all(|b| b == hex_only.as_bytes()[0])
+    {
+        return true;
+    }
+    matches!(
+        clean.as_str(),
+        "d1eb246e-6243-4460-a88e-5d4e52b1ef6b"
+            | "c6c1f2e0-5c11-4f88-9b5a-1a2b3c4d5e6f"
+            | "03000200-0400-0500-0006-000700080009"
+    )
+}
+
+fn read_os_host_disambiguator() -> String {
+    let host = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+
+    #[cfg(windows)]
+    let install_stamp = {
+        use winreg::RegKey;
+        use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        hklm.open_subkey_with_flags(
+            "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+            KEY_READ | KEY_WOW64_64KEY,
+        )
+        .ok()
+        .and_then(|k| k.get_value::<u32, _>("InstallDate").ok())
+        .unwrap_or(0)
+    };
+    #[cfg(not(windows))]
+    let install_stamp = 0u32;
+
+    format!("{host}|{install_stamp}")
+}
+
 pub fn compute_anonymous_device_hash(fallback_salt_id: &str) -> String {
-    let raw = cached_os_machine_id().unwrap_or(fallback_salt_id);
-    hash_raw_device_id(raw)
+    compute_anonymous_device_hash_for_mode(fallback_salt_id, None)
+}
+
+pub fn compute_anonymous_device_hash_for_mode(
+    fallback_salt_id: &str,
+    mode: Option<&str>,
+) -> String {
+    match cached_os_machine_id() {
+        Some(guid) if !is_bogus_or_cloned_machine_guid(guid) => {
+            if mode == Some("v2_composite") {
+                let disambig = read_os_host_disambiguator();
+                if !disambig.trim_matches('|').is_empty() {
+                    return hash_raw_device_id(&format!("{guid}|{disambig}"));
+                }
+            }
+            hash_raw_device_id(guid)
+        }
+        Some(cloned_guid) => {
+            let disambig = read_os_host_disambiguator();
+            hash_raw_device_id(&format!("{cloned_guid}|{disambig}|{fallback_salt_id}"))
+        }
+        None => hash_raw_device_id(fallback_salt_id),
+    }
 }
 
 pub fn normalize_provider_bucket(raw_name: Option<&str>) -> Option<&'static str> {
@@ -422,7 +499,10 @@ pub fn build_l2_payload(
         cfg,
         probes,
         store,
-        compute_anonymous_device_hash(&store.fallback_salt_id),
+        compute_anonymous_device_hash_for_mode(
+            &store.fallback_salt_id,
+            store.device_id_mode.as_deref(),
+        ),
         OFFICIAL_BUILD_KEY,
     )
 }
@@ -823,9 +903,25 @@ pub(crate) fn build_telemetry_attestation_headers(
     headers
 }
 
-pub fn needs_heartbeat_flush(store: &TelemetryStore, today_utc: &str) -> bool {
+/// Periodic active-state refresh cadence (6 hours) so newly added fixed lines, workspaces,
+/// and accumulated `active_usage_hours` sync same-day without waiting 24h for UTC midnight.
+pub const HEARTBEAT_REFRESH_INTERVAL_SECS: i64 = 6 * 3600;
+
+/// Timezone-aware heartbeat check: flushes immediately on EITHER UTC calendar day rollover OR
+/// local timezone midnight rollover (fixing the `00:00–08:00 UTC+8` DAU blind spot), on pending
+/// partner clicks, or every 6 hours while active.
+pub fn needs_heartbeat_flush_with_local(
+    store: &TelemetryStore,
+    today_utc: &str,
+    today_local: &str,
+    now_unix: i64,
+) -> bool {
     store.last_heartbeat_date.as_deref() != Some(today_utc)
+        || store.last_heartbeat_local_date.as_deref() != Some(today_local)
         || !store.pending_partner_clicks.is_empty()
+        || store
+            .last_heartbeat_unix
+            .is_none_or(|prev| now_unix.saturating_sub(prev) >= HEARTBEAT_REFRESH_INTERVAL_SECS)
 }
 
 /// Uses a short 90s retry window when a brand-new install has NEVER successfully sent its first
@@ -927,6 +1023,7 @@ mod tests {
             enabled: true,
             chain_mode: ChainMode::JumpChain,
             jump: None,
+            ssh_jump: None,
             exit: ProxyEndpoint {
                 protocol: ProxyProtocol::Socks5,
                 host: "198.51.100.222".to_owned(),
@@ -953,6 +1050,10 @@ mod tests {
             tags: Vec::new(),
             standby: false,
             domain_guard: anchor_gateway::LineDomainGuard::default(),
+            sticky_session: None,
+            auto_failover_standby: false,
+            failover_consecutive_threshold: 3,
+            created_at: None,
             note: "Confidential merchant account note".to_owned(),
         });
         cfg.lines.push(FixedLineConfig {
@@ -963,6 +1064,7 @@ mod tests {
             enabled: true,
             chain_mode: ChainMode::UpstreamChain,
             jump: None,
+            ssh_jump: None,
             exit: ProxyEndpoint {
                 protocol: ProxyProtocol::Socks5,
                 host: "203.0.113.88".to_owned(),
@@ -989,6 +1091,10 @@ mod tests {
             tags: Vec::new(),
             standby: false,
             domain_guard: anchor_gateway::LineDomainGuard::default(),
+            sticky_session: None,
+            auto_failover_standby: false,
+            failover_consecutive_threshold: 3,
+            created_at: None,
             note: String::new(),
         });
 
@@ -1117,6 +1223,7 @@ mod tests {
             enabled: true,
             chain_mode: ChainMode::Direct,
             jump: None,
+            ssh_jump: None,
             exit: ProxyEndpoint {
                 protocol: ProxyProtocol::Socks5,
                 host: host.to_owned(),
@@ -1143,6 +1250,10 @@ mod tests {
             tags: Vec::new(),
             standby: false,
             domain_guard: anchor_gateway::LineDomainGuard::default(),
+            sticky_session: None,
+            auto_failover_standby: false,
+            failover_consecutive_threshold: 3,
+            created_at: None,
             note: String::new(),
         };
         cfg.lines.push(make_line("l1", "US 01", "203.0.113.10", 18101));
@@ -1161,6 +1272,7 @@ mod tests {
             app_command: None,
             preflight_check: true,
             block_webrtc_leak: true,
+            disable_quic: true,
             align_timezone_lang: true,
             cdp_enabled: false,
             cdp_port: None,
@@ -1280,5 +1392,32 @@ mod tests {
         assert_eq!(heartbeat_retry_backoff(&store), Duration::from_secs(90));
         store.last_heartbeat_date = Some("2026-12-26".to_owned());
         assert_eq!(heartbeat_retry_backoff(&store), Duration::from_secs(1800));
+
+        // Cloned/bogus MachineGuid filter catches common VM/Ghost placeholders
+        assert!(is_bogus_or_cloned_machine_guid("00000000-0000-0000-0000-000000000000"));
+        assert!(is_bogus_or_cloned_machine_guid("ffffffff-ffff-ffff-ffff-ffffffffffff"));
+        assert!(is_bogus_or_cloned_machine_guid("d1eb246e-6243-4460-a88e-5d4e52b1ef6b"));
+        assert!(!is_bogus_or_cloned_machine_guid("7e2b91c4-41af-4e82-9a10-6c8f3d2105ab"));
+
+        // Local-day rollover (`00:05 UTC+8` while UTC is still `2026-12-26`) and 6h cadence trigger flush
+        store.last_heartbeat_local_date = Some("2026-12-26".to_owned());
+        store.last_heartbeat_unix = Some(1_700_000_000);
+        assert!(
+            !needs_heartbeat_flush_with_local(&store, "2026-12-26", "2026-12-26", 1_700_000_600),
+            "Within 6h on same UTC & local day should not re-flush"
+        );
+        assert!(
+            needs_heartbeat_flush_with_local(&store, "2026-12-26", "2026-12-27", 1_700_000_600),
+            "Local midnight rollover MUST flush immediately even before UTC midnight"
+        );
+        assert!(
+            needs_heartbeat_flush_with_local(
+                &store,
+                "2026-12-26",
+                "2026-12-26",
+                1_700_000_000 + HEARTBEAT_REFRESH_INTERVAL_SECS
+            ),
+            "6h active refresh interval MUST flush updated line counts and active hours"
+        );
     }
 }

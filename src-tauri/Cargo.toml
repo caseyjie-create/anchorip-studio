@@ -26,6 +26,7 @@ pbkdf2.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 ring.workspace = true
+russh.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -34,12 +35,15 @@ tauri-plugin-opener = "2"
 tokio.workspace = true
 tokio-util.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
   "Win32_Security_Cryptography",
+  "Win32_System_Threading",
+  "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }

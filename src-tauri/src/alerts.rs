@@ -30,7 +30,9 @@ pub fn should_suppress_for_quiet_hours(
     if !settings.quiet_hours_enabled {
         return false;
     }
-    if event_kind == "lock_paused" && settings.quiet_allow_lock_pause {
+    if matches!(event_kind, "lock_paused" | "auto_failover_promoted" | "agent_handoff")
+        && settings.quiet_allow_lock_pause
+    {
         return false;
     }
     is_in_quiet_hours(local_hour, settings.quiet_start_hour, settings.quiet_end_hour)

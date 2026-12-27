@@ -5,16 +5,33 @@ use crate::types::{
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::time::Instant;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-const MAX_RECENT_CONNECTIONS: usize = 240;
+pub const MAX_RECENT_CONNECTIONS: usize = 800;
+
+pub(crate) struct ActiveTunnelSample {
+    pub at: Instant,
+    pub prev_up: u64,
+    pub prev_down: u64,
+    pub up_bps: u64,
+    pub down_bps: u64,
+}
+
+pub(crate) struct ActiveTunnelControl {
+    pub line_id: String,
+    pub up_counter: Arc<AtomicU64>,
+    pub down_counter: Arc<AtomicU64>,
+    pub cancel: CancellationToken,
+    pub rate_sample: Mutex<ActiveTunnelSample>,
+}
 
 pub struct LineRuntime {
     pub line_id: String,
@@ -36,13 +53,15 @@ pub struct LineRuntime {
     /// never restarts the TCP listener or drops active tunnels).
     pub domain_guard: Arc<RwLock<DomainGuardPolicies>>,
     connections: Arc<RwLock<VecDeque<ConnectionRecord>>>,
+    active_tunnels: Arc<RwLock<HashMap<String, ActiveTunnelControl>>>,
 }
 
 impl LineRuntime {
-    fn new(
+    pub(crate) fn new(
         spec: &LineSpec,
         connections: Arc<RwLock<VecDeque<ConnectionRecord>>>,
         domain_guard: Arc<RwLock<DomainGuardPolicies>>,
+        active_tunnels: Arc<RwLock<HashMap<String, ActiveTunnelControl>>>,
     ) -> Self {
         Self {
             line_id: spec.id.clone(),
@@ -61,6 +80,7 @@ impl LineRuntime {
             tunnel_cancel: RwLock::new(CancellationToken::new()),
             domain_guard,
             connections,
+            active_tunnels,
         }
     }
 
@@ -69,7 +89,41 @@ impl LineRuntime {
         spec: &LineSpec,
         connections: Arc<RwLock<VecDeque<ConnectionRecord>>>,
     ) -> Self {
-        Self::new(spec, connections, Arc::new(RwLock::new(DomainGuardPolicies::default())))
+        Self::new(
+            spec,
+            connections,
+            Arc::new(RwLock::new(DomainGuardPolicies::default())),
+            Arc::new(RwLock::new(HashMap::new())),
+        )
+    }
+
+    pub fn register_active_tunnel(
+        &self,
+        conn_id: &str,
+        up_counter: Arc<AtomicU64>,
+        down_counter: Arc<AtomicU64>,
+        cancel: CancellationToken,
+    ) {
+        self.active_tunnels.write().insert(
+            conn_id.to_owned(),
+            ActiveTunnelControl {
+                line_id: self.line_id.clone(),
+                up_counter,
+                down_counter,
+                cancel,
+                rate_sample: Mutex::new(ActiveTunnelSample {
+                    at: Instant::now(),
+                    prev_up: 0,
+                    prev_down: 0,
+                    up_bps: 0,
+                    down_bps: 0,
+                }),
+            },
+        );
+    }
+
+    pub fn unregister_active_tunnel(&self, conn_id: &str) {
+        self.active_tunnels.write().remove(conn_id);
     }
 
     pub fn gate_state(&self) -> LineGateState {
@@ -80,7 +134,11 @@ impl LineRuntime {
         let mut guard = self.connections.write();
         guard.push_front(record);
         while guard.len() > MAX_RECENT_CONNECTIONS {
-            guard.pop_back();
+            if let Some(pos) = guard.iter().rposition(|c| !c.active) {
+                guard.remove(pos);
+            } else {
+                guard.pop_back();
+            }
         }
     }
 
@@ -91,17 +149,38 @@ impl LineRuntime {
         client_process: Option<String>,
         reason: String,
     ) {
+        self.record_blocked_target(
+            spec,
+            "(blocked-by-lock)".to_owned(),
+            0,
+            client_pid,
+            client_process,
+            reason,
+        );
+    }
+
+    pub fn record_blocked_target(
+        &self,
+        spec: &LineSpec,
+        target_host: String,
+        target_port: u16,
+        client_pid: Option<u32>,
+        client_process: Option<String>,
+        reason: String,
+    ) {
         self.push_connection(ConnectionRecord {
             id: Uuid::new_v4().to_string(),
             line_id: spec.id.clone(),
             line_name: spec.name.clone(),
-            target_host: "(blocked-by-lock)".to_owned(),
-            target_port: 0,
+            target_host,
+            target_port,
             inbound_protocol: "blocked".to_owned(),
             client_pid,
             client_process,
             bytes_up: 0,
             bytes_down: 0,
+            up_bps: 0,
+            down_bps: 0,
             started_at: Utc::now(),
             closed_at: Some(Utc::now()),
             active: false,
@@ -130,6 +209,8 @@ impl LineRuntime {
             client_process,
             bytes_up: 0,
             bytes_down: 0,
+            up_bps: 0,
+            down_bps: 0,
             started_at: Utc::now(),
             closed_at: Some(Utc::now()),
             active: false,
@@ -145,16 +226,21 @@ impl LineRuntime {
         bytes_down: u64,
         error: Option<String>,
     ) {
-        let mut guard = self.connections.write();
-        if let Some(rec) = guard.iter_mut().find(|r| r.id == conn_id) {
-            rec.bytes_up = bytes_up;
-            rec.bytes_down = bytes_down;
-            rec.active = false;
-            rec.closed_at = Some(Utc::now());
-            if error.is_some() {
-                rec.error = error;
+        {
+            let mut guard = self.connections.write();
+            if let Some(rec) = guard.iter_mut().find(|r| r.id == conn_id) {
+                rec.bytes_up = bytes_up;
+                rec.bytes_down = bytes_down;
+                rec.up_bps = 0;
+                rec.down_bps = 0;
+                rec.active = false;
+                rec.closed_at = Some(Utc::now());
+                if error.is_some() {
+                    rec.error = error;
+                }
             }
         }
+        self.unregister_active_tunnel(conn_id);
     }
 
     pub fn snapshot(&self) -> LineRuntimeSnapshot {
@@ -176,18 +262,23 @@ impl LineRuntime {
     }
 }
 
-struct RunningLine {
-    spec: LineSpec,
-    runtime: Arc<LineRuntime>,
+pub(crate) struct RunningLine {
+    pub(crate) spec: LineSpec,
+    pub(crate) runtime: Arc<LineRuntime>,
     listener_cancel: CancellationToken,
     task: JoinHandle<()>,
 }
 
 pub struct GatewayManager {
+    sync_lock: tokio::sync::Mutex<()>,
     upstream: Arc<RwLock<UpstreamConfig>>,
     domain_guard: Arc<RwLock<DomainGuardPolicies>>,
-    lines: RwLock<HashMap<String, RunningLine>>,
+    smart_router_policy: Arc<RwLock<crate::smart_router::SmartRouterPolicy>>,
+    smart_router: Arc<crate::smart_router::SmartRouterState>,
+    leases: RwLock<HashMap<String, crate::lease_proxy::RunningLeaseProxy>>,
+    lines: Arc<RwLock<HashMap<String, RunningLine>>>,
     connections: Arc<RwLock<VecDeque<ConnectionRecord>>>,
+    active_tunnels: Arc<RwLock<HashMap<String, ActiveTunnelControl>>>,
     persisted_pauses: RwLock<HashMap<String, (LineGateState, String)>>,
 }
 
@@ -199,13 +290,137 @@ impl Default for GatewayManager {
 
 impl GatewayManager {
     pub fn new() -> Self {
+        let connections = Arc::new(RwLock::new(VecDeque::with_capacity(MAX_RECENT_CONNECTIONS)));
+        let domain_guard = Arc::new(RwLock::new(DomainGuardPolicies::default()));
+        let active_tunnels = Arc::new(RwLock::new(HashMap::new()));
+        let smart_router = Arc::new(crate::smart_router::SmartRouterState::new(
+            Arc::clone(&connections),
+            Arc::clone(&domain_guard),
+            Arc::clone(&active_tunnels),
+        ));
         Self {
+            sync_lock: tokio::sync::Mutex::new(()),
             upstream: Arc::new(RwLock::new(UpstreamConfig::default())),
-            domain_guard: Arc::new(RwLock::new(DomainGuardPolicies::default())),
-            lines: RwLock::new(HashMap::new()),
-            connections: Arc::new(RwLock::new(VecDeque::with_capacity(MAX_RECENT_CONNECTIONS))),
+            domain_guard,
+            smart_router_policy: Arc::new(RwLock::new(
+                crate::smart_router::SmartRouterPolicy::default(),
+            )),
+            smart_router,
+            leases: RwLock::new(HashMap::new()),
+            lines: Arc::new(RwLock::new(HashMap::new())),
+            connections,
+            active_tunnels,
             persisted_pauses: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Hot-updates Smart Router routing rules/overrides/fallback policy without restarting the listener
+    /// (unless enabled state, listen port, LAN share, or WSL bridge binding changed).
+    pub async fn sync_smart_router(
+        &self,
+        policy: crate::smart_router::SmartRouterPolicy,
+    ) -> Result<()> {
+        *self.smart_router_policy.write() = policy;
+        crate::smart_router::spawn_or_reconcile_smart_router(
+            Arc::clone(&self.smart_router),
+            Arc::clone(&self.smart_router_policy),
+            Arc::clone(&self.lines),
+            Arc::clone(&self.upstream),
+        )
+        .await
+    }
+
+    pub fn update_smart_router_rules_in_place(
+        &self,
+        routes: Vec<crate::smart_router::SmartRouteRule>,
+        temp_overrides: Vec<crate::smart_router::SmartRouteRule>,
+        bypass_heavy_domains: bool,
+        bypass_domains: Vec<String>,
+        reserved_local_ports: Vec<u16>,
+    ) {
+        let mut guard = self.smart_router_policy.write();
+        guard.routes = routes;
+        guard.temp_overrides = temp_overrides;
+        guard.bypass_heavy_domains = bypass_heavy_domains;
+        guard.bypass_domains = bypass_domains;
+        guard.reserved_local_ports = reserved_local_ports;
+    }
+
+    pub fn smart_router_snapshot(&self) -> crate::smart_router::SmartRouterSnapshot {
+        let policy = self.smart_router_policy.read().clone();
+        self.smart_router.snapshot(&policy)
+    }
+
+    pub async fn open_lease_proxy(
+        &self,
+        lease_id: String,
+        workspace_id: String,
+        line_id: String,
+        budget_bytes: u64,
+        allowed_domains: Vec<String>,
+    ) -> Result<crate::lease_proxy::LeaseProxySnapshot> {
+        let running = crate::lease_proxy::spawn_lease_proxy(
+            lease_id.clone(),
+            workspace_id,
+            line_id,
+            budget_bytes,
+            allowed_domains,
+            Arc::clone(&self.lines),
+            Arc::clone(&self.upstream),
+        )
+        .await?;
+        let snap = running.snapshot();
+        if let Some(prev) = self.leases.write().insert(lease_id, running) {
+            prev.stop();
+        }
+        Ok(snap)
+    }
+
+    pub fn close_lease_proxy(&self, lease_id: &str) -> Option<crate::lease_proxy::LeaseProxySnapshot> {
+        let prev = self.leases.write().remove(lease_id)?;
+        let snap = prev.snapshot();
+        prev.stop();
+        Some(snap)
+    }
+
+    pub fn close_all_lease_proxies(&self) -> usize {
+        let mut guard = self.leases.write();
+        let count = guard.len();
+        for (_, lease) in guard.drain() {
+            lease.stop();
+        }
+        count
+    }
+
+    pub fn lease_proxy_snapshot(&self, lease_id: &str) -> Option<crate::lease_proxy::LeaseProxySnapshot> {
+        self.leases.read().get(lease_id).map(|l| l.snapshot())
+    }
+
+    pub fn all_lease_proxy_snapshots(&self) -> Vec<crate::lease_proxy::LeaseProxySnapshot> {
+        self.leases.read().values().map(|l| l.snapshot()).collect()
+    }
+
+    pub fn all_listening_ports(&self) -> Vec<u16> {
+        let mut ports: Vec<u16> = self
+            .lines
+            .read()
+            .values()
+            .filter(|r| r.runtime.listening.load(Ordering::Relaxed))
+            .map(|r| r.spec.local_port)
+            .collect();
+        let sr = self.smart_router_policy.read();
+        if self.smart_router.listening.load(Ordering::Relaxed) && sr.listen_port > 0 {
+            ports.push(sr.listen_port);
+        }
+        drop(sr);
+        for lease in self.leases.read().values() {
+            if lease.listen_port > 0 {
+                ports.push(lease.listen_port);
+            }
+        }
+        ports.sort_unstable();
+        ports.dedup();
+        ports
     }
 
     pub fn set_upstream(&self, config: UpstreamConfig) {
@@ -239,6 +454,7 @@ impl GatewayManager {
     /// Reconciles active listeners against the desired `LineSpec` list.
     /// Existing lines whose port/config did not change stay alive without dropping tunnels.
     pub async fn sync_lines(&self, desired: Vec<LineSpec>) -> Result<()> {
+        let _sync_guard = self.sync_lock.lock().await;
         let mut to_stop = Vec::new();
         let mut to_start = Vec::new();
 
@@ -275,10 +491,18 @@ impl GatewayManager {
             old.runtime.tunnel_cancel.read().cancel();
             old.listener_cancel.cancel();
             old.task.abort();
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), old.task).await;
+            self.cleanup_stopped_line_tunnels(&old.spec.id);
         }
 
+        let mut start_errors = Vec::new();
         for spec in to_start {
-            self.start_line(spec).await?;
+            if let Err(err) = self.start_line(spec).await {
+                start_errors.push(err.to_string());
+            }
+        }
+        if !start_errors.is_empty() {
+            return Err(anyhow::anyhow!(start_errors.join("; ")));
         }
 
         Ok(())
@@ -294,8 +518,19 @@ impl GatewayManager {
             &spec,
             Arc::clone(&self.connections),
             Arc::clone(&self.domain_guard),
+            Arc::clone(&self.active_tunnels),
         ));
         runtime.listening.store(true, Ordering::Relaxed);
+
+        // Hold `persisted_pauses` read lock across initial gate hydration, listener spawn, and map
+        // insertion (strictly maintaining `persisted_pauses -> lines` lock order) so Fail-Closed
+        // pause states (`PausedByLock` / `Verifying` / `PausedManual`) are active BEFORE the very
+        // first `accept()` call can observe `gate`.
+        let persisted_guard = self.persisted_pauses.read();
+        if let Some((state, reason)) = persisted_guard.get(&spec.id).cloned() {
+            runtime.gate.store(state.as_u8(), Ordering::Release);
+            *runtime.pause_reason.write() = Some(reason);
+        }
 
         let listener_cancel = CancellationToken::new();
         let l_cancel = listener_cancel.clone();
@@ -332,14 +567,6 @@ impl GatewayManager {
             rt.listening.store(false, Ordering::Relaxed);
         });
 
-        // Hold `persisted_pauses` read lock across initial gate hydration and map insertion
-        // (strictly maintaining `persisted_pauses -> lines` lock order) so concurrent `pause_line`
-        // calls can never slip into a window between reading persisted state and registering the line.
-        let persisted_guard = self.persisted_pauses.read();
-        if let Some((state, reason)) = persisted_guard.get(&spec.id).cloned() {
-            runtime.gate.store(state.as_u8(), Ordering::Release);
-            *runtime.pause_reason.write() = Some(reason);
-        }
         self.lines.write().insert(
             spec.id.clone(),
             RunningLine {
@@ -366,14 +593,23 @@ impl GatewayManager {
             };
             old_token.cancel();
         }
+        drop(persisted);
+        let _ = self.close_all_active_connections(Some(line_id));
     }
 
     /// Resumes traffic forwarding on a paused line.
+    /// SECURITY INVARIANT: Only replaces `tunnel_cancel` when it was actually cancelled so
+    /// already-active tunnels never have their cancellation token orphaned.
     pub fn resume_line(&self, line_id: &str) {
         let mut persisted = self.persisted_pauses.write();
         persisted.remove(line_id);
         if let Some(running) = self.lines.read().get(line_id) {
-            *running.runtime.tunnel_cancel.write() = CancellationToken::new();
+            {
+                let mut guard = running.runtime.tunnel_cancel.write();
+                if guard.is_cancelled() {
+                    *guard = CancellationToken::new();
+                }
+            }
             *running.runtime.pause_reason.write() = None;
             running
                 .runtime
@@ -382,41 +618,77 @@ impl GatewayManager {
         }
     }
 
-    /// Places a line into Fail-Closed `Verifying` preflight state (e.g. cold boot, wake from sleep,
-    /// or upstream switch) without ever weakening an existing `PausedByLock` or `PausedManual` latch.
-    pub fn begin_verifying_line(&self, line_id: &str, reason: String) {
+    /// Atomically transitions a manually paused line (`PausedManual`) into Fail-Closed `Verifying`
+    /// so resume-with-preflight can verify the exit before unlatching to `Active`.
+    /// SECURITY INVARIANT: NEVER weakens `PausedByLock` and NEVER touches an `Active` line without tunnel severing.
+    pub fn transition_manual_pause_to_verifying(&self, line_id: &str, reason: String) {
         let mut persisted = self.persisted_pauses.write();
-        if matches!(
-            persisted.get(line_id),
-            Some((LineGateState::PausedByLock | LineGateState::PausedManual, _))
-        ) {
+        if matches!(persisted.get(line_id), Some((LineGateState::PausedByLock, _))) {
             return;
         }
         let lines = self.lines.read();
         if let Some(running) = lines.get(line_id) {
-            match running.runtime.gate.compare_exchange(
-                LineGateState::Active.as_u8(),
-                LineGateState::Verifying.as_u8(),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    persisted.insert(line_id.to_owned(), (LineGateState::Verifying, reason.clone()));
-                    *running.runtime.pause_reason.write() = Some(reason);
-                    let old_token = {
-                        let mut guard = running.runtime.tunnel_cancel.write();
-                        std::mem::replace(&mut *guard, CancellationToken::new())
-                    };
-                    old_token.cancel();
-                }
-                Err(cur) if cur == LineGateState::Verifying.as_u8() => {
-                    persisted.insert(line_id.to_owned(), (LineGateState::Verifying, reason.clone()));
-                    *running.runtime.pause_reason.write() = Some(reason);
-                }
-                Err(_) => {}
+            if running
+                .runtime
+                .gate
+                .compare_exchange(
+                    LineGateState::PausedManual.as_u8(),
+                    LineGateState::Verifying.as_u8(),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                persisted.insert(line_id.to_owned(), (LineGateState::Verifying, reason.clone()));
+                *running.runtime.pause_reason.write() = Some(reason);
             }
-        } else {
+        } else if matches!(persisted.get(line_id), Some((LineGateState::PausedManual, _))) {
             persisted.insert(line_id.to_owned(), (LineGateState::Verifying, reason));
+        }
+    }
+
+    /// Places a line into Fail-Closed `Verifying` preflight state (e.g. cold boot, wake from sleep,
+    /// or upstream switch) without ever weakening an existing `PausedByLock` or `PausedManual` latch.
+    pub fn begin_verifying_line(&self, line_id: &str, reason: String) {
+        let mut did_enter_verifying = false;
+        {
+            let mut persisted = self.persisted_pauses.write();
+            if matches!(
+                persisted.get(line_id),
+                Some((LineGateState::PausedByLock | LineGateState::PausedManual, _))
+            ) {
+                return;
+            }
+            let lines = self.lines.read();
+            if let Some(running) = lines.get(line_id) {
+                match running.runtime.gate.compare_exchange(
+                    LineGateState::Active.as_u8(),
+                    LineGateState::Verifying.as_u8(),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        persisted.insert(line_id.to_owned(), (LineGateState::Verifying, reason.clone()));
+                        *running.runtime.pause_reason.write() = Some(reason);
+                        let old_token = {
+                            let mut guard = running.runtime.tunnel_cancel.write();
+                            std::mem::replace(&mut *guard, CancellationToken::new())
+                        };
+                        old_token.cancel();
+                        did_enter_verifying = true;
+                    }
+                    Err(cur) if cur == LineGateState::Verifying.as_u8() => {
+                        persisted.insert(line_id.to_owned(), (LineGateState::Verifying, reason.clone()));
+                        *running.runtime.pause_reason.write() = Some(reason);
+                    }
+                    Err(_) => {}
+                }
+            } else {
+                persisted.insert(line_id.to_owned(), (LineGateState::Verifying, reason));
+            }
+        }
+        if did_enter_verifying {
+            let _ = self.close_all_active_connections(Some(line_id));
         }
     }
 
@@ -446,7 +718,12 @@ impl GatewayManager {
                 if matches!(persisted.get(line_id), Some((LineGateState::Verifying, _))) {
                     persisted.remove(line_id);
                 }
-                *running.runtime.tunnel_cancel.write() = CancellationToken::new();
+                {
+                    let mut guard = running.runtime.tunnel_cancel.write();
+                    if guard.is_cancelled() {
+                        *guard = CancellationToken::new();
+                    }
+                }
                 *running.runtime.pause_reason.write() = None;
             }
         } else if matches!(persisted.get(line_id), Some((LineGateState::Verifying, _))) {
@@ -480,12 +757,104 @@ impl GatewayManager {
     }
 
     pub fn recent_connections(&self, limit: usize) -> Vec<ConnectionRecord> {
-        self.connections
+        let mut list: Vec<ConnectionRecord> = self
+            .connections
             .read()
             .iter()
             .take(limit)
             .cloned()
-            .collect()
+            .collect();
+        if list.iter().any(|c| c.active) {
+            let active_map = self.active_tunnels.read();
+            let now = Instant::now();
+            for rec in &mut list {
+                if !rec.active {
+                    continue;
+                }
+                if let Some(ctrl) = active_map.get(&rec.id) {
+                    let cur_up = ctrl.up_counter.load(Ordering::Relaxed);
+                    let cur_down = ctrl.down_counter.load(Ordering::Relaxed);
+                    rec.bytes_up = cur_up;
+                    rec.bytes_down = cur_down;
+                    let mut sample = ctrl.rate_sample.lock();
+                    let dt = now.duration_since(sample.at).as_secs_f64();
+                    if dt >= 0.45 {
+                        sample.up_bps =
+                            ((cur_up.saturating_sub(sample.prev_up)) as f64 / dt).round() as u64;
+                        sample.down_bps = ((cur_down.saturating_sub(sample.prev_down)) as f64
+                            / dt)
+                            .round() as u64;
+                        sample.prev_up = cur_up;
+                        sample.prev_down = cur_down;
+                        sample.at = now;
+                    }
+                    rec.up_bps = sample.up_bps;
+                    rec.down_bps = sample.down_bps;
+                }
+            }
+        }
+        list
+    }
+
+    /// Terminates a single active connection by ID without pausing the line listener.
+    pub fn close_connection(&self, conn_id: &str) -> bool {
+        if let Some(ctrl) = self.active_tunnels.read().get(conn_id) {
+            ctrl.cancel.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Terminates all active connections (optionally scoped to a single `line_id`) without pausing listeners.
+    pub fn close_all_active_connections(&self, line_id: Option<&str>) -> usize {
+        let map = self.active_tunnels.read();
+        let mut count = 0usize;
+        for ctrl in map.values() {
+            if line_id.is_none_or(|target| ctrl.line_id == target) {
+                ctrl.cancel.cancel();
+                count += 1;
+            }
+        }
+        count
+    }
+
+    fn cleanup_stopped_line_tunnels(&self, line_id: &str) {
+        let mut finalized: HashMap<String, (u64, u64)> = HashMap::new();
+        {
+            let active = self.active_tunnels.read();
+            for (conn_id, ctrl) in active.iter() {
+                if ctrl.line_id == line_id {
+                    ctrl.cancel.cancel();
+                    finalized.insert(
+                        conn_id.clone(),
+                        (
+                            ctrl.up_counter.load(Ordering::Relaxed),
+                            ctrl.down_counter.load(Ordering::Relaxed),
+                        ),
+                    );
+                }
+            }
+        }
+        {
+            let now = Utc::now();
+            let mut conns = self.connections.write();
+            for rec in conns.iter_mut() {
+                if rec.line_id == line_id && rec.active {
+                    if let Some((up, down)) = finalized.get(&rec.id) {
+                        rec.bytes_up = *up;
+                        rec.bytes_down = *down;
+                    }
+                    rec.up_bps = 0;
+                    rec.down_bps = 0;
+                    rec.active = false;
+                    rec.closed_at = Some(now);
+                }
+            }
+        }
+        self.active_tunnels
+            .write()
+            .retain(|_, ctrl| ctrl.line_id != line_id);
     }
 
     pub fn clear_closed_connections(&self) {
@@ -493,22 +862,80 @@ impl GatewayManager {
     }
 
     pub fn shutdown_all(&self) {
-        let mut guard = self.lines.write();
-        for (_, running) in guard.drain() {
-            running.runtime.listening.store(false, Ordering::Relaxed);
-            running
-                .runtime
-                .gate
-                .store(LineGateState::Stopped.as_u8(), Ordering::Release);
-            running.runtime.tunnel_cancel.read().cancel();
-            running.listener_cancel.cancel();
-            running.task.abort();
+        self.smart_router.stop();
+        self.close_all_lease_proxies();
+        let mut stopped_ids = Vec::new();
+        {
+            let mut guard = self.lines.write();
+            for (id, running) in guard.drain() {
+                running.runtime.listening.store(false, Ordering::Relaxed);
+                running
+                    .runtime
+                    .gate
+                    .store(LineGateState::Stopped.as_u8(), Ordering::Release);
+                running.runtime.tunnel_cancel.read().cancel();
+                running.listener_cancel.cancel();
+                running.task.abort();
+                stopped_ids.push(id);
+            }
         }
+        for id in stopped_ids {
+            self.cleanup_stopped_line_tunnels(&id);
+        }
+        self.cleanup_stopped_line_tunnels(crate::smart_router::SMART_FALLBACK_LINE_ID);
     }
 }
 
 impl Drop for GatewayManager {
     fn drop(&mut self) {
         self.shutdown_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{ChainMode, ProxyEndpoint, ProxyProtocol};
+
+    #[tokio::test]
+    async fn transition_manual_pause_unlatches_manual_without_weakening_lock() {
+        let mgr = GatewayManager::new();
+        let port = {
+            let l = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let spec = LineSpec {
+            id: "line-gate-test".to_owned(),
+            name: "Gate Test".to_owned(),
+            local_port: port,
+            enabled: true,
+            chain_mode: ChainMode::Direct,
+            jump: None,
+            exit: ProxyEndpoint {
+                protocol: ProxyProtocol::Socks5,
+                host: "203.0.113.10".to_owned(),
+                port: 1080,
+                username: None,
+                password: None,
+            },
+            lan_share: false,
+            lan_username: None,
+            lan_password: None,
+        };
+        mgr.sync_lines(vec![spec]).await.unwrap();
+
+        // 1. PausedManual -> Verifying succeeds
+        mgr.pause_line("line-gate-test", LineGateState::PausedManual, "manual".to_owned());
+        assert_eq!(mgr.gate_state_of("line-gate-test"), Some(LineGateState::PausedManual));
+        mgr.transition_manual_pause_to_verifying("line-gate-test", "preflight".to_owned());
+        assert_eq!(mgr.gate_state_of("line-gate-test"), Some(LineGateState::Verifying));
+
+        // 2. PausedByLock MUST NEVER be weakened by transition_manual_pause_to_verifying
+        mgr.pause_line("line-gate-test", LineGateState::PausedByLock, "drift".to_owned());
+        assert_eq!(mgr.gate_state_of("line-gate-test"), Some(LineGateState::PausedByLock));
+        mgr.transition_manual_pause_to_verifying("line-gate-test", "preflight".to_owned());
+        assert_eq!(mgr.gate_state_of("line-gate-test"), Some(LineGateState::PausedByLock));
+
+        mgr.shutdown_all();
     }
 }

@@ -2,10 +2,13 @@ import {
   AlertTriangle,
   AppWindow,
   Bot,
+  Camera,
   Check,
   ChevronDown,
   ChevronUp,
+  Cookie,
   Copy,
+  Disc,
   Download,
   Eraser,
   ExternalLink,
@@ -26,7 +29,7 @@ import {
   X,
 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
-import { maskIpDisplay } from '../data/geo-places'
+import { maskFreeTextIpsAndPorts, maskIpDisplay } from '../data/geo-places'
 import {
   APP_PRESET_CATEGORIES,
   DESKTOP_APP_PRESETS,
@@ -55,6 +58,12 @@ import type {
   WorkspaceConfig,
   WorkspaceKind,
 } from '../types'
+import { AgentSnippetModal } from './AgentSnippetModal'
+import { CookieBridgeModal } from './CookieBridgeModal'
+import { RuleRecorderModal } from './RuleRecorderModal'
+import { SceneRoutineBar } from './SceneRoutineBar'
+import { SmartRouterBar } from './SmartRouterBar'
+import { SnapshotModal } from './SnapshotModal'
 
 function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
@@ -111,6 +120,8 @@ export function WorkspacesView({
   onImportRulePack,
   onToggleBypassHeavy,
   onAddBypassDomain,
+  onBatchAddBypassDomains,
+  onSyncLineWhitelist,
   onRemoveBypassDomain,
   onCreateShortcut,
   onClearCache,
@@ -123,6 +134,8 @@ export function WorkspacesView({
   onUpsertAppRoute,
   onDeleteAppRoute,
   onCopyText,
+  onRefreshState,
+  onNotify,
 }: {
   state: DashboardState
   sitePresets?: SiteRoutingPreset[]
@@ -150,6 +163,8 @@ export function WorkspacesView({
   onImportRulePack: (packJson: string, targetLineId: string) => Promise<void>
   onToggleBypassHeavy: (enabled: boolean) => Promise<void>
   onAddBypassDomain: (domain: string) => Promise<void>
+  onBatchAddBypassDomains?: (domains: string[]) => Promise<void>
+  onSyncLineWhitelist?: (lineId: string, domains: string[]) => Promise<void>
   onRemoveBypassDomain: (domain: string) => Promise<void>
   onCreateShortcut: (id: string) => void
   onClearCache: (id: string) => void
@@ -162,6 +177,8 @@ export function WorkspacesView({
   onUpsertAppRoute: (route: AppRouteBinding) => Promise<void>
   onDeleteAppRoute: (routeId: string) => Promise<void>
   onCopyText: (text: string, label: string) => void
+  onRefreshState?: () => Promise<void>
+  onNotify?: (kind: 'ok' | 'error', text: string) => void
 }) {
   const { config, browsers, probes, snapshots, workspaceRuntime } = state
 
@@ -184,6 +201,7 @@ export function WorkspacesView({
   const [localEditorOpen, setLocalEditorOpen] = useState(false)
   const [localEditorText, setLocalEditorText] = useState('')
   const [localEditorError, setLocalEditorError] = useState<string | null>(null)
+  const [recorderOpen, setRecorderOpen] = useState(false)
 
   // Isolated Workspaces state
   const [presetsModalOpen, setPresetsModalOpen] = useState(false)
@@ -192,7 +210,12 @@ export function WorkspacesView({
     () => config.lines.find((l) => !l.standby && l.localPort > 0)?.id ?? '',
   )
   const [wsFilter, setWsFilter] = useState<'all' | PresetCategoryId>('all')
-  const [menuState, setMenuState] = useState<{ wsId: string; top: number; left: number } | null>(null)
+  const [menuState, setMenuState] = useState<{
+    wsId: string
+    top?: number
+    bottom?: number
+    left: number
+  } | null>(null)
 
   // Custom / Edit workspace modal state
   const [open, setOpen] = useState(false)
@@ -210,15 +233,21 @@ export function WorkspacesView({
   const [appCommand, setAppCommand] = useState('')
   const [preflightCheck, setPreflightCheck] = useState(true)
   const [blockWebrtcLeak, setBlockWebrtcLeak] = useState(true)
+  const [disableQuic, setDisableQuic] = useState(true)
   const [alignTimezoneLang, setAlignTimezoneLang] = useState(true)
   const [cdpEnabled, setCdpEnabled] = useState(false)
-  const [cdpPort, setCdpPort] = useState(9222)
+  const [cdpPort, setCdpPort] = useState(19222)
   const [customBrowserPath, setCustomBrowserPath] = useState('')
+  const [snapshotTarget, setSnapshotTarget] = useState<WorkspaceConfig | null>(null)
+  const [cookieTarget, setCookieTarget] = useState<WorkspaceConfig | null>(null)
+  const [agentSnippetTarget, setAgentSnippetTarget] = useState<WorkspaceConfig | null>(null)
 
   // Rule Pack & Heavy-Domain Bypass UI state
   const [bypassInput, setBypassInput] = useState('')
   const [rulePackModal, setRulePackModal] = useState<'export' | 'import' | null>(null)
-  const [packName, setPackName] = useState('跨境电商 + AI 常用分流包')
+  const [packName, setPackName] = useState(() =>
+    bi('跨境电商 + AI 常用分流包', 'E-Commerce + AI Starter Rule Pack'),
+  )
   const [packDesc, setPackDesc] = useState('')
   const [packImportJson, setPackImportJson] = useState('')
 
@@ -501,6 +530,18 @@ export function WorkspacesView({
     return map
   }, [config.workspaces])
 
+  const pickNextFreeCdpPort = (excludeWsId?: string | null): number => {
+    const used = new Set<number>()
+    for (const w of config.workspaces) {
+      if (excludeWsId && w.id === excludeWsId) continue
+      if (w.cdpEnabled && w.cdpPort) used.add(w.cdpPort)
+    }
+    for (let p = 19222; p <= 19399; p += 1) {
+      if (!used.has(p)) return p
+    }
+    return 19222
+  }
+
   const handleQuickAddPreset = async (preset: WorkspacePreset) => {
     if (!effectiveQuickLine) return
     if (preset.kind !== 'browser') {
@@ -517,7 +558,11 @@ export function WorkspacesView({
       setAppCommand('')
       setPreflightCheck(true)
       setBlockWebrtcLeak(true)
+      setDisableQuic(true)
       setAlignTimezoneLang(true)
+      setCdpEnabled(false)
+      setCdpPort(pickNextFreeCdpPort(null))
+      setCustomBrowserPath('')
       setOpen(true)
       return
     }
@@ -534,6 +579,7 @@ export function WorkspacesView({
       appCommand: null,
       preflightCheck: true,
       blockWebrtcLeak: true,
+      disableQuic: true,
       alignTimezoneLang: true,
       createdAt: new Date().toISOString(),
     })
@@ -553,9 +599,10 @@ export function WorkspacesView({
     setAppCommand('')
     setPreflightCheck(true)
     setBlockWebrtcLeak(true)
+    setDisableQuic(true)
     setAlignTimezoneLang(true)
     setCdpEnabled(false)
-    setCdpPort(9222)
+    setCdpPort(pickNextFreeCdpPort(null))
     setCustomBrowserPath('')
     setOpen(true)
   }
@@ -573,9 +620,10 @@ export function WorkspacesView({
     setAppCommand(ws.appCommand ?? '')
     setPreflightCheck(ws.preflightCheck)
     setBlockWebrtcLeak(ws.blockWebrtcLeak ?? true)
+    setDisableQuic(ws.disableQuic ?? true)
     setAlignTimezoneLang(ws.alignTimezoneLang ?? true)
     setCdpEnabled(Boolean(ws.cdpEnabled))
-    setCdpPort(ws.cdpPort ?? 9222)
+    setCdpPort(ws.cdpPort ?? pickNextFreeCdpPort(ws.id))
     setCustomBrowserPath(ws.customBrowserPath ?? '')
     setOpen(true)
   }
@@ -584,6 +632,28 @@ export function WorkspacesView({
     if (!name.trim() || !lineId || !activeLines.some((l) => l.id === lineId)) return
     if (kind === 'browser' && browser === 'custom' && !customBrowserPath.trim()) return
     const supportsCdp = kind === 'browser' && !isGeckoBrowser(browser, customBrowserPath)
+    const normalizedCdpPort =
+      supportsCdp && cdpEnabled
+        ? Math.max(1024, Math.min(65535, Number(cdpPort) || 19222))
+        : null
+    if (normalizedCdpPort !== null) {
+      const conflict = config.workspaces.find(
+        (w) =>
+          w.id !== (editingWs?.id ?? '') &&
+          w.cdpEnabled &&
+          w.cdpPort === normalizedCdpPort,
+      )
+      if (conflict) {
+        onNotify?.(
+          'error',
+          bi(
+            `CDP 端口 :${normalizedCdpPort} 已被工作空间「${conflict.name}」占用，请改用其他端口（如 :${pickNextFreeCdpPort(editingWs?.id)}）以防多账号 Cookie 串号`,
+            `CDP port :${normalizedCdpPort} is already used by workspace "${conflict.name}". Pick a free port (e.g. :${pickNextFreeCdpPort(editingWs?.id)}).`,
+          ),
+        )
+        return
+      }
+    }
     await onSaveWorkspace({
       id: editingWs?.id ?? '',
       name: name.trim(),
@@ -603,12 +673,10 @@ export function WorkspacesView({
       appCommand: kind === 'app' ? appCommand.trim() || null : null,
       preflightCheck,
       blockWebrtcLeak,
+      disableQuic,
       alignTimezoneLang,
       cdpEnabled: supportsCdp ? cdpEnabled : false,
-      cdpPort:
-        supportsCdp && cdpEnabled
-          ? Math.max(1024, Math.min(65535, Number(cdpPort) || 9222))
-          : null,
+      cdpPort: normalizedCdpPort,
       customBrowserPath: kind === 'browser' && browser === 'custom' ? customBrowserPath.trim() || null : null,
       createdAt: editingWs?.createdAt ?? new Date().toISOString(),
     })
@@ -622,14 +690,15 @@ export function WorkspacesView({
       return
     }
     const rect = e.currentTarget.getBoundingClientRect()
-    const menuWidth = 204
-    const menuEstHeight = 190
+    const menuWidth = 228
+    const menuEstHeight = 340
     const left = Math.max(12, Math.min(rect.right - menuWidth, window.innerWidth - menuWidth - 12))
-    const top =
-      rect.bottom + menuEstHeight > window.innerHeight - 12
-        ? Math.max(12, rect.top - menuEstHeight - 4)
-        : rect.bottom + 4
-    setMenuState({ wsId, top, left })
+    const fitsBelow = rect.bottom + menuEstHeight <= window.innerHeight - 12
+    setMenuState(
+      fitsBelow
+        ? { wsId, top: rect.bottom + 4, left }
+        : { wsId, bottom: Math.max(12, window.innerHeight - rect.top + 4), left },
+    )
   }
 
   const menuWs = menuState ? config.workspaces.find((w) => w.id === menuState.wsId) ?? null : null
@@ -696,6 +765,26 @@ export function WorkspacesView({
       {/* Sub-Tab 1 (DEFAULT): V2.4-Inspired Website & IP Checkbox Wall */}
       {subTab === 'pac' && (
         <div className="stack" style={{ gap: 14 }}>
+          <SmartRouterBar
+            settings={
+              config.smartRouter ?? {
+                enabled: false,
+                listenPort: 18100,
+                fallbackMode: 'upstreamOrDirect',
+                allowWslDockerBridge: false,
+                lanShare: false,
+              }
+            }
+            status={state.smartRouterStatus}
+            lanIp={state.lanIp}
+            masked={masked}
+            bi={bi}
+            onUpdated={async () => {
+              await onRefreshState?.()
+            }}
+            onCopyText={onCopyText}
+            onNotify={(k, m) => onNotify?.(k, m)}
+          />
           {/* Target Fixed IP Picker + Browser Activation Strip */}
           <section className="gh-box">
             <div className="gh-box-body" style={{ background: 'var(--gh-subtle)' }}>
@@ -730,6 +819,18 @@ export function WorkspacesView({
                 </div>
 
                 <div className="row-actions" style={{ gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => setRecorderOpen(true)}
+                    title={bi(
+                      '打开实时域名规则录制器，操作一次网站即可自动捕获全部关联域名与 CDN',
+                      'Open Live Rule Recorder to auto-capture companion domains & CDNs',
+                    )}
+                  >
+                    <Disc size={12} color="var(--gh-danger-fg)" />
+                    {bi('规则录制器', 'Rule Recorder')}
+                  </button>
                   {onHotReloadPresets && (
                     <button
                       type="button"
@@ -827,7 +928,8 @@ export function WorkspacesView({
                 className="action-menu-item"
                 onClick={() => {
                   setRuleToolsMenu(null)
-                  onCopyText(pacUrl, bi(`已复制 PAC 链接：${pacUrl}`, `Copied PAC URL: ${pacUrl}`))
+                  const dispPac = masked ? 'http://127.0.0.1:••••/proxy.pac' : pacUrl
+                  onCopyText(pacUrl, bi(`已复制 PAC 链接：${dispPac}`, `Copied PAC URL: ${dispPac}`))
                 }}
               >
                 <Copy size={13} />
@@ -838,6 +940,7 @@ export function WorkspacesView({
                 className="action-menu-item"
                 onClick={() => {
                   setRuleToolsMenu(null)
+                  setPackName(bi('跨境电商 + AI 常用分流包', 'E-Commerce + AI Starter Rule Pack'))
                   setRulePackModal('export')
                 }}
               >
@@ -1135,7 +1238,11 @@ export function WorkspacesView({
                           const matchKind = classifyPacTarget(rule.domain, bi)
                           return (
                             <tr key={rule.id}>
-                              <td className="mono" style={{ fontWeight: 600 }}>{rule.domain}</td>
+                              <td className="mono" style={{ fontWeight: 600 }}>
+                                {matchKind.isIp
+                                  ? maskFreeTextIpsAndPorts(rule.domain, masked, false)
+                                  : rule.domain}
+                              </td>
                               <td>
                                 <span className={`gh-label ${matchKind.isIp ? 'gh-label-info' : ''}`}>
                                   {matchKind.label}
@@ -1285,6 +1392,20 @@ export function WorkspacesView({
           </div>
 
           <div className="gh-box-body">
+            <SceneRoutineBar
+              activeLines={activeLines.filter((l) => {
+                const s = snapshots.find((sn) => sn.lineId === l.id)
+                return l.enabled && s?.listening && s?.gateState === 'active'
+              })}
+              workspaces={config.workspaces}
+              scenes={config.scenes ?? []}
+              agentLeases={state.agentLeases ?? []}
+              defaultBrowser={browsers[0]?.kind}
+              masked={masked}
+              bi={bi}
+              onRefreshState={onRefreshState}
+              onNotify={onNotify}
+            />
             <div className="muted" style={{ marginBottom: 12, fontSize: 12 }}>
               {bi(
                 '平时只用几个网站时，前面「网站与 IP 勾选分流」最轻便；只有同平台多账号 / 多店铺需要彻底隔离 Cookie、防 WebRTC 与对时区时，在这里创建独立窗口。',
@@ -1335,11 +1456,20 @@ export function WorkspacesView({
                             <strong style={{ fontSize: 14.5 }}>{ws.name}</strong>
                             <span className="pill">
                               {ws.kind === 'browser'
-                                ? (ws.browser ?? 'chrome').toUpperCase()
+                                ? ws.browser === 'camoufox'
+                                  ? 'Camoufox'
+                                  : ws.browser === 'cloakBrowser'
+                                    ? 'CloakBrowser'
+                                    : ws.browser === 'custom'
+                                      ? bi('自定义', 'Custom')
+                                      : (ws.browser ?? 'chrome').toUpperCase()
                                 : ws.kind === 'terminal'
                                   ? bi('终端', 'CLI')
                                   : bi('应用', 'App')}
                             </span>
+                            {line && !line.enabled && (
+                              <span className="pill pill-warn">{bi('专线已停用', 'Line Disabled')}</span>
+                            )}
                             {paused && <span className="pill pill-error">{bi('已自动拦截', 'Paused')}</span>}
                             {snap?.gateState === 'verifying' && (
                               <span className="pill pill-warn">{bi('零真空复核中', 'Verifying')}</span>
@@ -1370,8 +1500,8 @@ export function WorkspacesView({
                               <span
                                 className="pill pill-warn mono"
                                 title={bi(
-                                  `工作空间 PID ${rt.activePid} 已启动，正在等待首次网络请求进入 :${line?.localPort ?? ''}`,
-                                  `PID ${rt.activePid} running, waiting for first request into :${line?.localPort ?? ''}`,
+                                  `工作空间 PID ${rt.activePid} 已启动，正在等待首次网络请求进入 :${masked ? '••••' : line?.localPort ?? ''}`,
+                                  `PID ${rt.activePid} running, waiting for first request into :${masked ? '••••' : line?.localPort ?? ''}`,
                                 )}
                               >
                                 ⏳ PID {rt.activePid} · {bi('等待进端口', 'Waiting traffic')}
@@ -1404,33 +1534,50 @@ export function WorkspacesView({
                     </div>
 
                     {ws.kind === 'browser' && (
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        {ws.blockWebrtcLeak && (
-                          <span className="pill pill-ok">
-                            <ShieldCheck size={10} />
-                            {bi('WebRTC 防漏', 'WebRTC Safe')}
-                          </span>
-                        )}
-                        {ws.alignTimezoneLang && (rt?.effectiveTimezone || rt?.effectiveLang) && (
-                          <span className="pill pill-info mono">
-                            {[rt?.effectiveTimezone, rt?.effectiveLang].filter(Boolean).join(' · ')}
-                          </span>
-                        )}
-                        {rt?.profileExists && (
-                          <span className="pill mono">{formatSize(rt.profileSizeBytes)}</span>
-                        )}
-                        {ws.cdpEnabled && !isGeckoBrowser(ws.browser, ws.customBrowserPath) && (
-                          <span
-                            className="pill pill-info mono"
-                            title={bi(
-                              '已开启本机回环 CDP 端口，可供 Playwright / Browser-Use / Claude Code 接管',
-                              'Loopback-only CDP enabled for Playwright / AI Agents',
-                            )}
-                          >
-                            <Bot size={10} />
-                            CDP :{ws.cdpPort || 9222}
-                          </span>
-                        )}
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                          flexWrap: 'wrap',
+                          fontSize: 11.5,
+                        }}
+                      >
+                        <div
+                          className="muted"
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 6,
+                            flexWrap: 'wrap',
+                            minWidth: 0,
+                          }}
+                        >
+                          {ws.blockWebrtcLeak && (
+                            <span>{bi('WebRTC 防漏', 'WebRTC Safe')}</span>
+                          )}
+                          {ws.alignTimezoneLang && (rt?.effectiveTimezone || rt?.effectiveLang) && (
+                            <span className="mono">
+                              · {[rt?.effectiveTimezone, rt?.effectiveLang].filter(Boolean).join(' / ')}
+                            </span>
+                          )}
+                          {rt?.profileExists && (
+                            <span className="mono">· {formatSize(rt.profileSizeBytes)}</span>
+                          )}
+                          {ws.cdpEnabled && !isGeckoBrowser(ws.browser, ws.customBrowserPath) && (
+                            <span
+                              className="mono"
+                              style={{ color: 'var(--gh-accent)' }}
+                              title={bi(
+                                '已开启本机回环 CDP 端口，可供 Playwright / Browser-Use / Claude Code 接管',
+                                'Loopback-only CDP enabled for Playwright / AI Agents',
+                              )}
+                            >
+                              · CDP :{masked ? '••••' : ws.cdpPort || 19222}
+                            </span>
+                          )}
+                        </div>
                         {(browserLinePeers.get(ws.lineId)?.length ?? 0) > 1 && (
                           <span
                             className="pill pill-warn"
@@ -1440,7 +1587,7 @@ export function WorkspacesView({
                             )}
                           >
                             <AlertTriangle size={10} />
-                            {bi('共享出口防串号提醒', 'Shared Exit')}
+                            {bi('共享出口防串号', 'Shared Exit')}
                           </span>
                         )}
                       </div>
@@ -1451,61 +1598,29 @@ export function WorkspacesView({
                         <button
                           type="button"
                           className="btn btn-emerald btn-sm"
-                          disabled={busy !== null || !line || paused}
+                          disabled={
+                            busy !== null ||
+                            !line ||
+                            !line.enabled ||
+                            !snap?.listening ||
+                            snap.gateState !== 'active'
+                          }
                           onClick={() => onLaunch(ws.id)}
                         >
                           <Play size={12} />
                           {busy === `launch:${ws.id}` ? bi('核验启动…', 'Launching…') : bi('核验并启动', 'Verify & Launch')}
                         </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          disabled={busy !== null || !line}
-                          onClick={() => onCreateShortcut(ws.id)}
-                          title={bi('生成防绕过桌面快捷方式', 'Create Fail-Closed desktop shortcut')}
-                        >
-                          <ExternalLink size={12} />
-                          {bi('桌面快捷方式', 'Shortcut')}
-                        </button>
-                        {ws.kind === 'browser' && line && (
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            onClick={() =>
-                              onCopyText(
-                                `http://127.0.0.1:${config.localApiPort || 18199}/verify?port=${line.localPort}`,
-                                bi(
-                                  '已复制防关联真走流自检页网址，粘贴到该隔离浏览器打开即可核验出口 IP、WebRTC 与时区！',
-                                  'Copied anti-correlation verification URL',
-                                ),
-                              )
-                            }
-                            title={bi('复制本地真走流与防关联自检页网址', 'Copy local browser verification URL')}
-                          >
-                            <ShieldCheck size={12} />
-                            {bi('自检网址', 'Verify URL')}
-                          </button>
-                        )}
                         {ws.kind === 'browser' &&
                           ws.cdpEnabled &&
                           !isGeckoBrowser(ws.browser, ws.customBrowserPath) && (
                           <button
                             type="button"
                             className="btn btn-sm"
-                            onClick={() => {
-                              const p = ws.cdpPort || 9222
-                              onCopyText(
-                                `const browser = await chromium.connectOverCDP("http://127.0.0.1:${p}");`,
-                                bi(
-                                  `已复制 Playwright / AI 接管代码（127.0.0.1:${p}）`,
-                                  `Copied Playwright CDP snippet (127.0.0.1:${p})`,
-                                ),
-                              )
-                            }}
-                            title={bi('复制 Playwright / Browser-Use / Claude Code 接管代码', 'Copy Playwright connectOverCDP snippet')}
+                            onClick={() => setAgentSnippetTarget(ws)}
+                            title={bi('查看 Playwright MCP / Chrome DevTools MCP / OpenClaw / browser-use / agent-browser 接管配置', 'Open 5-framework AI Agent connection snippets')}
                           >
                             <Bot size={12} />
-                            {bi('复制 AI 接管代码', 'Copy CDP')}
+                            {bi('AI 接管', 'AI Agent')}
                           </button>
                         )}
                       </div>
@@ -1765,20 +1880,48 @@ export function WorkspacesView({
       {menuState && menuWs && (
         <div
           className="action-menu"
-          style={{ top: menuState.top, left: menuState.left }}
+          style={{ top: menuState.top, bottom: menuState.bottom, left: menuState.left }}
           onClick={(e) => e.stopPropagation()}
         >
-          <button
-            type="button"
-            className="action-menu-item"
-            onClick={() => {
-              setMenuState(null)
-              handleOpenEdit(menuWs)
-            }}
-          >
-            <Pencil size={13} />
-            <span>{bi('编辑工作空间配置', 'Edit Workspace')}</span>
-          </button>
+          {/* Group 1: Shortcut & Self-Verify */}
+          {menuWsLine && !menuWsLine.standby && menuWsLine.localPort > 0 && (
+            <>
+              <button
+                type="button"
+                className="action-menu-item"
+                disabled={busy !== null}
+                onClick={() => {
+                  setMenuState(null)
+                  onCreateShortcut(menuWs.id)
+                }}
+              >
+                <ExternalLink size={13} />
+                <span>{bi('生成桌面快捷方式', 'Create Desktop Shortcut')}</span>
+              </button>
+              {menuWs.kind === 'browser' && (
+                <button
+                  type="button"
+                  className="action-menu-item"
+                  onClick={() => {
+                    setMenuState(null)
+                    onCopyText(
+                      `http://127.0.0.1:${config.localApiPort || 18199}/verify?port=${menuWsLine.localPort}`,
+                      bi(
+                        '已复制防关联真走流自检页网址，粘贴到该隔离浏览器打开即可核验出口 IP、WebRTC 与时区！',
+                        'Copied anti-correlation verification URL',
+                      ),
+                    )
+                  }}
+                >
+                  <ShieldCheck size={13} />
+                  <span>{bi('复制防关联自检网址', 'Copy Verification URL')}</span>
+                </button>
+              )}
+              <div className="action-menu-sep" />
+            </>
+          )}
+
+          {/* Group 2: Session, Snapshots & Migration */}
           {menuWs.kind === 'browser' && (
             <>
               <button
@@ -1786,22 +1929,22 @@ export function WorkspacesView({
                 className="action-menu-item"
                 onClick={() => {
                   setMenuState(null)
-                  onOpenProfileDir(menuWs.id)
+                  setSnapshotTarget(menuWs)
                 }}
               >
-                <FolderOpen size={13} />
-                <span>{bi('打开独立数据目录', 'Open Profile Folder')}</span>
+                <Camera size={13} />
+                <span>{bi('纯净环境快照（时光机）', 'Clean Snapshots (Time Machine)')}</span>
               </button>
               <button
                 type="button"
                 className="action-menu-item"
                 onClick={() => {
                   setMenuState(null)
-                  onClearCache(menuWs.id)
+                  setCookieTarget(menuWs)
                 }}
               >
-                <Eraser size={13} />
-                <span>{bi('仅清缓存（保留 Cookie）', 'Clear Cache (Keep Cookies)')}</span>
+                <Cookie size={13} />
+                <span>{bi('离线 Cookie 桥接与保活体检', 'Offline Cookie Bridge')}</span>
               </button>
               <button
                 type="button"
@@ -1815,7 +1958,34 @@ export function WorkspacesView({
                 <Lock size={13} />
                 <span>{bi('导出加密环境包 (含 Cookie)', 'Export Encrypted Bundle')}</span>
               </button>
+              <button
+                type="button"
+                className="action-menu-item"
+                onClick={() => {
+                  setMenuState(null)
+                  onClearCache(menuWs.id)
+                }}
+              >
+                <Eraser size={13} />
+                <span>{bi('仅清缓存（保留 Cookie）', 'Clear Cache (Keep Cookies)')}</span>
+              </button>
+              <div className="action-menu-sep" />
             </>
+          )}
+
+          {/* Group 3: Management */}
+          {menuWs.kind === 'browser' && (
+            <button
+              type="button"
+              className="action-menu-item"
+              onClick={() => {
+                setMenuState(null)
+                onOpenProfileDir(menuWs.id)
+              }}
+            >
+              <FolderOpen size={13} />
+              <span>{bi('打开独立数据目录', 'Open Profile Folder')}</span>
+            </button>
           )}
           {menuWs.kind !== 'browser' && menuWs.projectDir && menuWsLine && (
             <button
@@ -1830,6 +2000,17 @@ export function WorkspacesView({
               <span>{bi('生成 .anchor-ip.yaml', 'Write .anchor-ip.yaml')}</span>
             </button>
           )}
+          <button
+            type="button"
+            className="action-menu-item"
+            onClick={() => {
+              setMenuState(null)
+              handleOpenEdit(menuWs)
+            }}
+          >
+            <Pencil size={13} />
+            <span>{bi('编辑工作空间配置', 'Edit Workspace')}</span>
+          </button>
           <div className="action-menu-sep" />
           <button
             type="button"
@@ -2007,7 +2188,11 @@ export function WorkspacesView({
                     {browsers.length > 0 ? (
                       browsers.map((b) => (
                         <option key={b.kind} value={b.kind}>
-                          {b.name}
+                          {b.kind === 'cloakBrowser'
+                            ? bi('CloakBrowser（开源隐身 Chromium 内核）', 'CloakBrowser (Open-Source Stealth Chromium)')
+                            : b.kind === 'camoufox'
+                              ? bi('Camoufox（开源反检测 Firefox 内核）', 'Camoufox (Open-Source Anti-Detect)')
+                              : b.name}
                         </option>
                       ))
                     ) : (
@@ -2017,6 +2202,18 @@ export function WorkspacesView({
                         <option value="brave">Brave</option>
                         <option value="firefox">Firefox</option>
                       </>
+                    )}
+                    {browsers.length > 0 &&
+                      browser !== 'custom' &&
+                      browser !== 'cloakBrowser' &&
+                      browser !== 'camoufox' &&
+                      !browsers.some((b) => b.kind === browser) && (
+                        <option value={browser}>
+                          {bi(`${browser}（当前机器未检测到安装）`, `${browser} (not detected on this machine)`)}
+                        </option>
+                      )}
+                    {!browsers.some((b) => b.kind === 'cloakBrowser') && (
+                      <option value="cloakBrowser">{bi('CloakBrowser（开源隐身 Chromium 内核）', 'CloakBrowser (Open-Source Stealth Chromium)')}</option>
                     )}
                     {!browsers.some((b) => b.kind === 'camoufox') && (
                       <option value="camoufox">{bi('Camoufox（开源反检测 Firefox 内核）', 'Camoufox (Open-Source Anti-Detect)')}</option>
@@ -2031,7 +2228,10 @@ export function WorkspacesView({
                       className="input mono"
                       value={customBrowserPath}
                       onChange={(e) => setCustomBrowserPath(e.target.value)}
-                      placeholder="C:\Users\...\camoufox\camoufox.exe 或其他 Chromium/Gecko 路径"
+                      placeholder={bi(
+                        'C:\\Users\\...\\camoufox\\camoufox.exe 或其他 Chromium/Gecko 路径',
+                        'C:\\Users\\...\\camoufox\\camoufox.exe or Chromium/Gecko binary path',
+                      )}
                     />
                   </div>
                 )}
@@ -2045,13 +2245,35 @@ export function WorkspacesView({
                     <span>{bi('防止网页读取本机真实 IP（WebRTC 保护）', 'Block WebRTC real-IP leak (disable non-proxied UDP)')}</span>
                   </label>
                   <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                    <input type="checkbox" checked={disableQuic} onChange={(e) => setDisableQuic(e.target.checked)} />
+                    <span>{bi('禁用 HTTP/3 QUIC 强制走 TCP 代理（防 UDP 泄漏）', 'Disable HTTP/3 QUIC to prevent UDP bypass')}</span>
+                  </label>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
                     <input type="checkbox" checked={alignTimezoneLang} onChange={(e) => setAlignTimezoneLang(e.target.checked)} />
                     <span>{bi('按固定出口所在地自动对齐浏览器时区与语言', 'Auto-align browser timezone & language with exit IP')}</span>
                   </label>
                   {!isGeckoBrowser(browser, customBrowserPath) ? (
                     <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                       <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
-                        <input type="checkbox" checked={cdpEnabled} onChange={(e) => setCdpEnabled(e.target.checked)} />
+                        <input
+                          type="checkbox"
+                          checked={cdpEnabled}
+                          onChange={(e) => {
+                            const next = e.target.checked
+                            setCdpEnabled(next)
+                            if (next) {
+                              const hasConflict = config.workspaces.some(
+                                (w) =>
+                                  w.id !== (editingWs?.id ?? '') &&
+                                  w.cdpEnabled &&
+                                  w.cdpPort === cdpPort,
+                              )
+                              if (hasConflict || !cdpPort) {
+                                setCdpPort(pickNextFreeCdpPort(editingWs?.id))
+                              }
+                            }
+                          }}
+                        />
                         <span>{bi('开放本机 AI / Playwright 接管口 (CDP 127.0.0.1)', 'Enable loopback AI/Playwright CDP port (127.0.0.1)')}</span>
                       </label>
                       {cdpEnabled && (
@@ -2062,7 +2284,7 @@ export function WorkspacesView({
                           value={cdpPort}
                           min={1024}
                           max={65535}
-                          onChange={(e) => setCdpPort(Number(e.target.value) || 9222)}
+                          onChange={(e) => setCdpPort(Number(e.target.value) || 19222)}
                         />
                       )}
                     </div>
@@ -2178,7 +2400,7 @@ export function WorkspacesView({
                   onChange={(e) => {
                     const file = e.target.files?.[0]
                     if (!file) return
-                    void file.text().then((t) => setPackImportJson(t))
+                    void file.text().then((t) => setPackImportJson(t)).catch((err) => onNotify?.('error', String(err)))
                   }}
                 />
                 <textarea
@@ -2290,7 +2512,7 @@ export function WorkspacesView({
                 onChange={(e) => {
                   const file = e.target.files?.[0]
                   if (!file) return
-                  void file.text().then((t) => setWsImportJson(t))
+                  void file.text().then((t) => setWsImportJson(t)).catch((err) => onNotify?.('error', String(err)))
                 }}
               />
               <textarea
@@ -2397,6 +2619,54 @@ export function WorkspacesView({
           </div>
         </div>
       )}
+      <RuleRecorderModal
+        open={recorderOpen}
+        config={config}
+        initialConnections={state.connections}
+        defaultLineId={effectivePacLine}
+        masked={masked}
+        bi={bi}
+        onClose={() => setRecorderOpen(false)}
+        onApplyPacRules={onBatchUpsertPacRules}
+        onAddBypassDomains={
+          onBatchAddBypassDomains ??
+          (async (domains) => {
+            for (const d of domains) {
+              await onAddBypassDomain(d)
+            }
+          })
+        }
+        onSyncLineWhitelist={onSyncLineWhitelist}
+        onCopyText={onCopyText}
+      />
+      <SnapshotModal
+        workspace={snapshotTarget}
+        isRunning={Boolean(snapshotTarget && workspaceRuntime?.[snapshotTarget.id]?.activePid)}
+        bi={bi}
+        onClose={() => setSnapshotTarget(null)}
+        onNotify={onNotify}
+        onRestored={onRefreshState}
+      />
+      <CookieBridgeModal
+        workspace={cookieTarget}
+        masked={masked}
+        bi={bi}
+        onClose={() => setCookieTarget(null)}
+        onCopyText={onCopyText}
+        onNotify={onNotify}
+      />
+      <AgentSnippetModal
+        workspace={agentSnippetTarget}
+        line={
+          agentSnippetTarget
+            ? config.lines.find((l) => l.id === agentSnippetTarget.lineId)
+            : undefined
+        }
+        masked={masked}
+        bi={bi}
+        onClose={() => setAgentSnippetTarget(null)}
+        onCopyText={onCopyText}
+      />
     </div>
   )
 }
