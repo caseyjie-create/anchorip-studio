@@ -184,7 +184,7 @@ impl Default for TelemetryStore {
         Self {
             install_cohort_date: default_today_utc(),
             fallback_salt_id: default_random_id(),
-            device_id_mode: Some("v2_composite".to_owned()),
+            device_id_mode: Some("v3_install_stamp".to_owned()),
             active_usage_secs: 0,
             total_drift_blocks: 0,
             last_heartbeat_date: None,
@@ -392,29 +392,40 @@ pub fn is_bogus_or_cloned_machine_guid(raw: &str) -> bool {
     )
 }
 
-fn read_os_host_disambiguator() -> String {
+/// Reads the immutable OS installation timestamp on Windows (`InstallDate`) without mixing in
+/// mutable hostnames (`COMPUTERNAME`/`HOSTNAME`), preventing duplicate installs on PC renames or
+/// macOS Wi-Fi hostname changes while still separating distinct OS installations.
+fn read_os_install_stamp() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use winreg::RegKey;
+        use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        let stamp = hklm
+            .open_subkey_with_flags(
+                "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+                KEY_READ | KEY_WOW64_64KEY,
+            )
+            .ok()
+            .and_then(|k| k.get_value::<u32, _>("InstallDate").ok())
+            .unwrap_or(0);
+        (stamp > 0).then(|| stamp.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Legacy v1.3.0 (`v2_composite`) disambiguator retained strictly so existing v1.3.0 installs
+/// never split into a duplicate device hash when upgrading to v1.3.1+.
+fn read_os_host_disambiguator_v2() -> String {
     let host = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-
-    #[cfg(windows)]
-    let install_stamp = {
-        use winreg::RegKey;
-        use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
-        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-        hklm.open_subkey_with_flags(
-            "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
-            KEY_READ | KEY_WOW64_64KEY,
-        )
-        .ok()
-        .and_then(|k| k.get_value::<u32, _>("InstallDate").ok())
-        .unwrap_or(0)
-    };
-    #[cfg(not(windows))]
-    let install_stamp = 0u32;
-
+    let install_stamp = read_os_install_stamp().unwrap_or_else(|| "0".to_owned());
     format!("{host}|{install_stamp}")
 }
 
@@ -427,18 +438,24 @@ pub fn compute_anonymous_device_hash_for_mode(
     mode: Option<&str>,
 ) -> String {
     match cached_os_machine_id() {
-        Some(guid) if !is_bogus_or_cloned_machine_guid(guid) => {
-            if mode == Some("v2_composite") {
-                let disambig = read_os_host_disambiguator();
+        Some(guid) if !is_bogus_or_cloned_machine_guid(guid) => match mode {
+            Some("v3_install_stamp") => match read_os_install_stamp() {
+                Some(stamp) => hash_raw_device_id(&format!("{guid}|{stamp}")),
+                None => hash_raw_device_id(guid),
+            },
+            Some("v2_composite") => {
+                let disambig = read_os_host_disambiguator_v2();
                 if !disambig.trim_matches('|').is_empty() {
-                    return hash_raw_device_id(&format!("{guid}|{disambig}"));
+                    hash_raw_device_id(&format!("{guid}|{disambig}"))
+                } else {
+                    hash_raw_device_id(guid)
                 }
             }
-            hash_raw_device_id(guid)
-        }
+            _ => hash_raw_device_id(guid),
+        },
         Some(cloned_guid) => {
-            let disambig = read_os_host_disambiguator();
-            hash_raw_device_id(&format!("{cloned_guid}|{disambig}|{fallback_salt_id}"))
+            let stamp = read_os_install_stamp().unwrap_or_else(|| "0".to_owned());
+            hash_raw_device_id(&format!("{cloned_guid}|{stamp}|{fallback_salt_id}"))
         }
         None => hash_raw_device_id(fallback_salt_id),
     }
@@ -976,11 +993,11 @@ pub async fn send_l2_heartbeat(
     payload: &L2TelemetryPayload,
     upstream_fallbacks: &[ProxyEndpoint],
 ) -> bool {
-    if post_l2_heartbeat_once(payload, None, 6).await {
+    if post_l2_heartbeat_once(payload, None, 4).await {
         return true;
     }
     for up in upstream_fallbacks {
-        if post_l2_heartbeat_once(payload, Some(up), 8).await {
+        if post_l2_heartbeat_once(payload, Some(up), 6).await {
             return true;
         }
     }
@@ -1418,6 +1435,33 @@ mod tests {
                 1_700_000_000 + HEARTBEAT_REFRESH_INTERVAL_SECS
             ),
             "6h active refresh interval MUST flush updated line counts and active hours"
+        );
+    }
+
+    #[test]
+    fn device_id_mode_preserves_v1_and_v2_upgrades_and_defaults_fresh_installs_to_v3() {
+        let fresh = TelemetryStore::default();
+        assert_eq!(fresh.device_id_mode.as_deref(), Some("v3_install_stamp"));
+
+        // Existing v1.0–v1.2 telemetry.json (missing `deviceIdMode`) MUST stay `None` (v1 hash)
+        let v1_loaded: TelemetryStore =
+            serde_json::from_str(r#"{"installCohortDate":"2026-12-25","fallbackSaltId":"abc"}"#)
+                .unwrap();
+        assert_eq!(v1_loaded.device_id_mode, None);
+
+        // Existing v1.3.0 telemetry.json MUST preserve `v2_composite` without duplicating installs
+        let v2_loaded: TelemetryStore = serde_json::from_str(
+            r#"{"installCohortDate":"2026-12-27","fallbackSaltId":"abc","deviceIdMode":"v2_composite"}"#,
+        )
+        .unwrap();
+        assert_eq!(v2_loaded.device_id_mode.as_deref(), Some("v2_composite"));
+
+        let h_v3 = compute_anonymous_device_hash_for_mode("salt-1", Some("v3_install_stamp"));
+        assert_eq!(h_v3.len(), 24);
+        assert!(h_v3.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(
+            h_v3,
+            compute_anonymous_device_hash_for_mode("salt-1", Some("v3_install_stamp"))
         );
     }
 }

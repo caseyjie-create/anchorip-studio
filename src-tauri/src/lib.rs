@@ -7001,6 +7001,13 @@ async fn check_lan_firewall_status(port: u16) -> LanFirewallStatus {
 }
 
 fn maybe_spawn_telemetry_heartbeat(state: Arc<AppState>) {
+    maybe_spawn_telemetry_heartbeat_inner(state, false);
+}
+
+fn maybe_spawn_telemetry_heartbeat_inner(
+    state: Arc<AppState>,
+    bypass_backoff_if_unregistered: bool,
+) {
     if !state.config.read().telemetry_enabled {
         return;
     }
@@ -7008,18 +7015,22 @@ fn maybe_spawn_telemetry_heartbeat(state: Arc<AppState>) {
     let today_utc = now_utc.format("%Y-%m-%d").to_string();
     let today_local = chrono::Local::now().format("%Y-%m-%d").to_string();
     let now_unix = now_utc.timestamp();
-    let backoff = {
+    let (backoff, is_unregistered) = {
         let store = state.telemetry.read();
         if !telemetry::needs_heartbeat_flush_with_local(&store, &today_utc, &today_local, now_unix)
         {
             return;
         }
-        telemetry::heartbeat_retry_backoff(&store)
+        (
+            telemetry::heartbeat_retry_backoff(&store),
+            store.last_heartbeat_date.is_none(),
+        )
     };
-    if state
-        .last_telemetry_attempt
-        .read()
-        .is_some_and(|ts| ts.elapsed() < backoff)
+    if !(bypass_backoff_if_unregistered && is_unregistered)
+        && state
+            .last_telemetry_attempt
+            .read()
+            .is_some_and(|ts| ts.elapsed() < backoff)
     {
         return;
     }
@@ -9193,9 +9204,15 @@ pub fn run() {
                         let _ = refresh_provider_catalog_inner(&cat_bg, false).await;
                     });
                 }
-                let _ = run_upstream_check(&startup_state, false).await;
-                // Send first-boot install heartbeat right after local upstream detection (no waiting for slow probes)
+                // Fire first-boot install heartbeat IMMEDIATELY in parallel so slow upstream witness
+                // cascades (6–25s) never drop brand-new installs when users inspect & close quickly.
                 maybe_spawn_telemetry_heartbeat(Arc::clone(&startup_state));
+                let boot_upstream = run_upstream_check(&startup_state, false).await;
+                if boot_upstream.reachable
+                    && startup_state.telemetry.read().last_heartbeat_date.is_none()
+                {
+                    maybe_spawn_telemetry_heartbeat_inner(Arc::clone(&startup_state), true);
+                }
                 check_expiring_lines(&startup_state);
                 if startup_state.config.read().guard_enabled || has_verifying_lines(&startup_state)
                 {
@@ -9306,9 +9323,17 @@ pub fn run() {
                     {
                         last_upstream_retry = Instant::now();
                         let refreshed = run_upstream_check(&startup_state, false).await;
-                        if refreshed.reachable && has_verifying_lines(&startup_state) {
-                            last_sentinel_run = Instant::now();
-                            run_sentinel_checks(&startup_state).await;
+                        if refreshed.reachable {
+                            if has_verifying_lines(&startup_state) {
+                                last_sentinel_run = Instant::now();
+                                run_sentinel_checks(&startup_state).await;
+                            }
+                            if startup_state.telemetry.read().last_heartbeat_date.is_none() {
+                                maybe_spawn_telemetry_heartbeat_inner(
+                                    Arc::clone(&startup_state),
+                                    true,
+                                );
+                            }
                         }
                     }
                     if startup_state.telemetry.read().last_heartbeat_date.is_none() {
