@@ -1,18 +1,19 @@
 <div align="center">
 
-# ⚓ AnchorIP Studio — 固定IP 分流与静态住宅IP 防关联工作台
+# ⚓ AnchorIP Studio — 固定 IP 智能分流 · 静态住宅防关联 · AI Agent 本地身份工作台
 
-**与 Clash Verge Rev / Mihomo / v2rayN 零冲突共存，给 Claude / ChatGPT / TikTok / 跨境电商 Amazon / AdsPower 锁死一把纯净静态住宅IP。**
+**与 Clash Verge Rev / Mihomo / v2rayN / Surge 零冲突只读共存，为 Claude / ChatGPT / Cursor、AI Agent（MCP / Playwright / OpenClaw）与跨境电商多店矩阵，锁死纯净静态住宅 IP。**
 
-100% 净室 Rust 自研 · 零加密隧道内核 · 仅 **~4 MiB** · 静态住宅IP 双源验货 · 固定IP 漂移毫秒级物理断网 · 独立隔离浏览器与端口池
+100% 净室 Rust 自研 · 零加密隧道内核 · Windows 仅 **6.23 MiB** · 单端口 **`:18100`** 智能分流 · **Fail-Closed** 毫秒物理断网 · **全网 ASN 口碑雷达** · **AI Agent 隔离沙盒**
 
 [![Release](https://img.shields.io/github/v/release/caseyjie-create/anchorip-studio?label=Download&color=2563eb)](https://github.com/caseyjie-create/anchorip-studio/releases/latest)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS-0f172a)](#快速上手60-秒跑通第一条固定住宅-ip)
-[![Size](https://img.shields.io/badge/Installer-~3.5%20MiB%20Rust-059669)](#为什么彻底净室重构为-anchorip-studio)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%20(ARM64%20%2F%20x64)-0f172a)](#快速上手60-秒按场景跑通)
+[![Size](https://img.shields.io/badge/Windows%20Installer-6.23%20MiB%20Pure%20Rust-059669)](#10-维度架构对比)
+[![MCP & CLI](https://img.shields.io/badge/AI%20Agent-MCP%20%2B%20CDP%20%2B%20CLI-7c3aed)](#支柱四ai-agent-本地身份底座mcp--playwright--openclaw)
+[![Zero VPN Core](https://img.shields.io/badge/Architecture-Zero%20VPN%20Core%20%7C%20Zero%20SysProxy%20Hijack-0ea5e9)](#核心安全与合规红线)
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0-64748b)](./LICENSE)
-[![Check IP](https://img.shields.io/badge/Free%20Online-IP%20%26%20WebRTC%20Check-0ea5e9)](https://anchor-ip.cc/check/)
 
-[中文文档](./README.md) · [English](./README_EN.md) · [官方网站 anchor-ip.cc](https://anchor-ip.cc) · [免费在线检测 IP 纯净度](https://anchor-ip.cc/check/)
+[中文文档](./README.md) · [English](./README_EN.md) · [官方网站 anchor-ip.cc](https://anchor-ip.cc) · [40+ 功能全景图谱](https://anchor-ip.cc/features/) · [免费在线验 IP](https://anchor-ip.cc/check/)
 
 </div>
 
@@ -20,205 +21,285 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/dashboard-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="./docs/assets/dashboard-light.png">
-    <img src="./docs/assets/dashboard-light.png" alt="AnchorIP Studio UI 3.0 全球固定 IP 航线图、A+ 双 ISP 纯净度体检与独立隔离工作空间">
+    <img src="./docs/assets/dashboard-light.png" alt="AnchorIP Studio v1.3.0 UI 3.5 全球固定 IP 航线图、A+ 双 ISP 纯净度体检、:18100 智能总口与 AI Agent 租借工作台">
   </picture>
 </p>
 
----
-
-## 🎯 一句话定位：它解决什么问题？
-
-很多人已经在电脑上装了 **Clash Verge Rev / Clash Meta (Mihomo) / v2rayN / FlClash / Surge** 处理日常网络，但只要做 **Claude / Claude Code / ChatGPT / Cursor 固定IP 防封、跨境电商（Amazon / Shopify / Etsy）、TikTok Shop、Stripe / PayPal 或 AdsPower 多账号防关联矩阵**，就会遇到三个致命痛点：
-
-1. **普通节点 IP 脏且天天变** → 登录 Claude / ChatGPT / 跨境电商店铺反复弹验证甚至封号；
-2. **在 Clash 里手写链式代理、固定IP 分流与多端口规则极其麻烦** → 稍微配错就漏流、且商家悄悄换 IP 时根本不会自动断网；
-3. **重装或切换客户端容易抢占系统代理 / TUN 驱动** → 搞崩你原本正常的网络环境。
-
-**AnchorIP Studio** 采用 **100% 净室 Rust + Tauri 2 架构**（安装包仅 **~3.5 MiB**，零加密隧道内核、零虚拟网卡、绝不修改系统代理与 DNS），直接**只读自动识别你现有的 Clash / Mihomo / v2rayN 本地代理端口**，把静态住宅IP 变成「可验货、可锁死、漂移瞬间物理断网、一账号一隔离环境」的专业固定IP 分流工作台。
+> [!TIP]
+> **v1.3.0 正式发布（UI 3.5 全量跃升版）**：新增 **`:18100` 单端口智能分流总口**（Cursor / Safari / CLI / WSL2 / Docker 零 PAC 自动分线）、**AI Agent 本地身份底座**（双门禁本地 MCP + 独立 `:18501+` 租借沙盒 + 16 KiB 流量硬断 + 2FA 人工接管）、**全网 ASN 与服务商真实口碑雷达**、**50 条批量免入库预检 & 备用池保端口顶替**、**粘性住宅自动淘金**、**Chrome 127+ 离线 Cookie 桥接**、**纯 Rust 内置 `russh` 零部署 SSH 三跳** 与 **手机局域网遥控面板（`:18198`）**。[前往官网查看全部 40+ 功能全景 →](https://anchor-ip.cc/features/)
 
 ---
 
-## 🔌 多软件只读共存 & 全格式自动识别
+## 🎯 一句话定位：为什么需要专门的固定 IP 工作台？
 
-无需卸载、无需迁移、无需修改你原有代理软件的任何配置：
+很多人已经在电脑上运行着 **Clash Verge Rev / Clash Meta (Mihomo) / v2rayN / FlClash / Surge** 处理日常网络，但只要涉及 **Claude / Claude Code / ChatGPT / Cursor 防封、AI Agent 自动操控浏览器、跨境电商多店（Amazon / TikTok Shop / Shopify / Etsy）、Stripe / PayPal 或 AdsPower / 比特浏览器 / MoreLogin 矩阵**，就会遇到四个致命痛点：
 
-| 兼容维度 | 自动识别与支持清单 | 说明 |
+1. **共享机房节点又脏又飘** → 登录 Claude / ChatGPT / 跨境电商店铺反复弹验证、限流甚至直接封号；
+2. **手写链式代理与多端口规则既脆弱又不防漏** → 配置一更新就被覆盖，更致命的是**商家悄悄换 IP 时根本不会自动断网**；
+3. **AI Agent 接管主浏览器与主代理极易失控** → 一次死循环或提示词越界就能烧光昂贵的按量住宅 GB，甚至连带主账号风控；
+4. **装第二个重型代理客户端极易抢占系统代理 / TUN 驱动** → 把原本正常的日常网络彻底搞崩。
+
+**AnchorIP Studio** 采用 **100% 净室 Rust + Tauri 2 架构**（Windows 安装包仅 **6.23 MiB**，零加密隧道内核、零虚拟网卡、绝不修改系统代理与 DNS），以**严格只读方式**识别你现有的本地代理端口，把任意静态住宅 IP 升级为「**可批量验货、可智能分流、漂移毫秒断网、可安全借给 AI Agent、一账号一隔离空间**」的专业工作台。
+
+---
+
+## 🏗️ 端到端工作原理（零隧道、只读共存、物理防漏）
+
+```mermaid
+flowchart LR
+  subgraph Clients["客户端与多端入口"]
+    B["Chrome / Edge / Firefox 扩展"]
+    W["独立隔离浏览器 (Chrome / Camoufox / CloakBrowser)"]
+    IDE["Cursor / Safari / CLI / WSL2 / Docker"]
+    AI["Claude Code / Playwright / OpenClaw (MCP + CDP)"]
+    AD["AdsPower / 比特浏览器 / MoreLogin / 手机 Wi-Fi"]
+  end
+
+  subgraph Studio["AnchorIP Studio (纯 Rust 净室本地网关 · 零系统代理劫持)"]
+    SR["单端口智能总口 :18100 (SNI/Host 自动派发)"]
+    PP["固定专线端口池 :18101+ (Fail-Closed 毫秒熔断)"]
+    SB["AI Agent 租借沙盒 :18501+ (白名单 + 16 KiB 硬预算)"]
+    GD["7x24 精确 IP 锁 / 旁路审计 / 备用池 / ASN 雷达"]
+  end
+
+  subgraph Hops["灵活链路 (纯标准 RFC 1928 SOCKS5 / RFC 9110 HTTP)"]
+    UP["可选 Hop 1: 只读本地上游 (主/备自动热切) 或内置 russh 零部署跳板"]
+    EX["锁定静态住宅出口 (双 ISP A+ · 203.0.113.x)"]
+  end
+
+  B --> PP
+  W --> PP
+  AD --> PP
+  IDE --> SR
+  AI --> SB
+  SR --> PP
+  SB --> PP
+  GD -. "漂移/超额 <1ms 内存切断" .-> PP
+  PP --> UP --> EX
+```
+
+---
+
+## 🗺️ 六大能力支柱总览（40+ 项已落地功能）
+
+| 能力支柱 | 核心能力清单 | 解决的核心痛点 |
 | --- | --- | --- |
-| **已有本地代理软件（自动只读识别）** | **Clash Verge Rev / Clash Meta (Mihomo) / Clash for Windows / ClashX / FlClash / v2rayN / Surge / Sing-box** 等 | 严格**只读**嗅探系统当前本地代理端口（如 `7890` / `7897` / `10808` / `10809`），支持主/备双上游无缝故障切换；海外直连网络也可直接选「直连模式」。 |
-| **静态住宅代理导入格式（整串快粘 & 批量导入）** | `socks5://user:pass@ip:port#备注` · `http://user:pass@ip:port` · `ip:port:user:pass` · `user:pass@ip:port` · `ip:port` | 自动解析协议、主机、端口、账密与备注，一键分配连续本地混合端口 `:18101 ~ :18199+`（单端口同时支持 HTTP & SOCKS5）。 |
-| **指纹浏览器一键联动** | **AdsPower**（自动探测 `:50325` API）· **比特浏览器 BitBrowser**（自动探测 `:54345` API）· **MoreLogin**（`:40000` 只读巡检）· **HubStudio** | 一键批量推送本地固定端口或反向无损改绑已有环境（自动留备份、不丢 Cookie）；支持「保端口平滑换 IP」。 |
-| **独立隔离浏览器内核** | **Chrome · Edge · Brave · Firefox · CloakBrowser（开源隐身 Chromium）· Camoufox（开源反检测）· 自定义路径** | 独立 Cookie 目录、锁定 WebRTC & 禁用 QUIC、自动对齐出口时区语言、AES-256-GCM 纯净快照、离线回环 CDP Cookie 桥接（兼容 Chrome 127+）。 |
-| **AI Agent 身份底座与开发者** | **`:18100` 单端口智能分流总口** · **Claude Code / Cursor MCP 双门禁编排** · **Chrome MV3 & Firefox 容器双扩展** · **`anchor` CLI** | 单端口 TLS SNI 自动分线（免 PAC 接管 IDE / CLI / WSL2 / Docker / 手机）；支持 Per-Lease 流量硬断沙盒租借与人工接管 2FA。 |
+| **① 单端口智能分流与零冲突共存** | 单端口 `:18100` 智能分流总口（HTTP/SOCKS5 + WSL2/Docker 桥接）· 38 站 + 16 软件一键勾选（含 Claude 官方 CIDR）· 规则录制器 · 15m/1h 临时改道 · 只读共存主备 40ms 热切 · 纯 Rust `russh` 零部署 SSH 三跳 | 零 PAC 搞定 Cursor / Safari / CLI / WSL2 / Docker，绝不改写 Clash 配置与系统代理 |
+| **② Fail-Closed 物理防漏与守护** | 精确 IP 锁 & 跨区断网（`<1ms` 内存切断）· 休眠唤醒瞬间复检 · 30 天 SLA 历史 · 全局急停热键 · OS 进程旁路审计 · Deep Doctor · 零端口备用池秒级保端口顶替 · 双栈 IPv4/IPv6 防绕行 | 杜绝商家悄悄换 IP 裸奔、进程旁路逃逸与到期换 IP 改断手 |
+| **③ 五项验货、ASN 雷达与粘性淘金** | 最多 **50 条批量免入库预检** · 双 ISP 5 项评分 + 双建连防轮换 · **全网 ASN & 服务商真实口碑雷达**（匿名 `k>=3`）· 分段延迟瀑布 + **SSE 长流保活压测** · 粘性会话自动淘金 · 流媒体解锁 · 脱敏售后举证 PNG | 上号前识破伪住宅/机房段/易断流线路，翻车一键拿证据退换 |
+| **④ AI Agent 本地身份底座** | 双门禁本地 MCP（默认只读 + 显式白名单编排）· Per-Lease 独立 `:18501+` 沙盒 · 独立域名白名单 · **16 KiB 粒度流量硬预算** · 2FA / 登录验证人工接管续跑 · 回环 CDP `:19222+` · 零依赖 `anchor` CLI | 给 Claude Code / Playwright / OpenClaw 独立固定住宅身份，防越界、防烧流量、零凭据泄露 |
+| **⑤ 隔离浏览器空间与指纹端口池** | Chrome / Edge / Brave / Firefox / CloakBrowser / Camoufox 独立空间 · WebRTC 防漏与时区对齐 · **24h 防串号冷却锁** · **纯净快照回滚 & 阅后即焚沙盒** · **Chrome 127+ 离线 Cookie 桥** · AdsPower / 比特 / MoreLogin 推送与反向审计 | 轻量多号免费原生隔离；矩阵多店零密码推送、零同 `/24` 碰撞 |
+| **⑥ 省流控本、场景开工与手机遥控** | 大文件更新自动直连 · 耗流 Top 5 揪出器 · 每日 MB 限额自动熔断 · 日/月流量账本 · **统一到期 & ROI 僵尸线账本** · **多环境场景一键开工/收工** · 跨机加密目录同步 · **手机遥控 `:18198` & 离线 Wi-Fi 扫码共享** | 杜绝按量住宅偷跑与闲置月租浪费，早晚一键启停与手机随时运维 |
 
 ---
 
-## ✨ 核心特色与硬核优势
+## ✨ 六大核心模块详解与 UI 3.5 实机预览
 
 <details open>
-<summary><strong>1. Fail-Closed 精确 IP 锁定 · 毫秒级内存物理防漏</strong></summary>
+<summary><strong>1. 单端口 <code>:18100</code> 智能分流总口 · 38 站预置 · 零冲突只读共存</strong></summary>
 
-- 开启「精确 IP 锁」或「跨区自动断网」后，后台定时核验 + 电脑休眠唤醒瞬间即刻复检；
-- 一旦商家悄悄轮换出口 IP 或跨区漂移，纯 Rust 引擎在**内存级立即切断全部活跃连接并拒绝新请求**，绝不降级直连暴露真实 IP；
-- 支持飞书 / 钉钉 / 企业微信 / 通用 Webhook 远程秒级推送告警。
-
-</details>
-
-<details open>
-<summary><strong>2. 双源五项纯净度验货 + 售后退货举证图（PNG）</strong></summary>
-
-- **新购 IP 免入库即可五项验货**：并发双源实测出口 + 双 ISP 真住宅识别 + Proxy/VPN/黑名单检测 + 核心 6 站直通拨测（Claude / ChatGPT / Gemini / Amazon / TikTok Shop / Stripe）；
-- 一键外链交叉复核 **Scamalytics / Ping0.cc / Spur.us / IPinfo**，并支持本机 DPAPI 加密配置 **ProxyCheck.io / IPQS** 实时欺诈分；
-- 测出机房段、高欺诈分或频繁掉线？一键生成带时间戳、7×24 稳定性记录与目标站拦截证据的 **脱敏售后举证图（PNG）**，直接发给商家换 IP 或退款。
+- **单端口智能分流总口（`127.0.0.1:18100`）**：单口同时支持 HTTP 与 SOCKS5，基于 TLS SNI / Host 按你的勾选规则自动将流量派发到对应静态住宅专线，未命中流量回落原网络不消耗按量住宅 GB；若命中的固定专线处于漂移暂停态，严格执行 **Fail-Closed 拒绝降级**；
+- **WSL2 / Docker 一键桥接**：自动探测宿主机 WSL2 虚拟子网，一键复制 Bash / PowerShell / `host.docker.internal:18100` 片段，仅放行虚拟桥接子网绝不公网裸奔；
+- **38 常用网站 + 16 桌面软件一键勾选（含官方 CIDR）**：Claude / Anthropic 已内置全部域名与官方入站 IPv4 网段（`160.79.104.0/23`、`153.61.224.0/22`）；支持 **规则录制器** 抓漏、**15 分钟 / 1 小时临时域名改道** 与云端/本地 JSON 热更新；
+- **只读共存 + 零部署 SSH 三跳**：自动只读嗅探 **Clash Verge Rev / Mihomo / v2rayN / FlClash / Surge / Sing-box** 端口并支持主/备 40ms 自动热切；白名单三跳场景支持内置纯 Rust **`russh` 零部署 SSH 跳板**（无需在 VPS 安装任何代理服务端）。
 
 <p align="center">
-  <img src="./docs/assets/pool-light.png" alt="AnchorIP Studio 固定 IP 池左右分栏与五项纯净度体检单">
+  <img src="./docs/assets/routing-light.png" alt="AnchorIP Studio UI 3.5 单端口 :18100 智能分流总口与 38 常用网站热更新勾选">
 </p>
 
 </details>
 
 <details open>
-<summary><strong>3. 38 常用网站 + 16 桌面软件一键勾选 · 云端/本地实时热更新</strong></summary>
+<summary><strong>2. 五项纯净度验货 · 全网 ASN 实测口碑雷达 · 50 条批量预检 · 粘性淘金</strong></summary>
 
-- 覆盖 AI 大模型、跨境电商、海外社媒、金融收款、云办公全部 38 组常用网站套件，**Claude / Anthropic 已全量补齐伴生域名与官方入站 IPv4 CIDR**（`claude.ai`、`claude.com`、`anthropic.com`、`claudeusercontent.com`、`160.79.104.0/23`、`153.61.224.0/22`）；
-- 支持自定义域名、单 IP、IPv4 CIDR 网段（PAC `isInNet` 原生匹配）以及零凭据 `.anchor-rules.json` 规则包分享；
-- **云端 + 本地双层热更新**：随时在 `%APPDATA%\AnchorIPStudio\routing_presets.local.json` 或软件内置编辑器实时增补规则，无需等待软件发版；已勾选套件出现新增目标时自动提示「一键补全」。
+- **50 条并发批量免入库预检**：批量粘贴 `socks5://` / `http://` / `ip:port:user:pass` 后，免入库并发执行五项双 ISP 体检 + 双建连防轮换，只挑 A/A+ 入主池，其余好 IP 留进零端口 **备用池** 待命顶替；
+- **全网 ASN & 服务商真实口碑雷达**：在右侧体检卡与服务商目录直出匿名社区实测 A/A+ 率与 Claude / ChatGPT / Amazon / TikTok / Stripe 通过率（严格遵循 `k >= 3` 匿名门槛，绝不上传公网 IP 或代理账密）；
+- **分段延迟瀑布 + SSE 长连接保活压测**：把耗时拆到上游 / 跳板 / 住宅出口 / 目标 TTFB，并专为 Claude Code / Cursor 测试 SSE 长流（10/10 帧零断流）；同步支持 Netflix / Disney+ / YouTube 解锁检测；
+- **粘性住宅自动淘金 & 脱敏售后举证 PNG**：自动识别 `-session-xxx` 模板轮换抽签直到命中 A/A+ 且无 `/24` 碰撞出口并原子落锁；遇到机房伪住宅一键生成带 7×24 记录的脱敏 PNG 举证图找商家退换。
 
 <p align="center">
-  <img src="./docs/assets/routing-light.png" alt="AnchorIP Studio 38 常用网站与 16 桌面软件勾选分流及热更规则库">
+  <img src="./docs/assets/pool-light.png" alt="AnchorIP Studio UI 3.5 固定 IP 池、全网 ASN 实测口碑雷达与五项纯净度体检">
 </p>
 
 </details>
 
-<details open>
-<summary><strong>4. 实时逐条走流监控 + 按量防偷跑套件 + 24h 防串号冷却锁</strong></summary>
+<details>
+<summary><strong>3. AI Agent 本地身份底座（双门禁 MCP · Per-Lease 沙盒 · 2FA 人工接管）</strong></summary>
 
-- **「我有没有走对 IP？」真机走流核验**：任意输入网站即刻确认 PAC 是否命中、远端看到的真实出口 IP 是否一致；全宽 7 列实时逐条流量追踪（显示来源进程 `chrome.exe` / `Cursor.exe` / `AdsPower.exe`、经过链路与实走固定出口）；
-- **防按量住宅流量偷跑**：单条专线支持设定每日流量上限（80% 预警、100% 自动暂停熔断），配合「耗流元凶 Top 5 揪出器」与「大文件省流排除（系统/浏览器更新直连）」；
-- **多账号 24h 防串号冷却锁 & 加密迁机**：两家店铺误触同 IP 或同 `/24` C 段时启动前自动拦截提醒并推荐空闲专线；支持 AES-256-GCM 单工作空间含 Cookie 加密导出迁移。
+- **双门禁本地 MCP 服务**：在设置中一键安装至 **Claude Code / Cursor**。默认运行在严格只读诊断模式；仅当你显式开启工作空间编排并勾选允许白名单后，AI Agent 方可租借指定隔离浏览器，且全程**零明文代理账密、API 令牌或 Webhook 暴露给模型**；
+- **Per-Lease 独立代理沙盒（`:18501+`）**：每次租借动态生成独立临时回环端口，强制校验独立域名白名单、TTL 有效期与按 **`<=16 KiB`** 数据块实时核算的 MB 流量硬预算——越界或超额毫秒掐断并自动释放，绝不波及主端口 `:18101`；
+- **2FA / 人机验证人工接管续跑**：Agent 卡在登录验证码或 2FA 时触发高亮人工接管提醒，你在隔离窗口手动过完验证点「恢复」即可无缝继续，顶栏胶囊与工作空间横幅全程实时可视；
+- **回环 CDP（`:19222+`）与零依赖 `anchor` CLI**：原生适配 Playwright / OpenClaw / browser-use / Puppeteer，终端支持项目级 `.anchor-ip.yaml` 与 `anchor run -- claude` 防漂移预检。
 
 <p align="center">
-  <img src="./docs/assets/monitor-light.png" alt="AnchorIP Studio 实时流量与逐条走流监控工作台">
+  <img src="./docs/assets/workspaces-light.png" alt="AnchorIP Studio UI 3.5 独立隔离工作空间、AI Agent 实时租借沙盒与场景一键开工">
+</p>
+
+</details>
+
+<details>
+<summary><strong>4. Fail-Closed 物理防漂移 · 实时 7 列走流 · OS 进程旁路审计 · 防偷跑</strong></summary>
+
+- **毫秒级物理防漏**：精确 IP 锁 / 跨区锁 + 休眠唤醒瞬间复检，发现出口变动 `<1ms` 在内存级同步销毁全部活跃 TCP 隧道并拒绝新连接，零降级直连；同步支持 **全局急停热键（Global Panic Hotkey）** 一键切断全部专线与 AI 租约；
+- **OS 进程旁路审计 & Deep Doctor**：实时对照操作系统 TCP 连接表审计 Chrome / Cursor / Claude / Telegram 是否绕过固定端口发生直连逃逸，一键排查终端环境变量冲突；
+- **按量住宅防偷跑三道护栏**：内置大文件更新直连排除 + 监控页 **耗流元凶 Top 5 揪出器** + 单线每日流量限额（80% 预警、100% 自动暂停熔断）与日/月流量账本。
+
+<p align="center">
+  <img src="./docs/assets/monitor-light.png" alt="AnchorIP Studio UI 3.5 实时流量监控、走流核验、OS 进程旁路审计与日/月账本">
+</p>
+
+</details>
+
+<details>
+<summary><strong>5. 隔离浏览器快照 · Chrome 127+ 离线 Cookie 桥 · 三大指纹浏览器端口池</strong></summary>
+
+- **6 大浏览器内核隔离**：一键拉起独立 **Chrome / Edge / Brave / Firefox / CloakBrowser / Camoufox**，强锁 WebRTC 非代理 UDP、禁用 QUIC、自动对齐出口城市时区语言，并配备 **24 小时同 IP / 同 `/24` 防串号冷却锁**；
+- **纯净快照回滚 & 阅后即焚临时沙盒**：账号稳登录后随手打 AES-256-GCM 纯净快照秒级回滚；临时打开陌生后台点一下「阅后即焚沙盒」，关窗自动销毁全部 Cookie；
+- **Chrome 127+ 离线 Cookie 桥 & 跨机加密迁机**：绕过 Chrome 127+ App-Bound 磁盘加密，通过本地回环 CDP 导出/导入 `Playwright storageState` / `JSON` / `Netscape` Cookie；支持 Windows ↔ macOS 加密工作空间迁机包；
+- **指纹浏览器端口池中心**：连续 `:18101+` 混合端口自动标红重复出口与标黄同 `/24` 碰撞，一键推送无密码回环端口至 **AdsPower (`:50325`) / 比特浏览器 (`:54345`)** 并支持 **MoreLogin (`:40000`)** 只读反向冲突审计与「保端口平滑换 IP」。
+
+</details>
+
+<details>
+<summary><strong>6. 统一到期 & ROI 僵尸线账本 · 场景一键开工 · 跨机加密同步 · 手机遥控</strong></summary>
+
+- **合规服务商目录 + 全网/本机口碑双轨呈现**：内置合规静态住宅 IP（静态住宅置顶、推广标识与客观体检严格分离），统一记录月费、提前 7 天到期提醒并自动标红「长期零流量仍在扣费」的 **僵尸线 ROI 浪费**；
+- **场景一键开工 / 收工**：将常用多个隔离窗口与终端编组为「早间 AI 编程开工」「跨境店铺巡检」，一键全线预检错峰拉起，收工一键静音停线；
+- **零知识跨机加密目录同步**：选定本地 OneDrive / iCloud / Dropbox 文件夹 + 口令，落盘前 AES-256-GCM 加密，Windows 与 macOS 双机无缝同步无需云账号；
+- **手机局域网遥控（`:18198`）& Wi-Fi 扫码共享**：同 Wi-Fi 扫码即可在手机远程暂停/复检专线（随时一键轮换踢出设备），或通过离线认证 SOCKS5 二维码让手机安全复用电脑固定住宅出口。
+
+<p align="center">
+  <img src="./docs/assets/providers-light.png" alt="AnchorIP Studio UI 3.5 合规静态住宅服务商目录、全网实测口碑与统一到期 ROI 账本">
 </p>
 
 </details>
 
 ---
 
-## 📊 为什么彻底净室重构为 AnchorIP Studio？
+## 🚀 快速上手（60 秒按场景跑通）
 
-| 对比维度 | 传统代理客户端 / 手动配 Clash 规则 | AnchorIP Studio（净室固定 IP 工作台） |
-| --- | --- | --- |
-| **核心引擎与体积** | 集成重型内核与虚拟网卡（80–140 MiB） | **纯 Rust 标准转发引擎（~3.5 MiB，零加密隧道内核）** |
-| **与 Clash / v2rayN 共存** | 抢占系统代理 / TUN，配置互相覆盖 | **严格只读自动识别已有本地端口，零冲突共存** |
-| **出口 IP 漂移防护** | 靠人工查 IP，商家换 IP 后账号直接裸奔 | **内存级毫秒 Fail-Closed 物理切断，0 字节泄漏** |
-| **住宅验货与退货举证** | 手动逐个开查 IP 站，维权缺凭证 | **双源五项体检 + 核心 6 站拨测 + 一键售后举证 PNG** |
-| **多账号防串号隔离** | 共用日常浏览器 Cookie 或手写启动参数 | **独立 Chrome / Camoufox + WebRTC 锁 + 24h 防串号冷却** |
-| **按量住宅防偷跑** | 系统/Chrome 更新悄悄烧光昂贵流量 | **每日限额熔断 + 耗流 Top 5 + 更新域自动省流直连** |
-| **AI 开发者与自动化** | 每次开终端手动 export 代理变量 | **回环 CDP `:9222` + `anchor` CLI 预检 + 只读 MCP** |
+1. **下载安装**：前往 [GitHub Releases](https://github.com/caseyjie-create/anchorip-studio/releases/latest) 或 [国内高速直连官网 anchor-ip.cc/download/](https://anchor-ip.cc/download/) 下载 Windows x64（`6.23 MiB`）或 macOS（Apple Silicon `10.96 MiB` / Intel `11.37 MiB`）。
+2. **接入第一条静态住宅 IP**：点击「添加专线」，粘贴任意代理格式（`socks5://...`、`http://...`、`ip:port:user:pass`）；已有 Clash / Mihomo / v2rayN 选 **常规两跳（免买跳板 VPS）**，海外网络直接选 **直连模式**，自动完成 5 项纯净度验货并开启精确 IP 锁。
+3. **按你的高频场景任选一条路线**：
+   - **路线 A（Cursor / Safari / CLI / WSL2 / Docker 全机零 PAC 分流）**：在「分流与场景」顶部开启 **`:18100` 智能分流总口**，勾选 Claude / ChatGPT 等站点，指向 `http://127.0.0.1:18100` 或终端执行 `anchor run -- claude`；
+   - **路线 B（日常浏览器按站分流）**：在 Releases 下载并加载 [Chrome / Edge MV3 扩展](./packages/browser-extension) 或 [Firefox 多容器扩展](./packages/firefox-extension)，复制连接码配对一次即自动同步全部 38 站规则；
+   - **路线 C（跨境多店 / AI Agent 自动化 / 矩阵）**：创建独立隔离浏览器（含快照与 Cookie 桥）、在设置中一键注册本地 MCP 给 Claude Code / Playwright 租借，或一键推送 `:18101+` 端口池至 AdsPower / 比特浏览器。
 
 ---
 
-## 🚀 快速上手（60 秒跑通第一条固定住宅 IP）
+## 📊 10 维度架构对比
 
-1. **下载安装**：前往 [GitHub Releases](https://github.com/caseyjie-create/anchorip-studio/releases/latest) 或 [官方网站 anchor-ip.cc/download/](https://anchor-ip.cc/download/) 下载 Windows x64（`~3.5 MiB`）或 macOS 版本。
-2. **添加一条静态住宅 IP**：点击「添加专线」，粘贴任意格式代理字符串（如 `socks5://user:pass@ip:port` 或 `ip:port:user:pass`）；已有本地代理软件（如 Clash / v2rayN）选 **常规两跳（免买跳板 VPS）**，海外网络直接选 **直连模式**，系统自动完成五项体检并落锁防漂移。
-3. **按你的习惯二选一使用**：
-   - **最轻量（日常浏览器）**：在「分流与场景」直接勾选 Claude / ChatGPT / TikTok 等常用网站，配对 [Chrome/Edge 扩展](./packages/browser-extension) 即刻生效；
-   - **强隔离（多账号 / 店铺 / AI 终端）**：一键启动独立隔离浏览器（Chrome / Camoufox）或在项目目录运行 `anchor run -- claude`；多账号矩阵可直接一键推送到 AdsPower / 比特浏览器。
+| 对比维度 | 传统通用代理客户端 / 手写 YAML | 单纯指纹浏览器 | AnchorIP Studio v1.3（净室固定 IP 工作台） |
+| --- | --- | --- | --- |
+| **核心引擎与体积** | 重型隧道内核 + 虚拟网卡（80–140 MiB） | 定制 Chromium 内核 + 云同步（200+ MiB） | **纯 Rust 标准转发引擎（6.23 MiB，零隧道内核）** |
+| **系统网络影响** | 篡改系统代理 / DNS / TUN，易互抢冲突 | 仅管指纹浏览器内，不管 IDE / 终端 | **严格只读识别本机上游，0 系统代理劫持** |
+| **单端口智能分流** | 手写复杂 YAML，更新配置即覆盖 | 不支持浏览器以外的软件/容器 | **`:18100` 单端口总口覆盖 Cursor / Safari / WSL2 / Docker** |
+| **IP 漂移物理防漏** | 无精确 IP 锁，商家换 IP 后静默裸奔 | 仅启动前看一次归属，运行中不断流 | **`<1ms` 内存 Fail-Closed 熔断 + 全局急停 + 备用池顶替** |
+| **真伪验货与口碑雷达** | 靠人工逐个开查 IP 网站 | 仅基础归属地，无双 ISP / SSE 体检 | **50 条批量预检 + 全网 ASN 雷达 + SSE 压测 + 举证 PNG** |
+| **AI Agent 身份与预算** | 无（手敲 export，无法防越界烧流量） | 收费 RPA，无按租约网络硬预算 | **双门禁 MCP + `:18501+` 独立沙盒 + 16 KiB 硬断 + 2FA 接管** |
+| **多账号隔离与 Cookie** | 共用日常浏览器 Cookie，极易串号 | 完整指纹环境（按月按席位收费） | **免费 6 内核隔离空间 + 快照回滚 + Chrome 127+ Cookie 桥** |
+| **指纹矩阵与账密安全** | 手工逐个复制粘贴明文账密 | 原始代理账密同步到第三方云端 | **零密码 `:18101+` 推送 + `/24` 防撞 + MoreLogin 反向审计** |
+| **按量防偷跑与 ROI** | 系统/Chrome 更新悄悄烧光住宅流量 | 无宿主机进程级旁路审计 | **更新直连 + 耗流 Top 5 + 每日熔断 + OS 旁路审计 + ROI 账本** |
+| **跨机同步与手机伴侣** | 明文 YAML 易误发泄密 | 仅桌面端 | **零知识加密目录同步 + 手机遥控 `:18198` + 离线 Wi-Fi 扫码** |
 
 ---
 
 ## 🌐 合规静态住宅 IP 与配套生态参考
 
-AnchorIP Studio 免费开源、不绑定任何服务商，你已有任意 HTTP / SOCKS5 静态住宅代理均可直接粘贴使用；如果正在选型，以下为通过实测适配的合规生态资源（部分链接含推广返佣，与软件内客观五项检测结果严格分离）：
+AnchorIP Studio 免费开源、100% 服务商中立，你已有任意 HTTP / SOCKS5 静态住宅代理均可直接粘贴使用；如果正在选型，以下为通过实测适配的合规生态资源（部分链接含推广返佣，推广标识与软件内客观五项检测及全网口碑结果严格分离）：
 
 | 类目 | 服务商 | 特点与参考价 | 适配场景 | 直达链接 |
 | --- | --- | --- | --- | --- |
-| **静态住宅 IP（首选）** | **IPDeep** ⭐ | `$3.20 / 月起` · 多地区独享原生静态 ISP · 支付宝/微信 | Claude / ChatGPT / TikTok / 常规两跳主力 | [前往 IPDeep ↗](https://api.anchor-ip.cc/go/ipdeep?src=gh_studio&pos=readme_zh) |
+| **静态住宅 IP（重点推荐）** | **IPDeep** ⭐ | `$3.20 / 月起` · 多地区独享原生静态 ISP · 支付宝/微信 | Claude / ChatGPT / TikTok / 常规两跳主力 | [前往 IPDeep ↗](https://api.anchor-ip.cc/go/ipdeep?src=gh_studio&pos=readme_zh) |
 | **静态住宅 IP** | **Cliproxy** | `$1.80 / IP 起` · 长效静态 ISP · 可选运营商与租期 | 高性价比多地区静态住宅池 | [前往 Cliproxy ↗](https://api.anchor-ip.cc/go/cliproxy?src=gh_studio&pos=readme_zh) |
 | **静态住宅 IP** | **MarsProxies** | `$2.99 / 单 IP` · 单 IP 起购试水 · 支付宝/PayPal | 新手买 1 个先验货测试 | [前往 MarsProxies ↗](https://api.anchor-ip.cc/go/marsproxies?src=gh_studio&pos=readme_zh) |
 | **静态住宅 IP** | **IPRoyal** | `$15 / 5 IP · 30 天` · 不限流量 SOCKS5 | 多工作空间不限流量矩阵 | [前往 IPRoyal ↗](https://api.anchor-ip.cc/go/iproyal?src=gh_studio&pos=readme_zh) |
 | **指纹浏览器** | **AdsPower** | 含免费环境 · 原生适配 AnchorIP 端口池 API 一键推送 | 跨境多店铺 / 10+ 账号防关联矩阵 | [前往 AdsPower ↗](https://api.anchor-ip.cc/go/adspower?src=gh_studio&pos=readme_zh) |
-| **跳板 VPS（可选）** | **RackNerd** | `$21.99 / 年起` · 仅白名单三跳场景按需选购 | IP 白名单型住宅代理专属固定跳板 | [前往 RackNerd ↗](https://api.anchor-ip.cc/go/racknerd?src=gh_studio&pos=readme_zh) |
+| **跳板 VPS（可选）** | **RackNerd** | `$21.99 / 年起` · 搭配内置 `russh` 零部署 SSH 三跳 | IP 白名单型住宅代理专属固定跳板 | [前往 RackNerd ↗](https://api.anchor-ip.cc/go/racknerd?src=gh_studio&pos=readme_zh) |
 | **跳板 VPS（可选）** | **搬瓦工 BandwagonHost** | `$99.99 / 年` · 多机房独立 IPv4 | 高稳定性三跳白名单中转 | [前往搬瓦工 ↗](https://api.anchor-ip.cc/go/bandwagonhost?src=gh_studio&pos=readme_zh) |
 
-> 💡 买完新 IP 不确定是不是真住宅？直接使用免费在线检测页 **[anchor-ip.cc/check/](https://anchor-ip.cc/check/)** 或软件内置「新购 IP 验货」先测再留用！
+> 💡 买完新 IP 不确定是不是真双 ISP 住宅？直接使用免费在线检测页 **[anchor-ip.cc/check/](https://anchor-ip.cc/check/)** 或软件内置「50 条批量免入库预检」先验再留！更多深度实操请阅读官网 [6 篇固定 IP 与 AI Agent 实战指南 →](https://anchor-ip.cc/guide/)
 
 ---
 
-## ❓ 常见问题（中文搜索高频解答）
+## ❓ 常见问题
 
 <details>
 <summary><strong>1. 我电脑上已经装了 Clash Verge / Mihomo / v2rayN，装 AnchorIP Studio 会冲突吗？</strong></summary>
 
-完全不会冲突。AnchorIP Studio 严格**只读检测**你电脑当前的本地代理端口（如 `7890 / 7897 / 10808`），**绝不修改系统代理、DNS、路由表或原有 Clash YAML 配置**。你日常上网继续走原来的工具，只有你勾选的网站（如 Claude、ChatGPT、TikTok）、独立隔离浏览器或指纹浏览器端口（`:18101+`）才会通过 AnchorIP Studio 叠加走到你锁死的静态住宅 IP。
+完全不会冲突。AnchorIP Studio 严格**只读检测**你电脑当前的本地代理端口（如 `7890 / 7897 / 10808`），**绝不修改系统代理、DNS、路由表或原有 Clash YAML 配置**。日常上网继续走原来的工具，只有勾选的网站、`:18100` 智能总口命中的站点、独立隔离浏览器或指纹浏览器端口（`:18101+`）才会通过 AnchorIP Studio 走你锁死的静态住宅 IP。
 
 </details>
 
 <details>
-<summary><strong>2. 用 Claude / Claude Code / ChatGPT / Cursor 怎么搭配静态住宅IP 与固定IP 分流防封号？</strong></summary>
+<summary><strong>2. 单端口 <code>:18100</code> 智能分流总口怎么让 Cursor / Safari / WSL2 / Docker 省心分流？</strong></summary>
 
-在软件中粘贴任意支持账号密码的 SOCKS5 / HTTP 静态住宅IP 代理，选择「**常规两跳（免买跳板 VPS）**」即可一键验货并开启精确固定IP 锁；接着在「分流与场景」勾选 **Claude / Anthropic**（已内置 `claude.ai`、`claude.com`、`anthropic.com`、`claudeusercontent.com` 及官方入站 IPv4 网段）与 **ChatGPT / OpenAI** 并配对 Chrome 扩展，或在终端项目目录使用 `anchor run -- claude` 自动做防漂移预检。
-
-</details>
-
-<details>
-<summary><strong>3. 怎么验证刚买的静态住宅IP 是不是真「双 ISP 原生住宅」，翻车了怎么找商家换？</strong></summary>
-
-在「固定IP 池 → 新购 IP 验货」里免入库即可一键跑**双源出口交叉比对 + 五项纯净度评分（双 ISP / 机房 / Proxy / VPN / 黑名单）+ 核心 6 站直通实测**，并支持一键生成带时间戳与 7×24 断连记录的**脱敏售后举证图（PNG）**直接发给商家换 IP 或退款。
+开启「分流与场景」顶部的 `:18100` 智能总口并把 Cursor、Safari、终端、WSL2 或 Docker 指向 `http://127.0.0.1:18100`（Docker 用 `host.docker.internal:18100`）。命中已勾选规则（如 Claude / ChatGPT / TikTok）的流量自动派发到对应静态住宅专线，普通下载与日常域名回落默认通道；若目标专线熔断暂停则严格 **Fail-Closed 拒绝降级**。详见 [`:18100` 智能总口实战指南](https://anchor-ip.cc/guide/smart-router-wsl-docker/)。
 
 </details>
 
 <details>
-<summary><strong>4. 商家悄悄轮换出口 IP 时，账号会不会直接暴露本机真实 IP？</strong></summary>
+<summary><strong>3. 把隔离浏览器通过 MCP 借给 AI Agent（Claude Code / Playwright / OpenClaw）安全吗？</strong></summary>
 
-不会。开启「精确 IP 锁定」或「跨区自动断网」后，后台定时核验加上休眠唤醒瞬间复检，一旦发现出口 IP 变动，纯 Rust 网关会在**内存级毫秒切断所有活跃隧道并拒绝新连接（Fail-Closed）**，绝不降级直连裸奔，同时可推送飞书 / 钉钉 / 企微告警。
-
-</details>
-
-<details>
-<summary><strong>5. 做跨境电商 Amazon / TikTok 多店铺或 AdsPower / 比特浏览器矩阵怎么防止串号？</strong></summary>
-
-批量粘贴整批静态住宅IP 代理自动生成 `:18101 ~ :18150` 连续本地固定IP 端口池，软件会自动**标红重复出口、标黄同 `/24` C 段碰撞**，并支持一键推送到 **AdsPower (`:50325`) / 比特浏览器 (`:54345`)**；单机轻度多号也可直接用内置独立隔离浏览器（Chrome / Camoufox）+ **24 小时同 IP / 同 `/24` 防串号冷却锁**。
+安全可控。本地 MCP 默认纯只读，仅对你显式勾选白名单的特定隔离空间开放编排；每次租借动态分配独立 `:18501+` 沙盒端口、独立域名白名单与按 `<=16 KiB` 实时核算的 MB 流量硬预算（到点秒断且绝不干扰主端口 `:18101`），且**永不向模型返回任何代理账密或 API 令牌**。详见 [AI Agent 固定 IP 沙盒指南](https://anchor-ip.cc/guide/ai-agent-mcp-fixed-ip/)。
 
 </details>
 
 <details>
-<summary><strong>6. 按量计费的静态住宅IP 流量很贵，怎么防止系统或浏览器后台更新偷跑流量？</strong></summary>
+<summary><strong>4. 「全网 ASN 实测口碑雷达」会上传我的公网 IP、代理密码或访问记录吗？</strong></summary>
 
-AnchorIP Studio 内置三道省流护栏：① 默认开启**大文件省流排除**（自动将 Windows / Chrome / Steam 等静默更新域直连不走住宅 IP）；② 监控页提供**耗流元凶 Top 5 揪出器**一键排除；③ 单条专线支持设置**每日流量上限（80% 预警、100% 自动暂停熔断）**。
+绝对不会。匿名口碑雷达仅在用户允许下上报脱敏聚合后的 ASN 编号、客观 A 级率与平台通过率，并实施严格的 **`k >= 3` k-匿名门槛**，绝不上传完整公网 IP、用户名、密码、Webhook 或访问历史，且可在设置中随时关闭。
+
+</details>
+
+<details>
+<summary><strong>5. Chrome 127+ 启用了 App-Bound 加密后，怎么安全导出 Cookie 给 Playwright 脚本？</strong></summary>
+
+AnchorIP Studio v1.3 内置「离线 Cookie 桥接」：通过纯本机回环 CDP 安全读取/写入独立隔离浏览器的登录态，直接导出标准 `Playwright storageState.json`、通用 JSON 或 Netscape 格式，全程离线零云端中转。
+
+</details>
+
+<details>
+<summary><strong>6. 商家悄悄轮换出口 IP 或按量流量被系统更新偷跑怎么办？</strong></summary>
+
+开启精确 IP 锁后，后台定时核验叠加休眠唤醒复检，漂移 `<1ms` 内存切断并支持从零端口备用池保端口一键顶替；同时内置大文件更新直连排除、耗流 Top 5 揪出器、每日流量限额熔断与 OS 进程旁路审计，彻底杜绝裸奔与账单暴涨。
 
 </details>
 
 ---
 
-## 🛠️ 开发者源码构建与生态套件
+## 🛠️ Monorepo 架构与源码构建
 
-本仓库包含完整桌面端源码及 3 个零依赖配套套件：
+本仓库包含纯 Rust 核心网关、Tauri 2 桌面工作台及 4 套官方零依赖伴侣套件：
 
-- `crates/anchor-gateway` — 纯 Rust 单端口双协议本地链式代理、`:18100` TLS SNI 智能总口、Per-Lease 流量预算沙盒与 Fail-Closed 引擎
-- `src-tauri/` & `src/` — Tauri 2 + React 19 UI 3.5 桌面工作台（含内置 `russh` 零装软件 SSH 三跳、离线 CDP Cookie 桥接、粘性淘金、ASN 口碑雷达与 `:18198` 手机遥控台）
-- `packages/browser-extension` — Chrome / Edge MV3 自动同步扩展（支持 15 分钟临时试走、子域名防漏嗅探与规则归因）
-- `packages/firefox-extension` — Firefox Multi-Account Containers 容器级固定 IP 分流扩展
-- `packages/anchorip-cli` — `anchor run / check / status / doctor --deep / pair` 零依赖开发者 CLI
-- `packages/anchorip-studio-mcp` — Claude Code / Cursor 本地 MCP 服务（默认只读 + 显式双门禁 AI Agent 浏览器租借编排）
+| 目录 | 说明 |
+| --- | --- |
+| [`crates/anchor-gateway`](./crates/anchor-gateway) | 纯 Rust 单端口双协议链式代理、`:18100` TLS SNI 智能总口、Per-Lease `:18501+` 流量硬断沙盒与 Fail-Closed 引擎 |
+| [`src-tauri/`](./src-tauri) & [`src/`](./src) | Tauri 2 + React 19 UI 3.5 工作台（内置 `russh` 零部署 SSH 三跳、离线 CDP Cookie 桥、粘性淘金、ASN 雷达与 `:18198` 手机遥控台） |
+| [`packages/browser-extension`](./packages/browser-extension) | Chrome / Edge MV3 自动同步扩展（38 站预设 + 15 分钟临时改道 + 子域名规则归因） |
+| [`packages/firefox-extension`](./packages/firefox-extension) | Firefox Multi-Account Containers 容器级固定住宅 IP 分流扩展 |
+| [`packages/anchorip-cli`](./packages/anchorip-cli) | 零依赖 `anchor` CLI（`anchor run / check / status / doctor --deep / pair`） |
+| [`packages/anchorip-studio-mcp`](./packages/anchorip-studio-mcp) | Claude Code / Cursor 双门禁本地 MCP 服务（默认只读 + 白名单 AI Agent 工作空间租借编排） |
 
 ```powershell
-# 本地安装与构建
+# 本地开发校验与构建
 pnpm install
 pnpm build
 cargo test --workspace
+node --test packages/anchorip-studio-mcp/test/mcp.test.mjs
 ```
 
 ---
 
-## 🛡️ 隐私与许可承诺
+## 🛡️ 核心安全与合规红线
 
-- **零敏感凭据上传**：代理账密、API 令牌、Webhook 地址、访问记录与完整公网 IP 全部留在本地（Windows DPAPI / AES-256-GCM 加密落盘），详见 [PRIVACY.md](./PRIVACY.md)。
-- **开源许可**：本项目基于 [PolyForm Noncommercial License 1.0.0](./LICENSE) 开源（个人学习、自用与非商业研究完全免费）；商标与商业分发规范见 [TRADEMARK.md](./TRADEMARK.md)。
+- **零加密隧道内核**：仅实现标准 RFC 1928 SOCKS5 与 RFC 9110 HTTP CONNECT 本地链式转发，严禁引入任何加密隧道协议或 TUN 虚拟网卡驱动。
+- **零系统代理劫持**：对 Windows 注册表与 macOS `scutil` 严格只读，绝不篡改系统代理、DNS 或路由表。
+- **零敏感凭据上传**：代理账密、API 令牌、Webhook、访问记录与完整公网 IP 100% 本机加密落盘（Windows DPAPI / AES-256-GCM），详见 [PRIVACY.md](./PRIVACY.md)。
+- **开源许可**：基于 [PolyForm Noncommercial License 1.0.0](./LICENSE) 开源（个人学习、自用与非商业研究完全免费）；商标与商业分发规范见 [TRADEMARK.md](./TRADEMARK.md)。
 
 <div align="center">
 
-如果 AnchorIP Studio 帮你省下了排查 IP 漂移和配环境的麻烦，欢迎右上角点一颗 ⭐ **Star** 支持持续迭代！
+如果 AnchorIP Studio 帮你省下了排查 IP 漂移、调配 AI Agent 沙盒和防多店关联的麻烦，欢迎右上角点一颗 ⭐ **Star** 支持持续迭代！
 
 </div>
