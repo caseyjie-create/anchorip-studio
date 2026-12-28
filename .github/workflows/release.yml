@@ -54,8 +54,8 @@ jobs:
             args: '--bundles nsis'
           - label: macOS (Apple Silicon + Intel)
             os: macos-latest
-            args: '--target aarch64-apple-darwin --bundles dmg'
-            extra_args: '--target x86_64-apple-darwin --bundles dmg'
+            args: '--target aarch64-apple-darwin --bundles app,dmg'
+            extra_args: '--target x86_64-apple-darwin --bundles app,dmg'
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -105,6 +105,17 @@ jobs:
           MATRIX_OS: ${{ matrix.os }}
           EXTRA_ARGS: ${{ matrix.extra_args }}
         run: |
+          # Unset blank secret env vars so Tauri bundler never treats Ok("") as a configured
+          # Apple certificate or notarization credential (prevents `failed to import keychain certificate Ok("")`).
+          [ -n "${APPLE_CERTIFICATE:-}" ] || unset APPLE_CERTIFICATE
+          [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ] || unset APPLE_CERTIFICATE_PASSWORD
+          [ -n "${APPLE_SIGNING_IDENTITY:-}" ] || unset APPLE_SIGNING_IDENTITY
+          [ -n "${APPLE_API_KEY:-}" ] || unset APPLE_API_KEY
+          [ -n "${APPLE_API_KEY_PATH:-}" ] || unset APPLE_API_KEY_PATH
+          [ -n "${APPLE_API_ISSUER:-}" ] || unset APPLE_API_ISSUER
+          [ -n "${APPLE_ID:-}" ] || unset APPLE_ID
+          [ -n "${APPLE_PASSWORD:-}" ] || unset APPLE_PASSWORD
+          [ -n "${APPLE_TEAM_ID:-}" ] || unset APPLE_TEAM_ID
           if [ "$MATRIX_OS" = "macos-latest" ] && [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
             # Always perform consistent bundle-level ad-hoc signing BEFORE wrapping .app into .dmg
             # so Apple Silicon / Sequoia never sees a missing or mismatched _CodeSignature.
