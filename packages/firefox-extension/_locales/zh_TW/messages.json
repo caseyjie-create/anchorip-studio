@@ -1,0 +1,14 @@
+{
+  "extName": {
+    "message": "AnchorIP Studio 火狐多容器路由",
+    "description": "Extension name in Traditional Chinese"
+  },
+  "extDesc": {
+    "message": "為每個 Firefox 多帳戶容器獨立綁定 AnchorIP Studio 固定住宅 IP 本地連接埠，強制 proxyDNS 防洩漏並支援 Fail-Closed 物理熔斷。",
+    "description": "Extension description in Traditional Chinese"
+  },
+  "extActionTitle": {
+    "message": "AnchorIP Studio 火狐多容器路由",
+    "description": "Toolbar button tooltip"
+  }
+}

@@ -1,28 +1,52 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>AnchorIP Firefox 容器多 IP 路由</title>
-  <style>
-    body { width: 340px; margin: 0; padding: 12px; font-family: system-ui, sans-serif; font-size: 13px; background: #0d1117; color: #e6edf3; }
-    .card { border: 1px solid #30363d; border-radius: 8px; padding: 10px; margin-bottom: 10px; background: #161b22; }
-    .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }
-    input, select { background: #0d1117; color: #e6edf3; border: 1px solid #30363d; border-radius: 6px; padding: 5px 8px; font-size: 12px; }
-    button { background: #238636; color: #fff; border: none; border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer; font-weight: 600; }
-    .muted { color: #8b949e; font-size: 11.5px; }
-  </style>
+  <title>AnchorIP Studio Container Router</title>
+  <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
-  <div class="card">
-    <strong>⚓ AnchorIP Firefox 容器分流</strong>
-    <div class="muted" style="margin-top:3px">每个 Firefox 容器独立绑定 127.0.0.1:18101+ 固定住宅 IP（强制 proxyDNS 防 DNS 泄漏）。</div>
-    <div class="row">
-      <input id="pair-input" type="password" autocomplete="off" style="flex:1" placeholder="18199:ast_..." />
-      <button id="pair-save">配对</button>
+  <header class="hdr">
+    <div class="brand">
+      <img class="brand-icon" src="icons/icon32.png" alt="AnchorIP Studio" width="28" height="28" />
+      <div>
+        <strong>AnchorIP Studio</strong>
+        <small id="sub-title">Firefox Multi-Account Container Router</small>
+      </div>
     </div>
-    <div id="status" class="muted" style="margin-top:6px">未连接</div>
-  </div>
-  <div id="containers"></div>
+    <span id="conn-pill" class="pill">Unpaired</span>
+  </header>
+
+  <section class="card">
+    <strong id="pair-title" class="onboard-title">Connect Local AnchorIP Studio (127.0.0.1)</strong>
+    <p id="pair-desc" class="desc">
+      Bind each Firefox Container tab group to a dedicated static residential IP port (127.0.0.1:18101+) with forced proxyDNS and Fail-Closed protection. Zero cloud telemetry.
+    </p>
+    <ol id="onboard-steps" class="steps">
+      <li id="step-1">Launch free open-source AnchorIP Studio (v1.3+)</li>
+      <li id="step-2">Copy pairing code (18199:ast_...) from Settings → Browser Extension</li>
+      <li id="step-3">Paste below to sync your fixed-IP ports locally</li>
+    </ol>
+    <div class="row">
+      <input id="pair-input" class="flex-1" type="password" autocomplete="off" placeholder="18199:ast_..." />
+      <button id="pair-save" class="primary">Pair</button>
+    </div>
+    <div id="onboard-actions" class="row mt-6">
+      <button id="retry-btn" class="flex-1 hidden">Retry Local Sync</button>
+      <button id="download-btn" class="ghost flex-1">Download Desktop App ↗</button>
+    </div>
+    <div id="status" class="status">Not paired yet.</div>
+  </section>
+
+  <section id="containers"></section>
+
+  <footer class="foot">
+    <span id="foot-note">proxyDNS forced · Fail-Closed :9</span>
+    <div class="gap-8">
+      <button id="privacy-btn" class="link">Privacy</button>
+      <button id="reset-btn" class="link">Re-pair</button>
+    </div>
+  </footer>
   <script src="popup.js"></script>
 </body>
 </html>

@@ -1,0 +1,14 @@
+{
+  "extName": {
+    "message": "AnchorIP Studio Container Router",
+    "description": "Extension name in English"
+  },
+  "extDesc": {
+    "message": "Route each Firefox Multi-Account Container through an isolated AnchorIP Studio fixed IP port with forced proxyDNS & Fail-Closed protection.",
+    "description": "Extension description in English"
+  },
+  "extActionTitle": {
+    "message": "AnchorIP Studio Container Router",
+    "description": "Toolbar button tooltip"
+  }
+}
