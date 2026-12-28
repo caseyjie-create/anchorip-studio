@@ -1,6 +1,6 @@
 {
   "name": "anchorip-cli",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "private": true,
   "type": "module",
   "description": "Zero-dependency Fail-Closed CLI wrapper for AnchorIP Studio (anchor run / check / status / pair)",

@@ -118,7 +118,7 @@ import type {
 
 type NavTab = 'dashboard' | 'monitor' | 'workspaces' | 'pool' | 'providers' | 'settings'
 
-const FALLBACK_APP_VERSION = '1.3.0'
+const FALLBACK_APP_VERSION = '1.3.1'
 const UPDATE_SKIP_STORAGE_KEY = 'anchorip_skipped_release_ver'
 const UPDATE_SNOOZE_STORAGE_KEY = 'anchorip_snoozed_release_until'
 

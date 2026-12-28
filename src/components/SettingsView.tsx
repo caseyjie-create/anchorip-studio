@@ -99,7 +99,7 @@ export function SettingsView({
   masked = false,
   bi,
   busy,
-  appVersion = '1.3.0',
+  appVersion = '1.3.1',
   latestRelease,
   hasUpdate = false,
   focusSection = null,
