@@ -50,12 +50,10 @@ jobs:
           - label: Windows x64 (NSIS)
             os: windows-latest
             args: '--bundles nsis'
-          - label: macOS Apple Silicon (aarch64)
+          - label: macOS (Apple Silicon + Intel)
             os: macos-latest
             args: '--target aarch64-apple-darwin --bundles dmg'
-          - label: macOS Intel (x86_64)
-            os: macos-latest
-            args: '--target x86_64-apple-darwin --bundles dmg'
+            extra_args: '--target x86_64-apple-darwin --bundles dmg'
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -87,11 +85,17 @@ jobs:
             exit 1
           fi
       - name: Build Tauri Release Bundle
+        shell: bash
         env:
           # Official release attestation & Ed25519 catalog verification keys (set in GitHub Repo Secrets)
           ANCHORIP_CATALOG_PUBKEY_HEX: ${{ secrets.ANCHORIP_CATALOG_PUBKEY_HEX }}
           ANCHORIP_OFFICIAL_BUILD_KEY: ${{ secrets.ANCHORIP_OFFICIAL_BUILD_KEY }}
-        run: pnpm exec tauri build ${{ matrix.args }}
+          EXTRA_ARGS: ${{ matrix.extra_args }}
+        run: |
+          pnpm exec tauri build ${{ matrix.args }}
+          if [ -n "$EXTRA_ARGS" ]; then
+            pnpm exec tauri build $EXTRA_ARGS
+          fi
       - name: Collect Release Artifacts & SHA-256
         shell: bash
         env:
