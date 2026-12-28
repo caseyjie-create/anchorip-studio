@@ -51,6 +51,7 @@ export function OnboardingGuide({
   onLaunchWorkspace,
   onBatchUpsertPacRules,
   onBatchDeletePacRules,
+  onToggleLaunchAtLogin,
   onCopyText,
   onGoProviders,
   onGoRoutingSites,
@@ -70,6 +71,7 @@ export function OnboardingGuide({
   onLaunchWorkspace: (id: string) => void
   onBatchUpsertPacRules: (domains: string[], lineId: string, note?: string) => Promise<void>
   onBatchDeletePacRules: (domains: string[], label?: string) => Promise<void>
+  onToggleLaunchAtLogin?: (enabled: boolean) => Promise<void>
   onCopyText: (text: string, label: string) => void
   onGoProviders: () => void
   onGoRoutingSites: () => void
@@ -92,6 +94,7 @@ export function OnboardingGuide({
   const [chainMode, setChainMode] = useState<ChainMode>(() => recommendChainMode(upstreamOk, null))
   const [chainTouched, setChainTouched] = useState(false)
   const [autoLock, setAutoLock] = useState(true)
+  const [enableAutostartOnSave, setEnableAutostartOnSave] = useState(true)
   const [jumpProto, setJumpProto] = useState<ProxyProtocol>('socks5')
   const [jumpHost, setJumpHost] = useState('')
   const [jumpPort, setJumpPort] = useState('1080')
@@ -265,6 +268,13 @@ export function OnboardingGuide({
       const rep = res.report
       if (rep?.ok && !rep.lockTriggered && !rep.rotationDetected) {
         setStep2Issue(null)
+        if (enableAutostartOnSave && !config.launchAtLogin && onToggleLaunchAtLogin) {
+          try {
+            await onToggleLaunchAtLogin(true)
+          } catch {
+            // Never block onboarding completion if OS autostart registration is declined
+          }
+        }
         setStep(3)
       } else {
         setStep2Issue(
@@ -598,6 +608,21 @@ export function OnboardingGuide({
                 <input type="checkbox" checked={autoLock} onChange={(e) => setAutoLock(e.target.checked)} />
                 <strong>{bi('添加后立即检测真伪，并自动开启「IP 变动断网保护」', 'Verify immediately & auto-enable IP Drift Kill-Switch')}</strong>
               </label>
+              {!config.launchAtLogin && onToggleLaunchAtLogin && (
+                <label style={{ display: 'flex', alignItems: 'center', gap: 7, cursor: 'pointer', fontSize: 12 }}>
+                  <input
+                    type="checkbox"
+                    checked={enableAutostartOnSave}
+                    onChange={(e) => setEnableAutostartOnSave(e.target.checked)}
+                  />
+                  <span className="muted">
+                    {bi(
+                      '同时开启「开机自动守护」（重启电脑后自动拉起固定 IP 端口，可随时在设置中关闭）',
+                      'Also enable Launch at Login (auto-restores fixed-IP ports after reboot; toggle anytime in Settings)',
+                    )}
+                  </span>
+                </label>
+              )}
               <button
                 type="button"
                 className="btn btn-sm"
@@ -952,6 +977,37 @@ export function OnboardingGuide({
                   <ArrowRight size={13} color="var(--accent)" />
                 </button>
               ))}
+            </div>
+          )}
+
+          {onToggleLaunchAtLogin && (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                flexWrap: 'wrap',
+                padding: '7px 10px',
+                borderRadius: 8,
+                background: 'var(--surface-subtle)',
+                border: '1px solid var(--border)',
+                fontSize: 12,
+              }}
+            >
+              <label style={{ display: 'flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  disabled={busy !== null}
+                  checked={Boolean(config.launchAtLogin)}
+                  onChange={(e) => void onToggleLaunchAtLogin(e.target.checked)}
+                />
+                <span>
+                  {config.launchAtLogin
+                    ? bi('已开启开机自动守护（重启电脑后固定 IP 端口池自动恢复）', 'Launch at login enabled (fixed-IP pool restores automatically after reboot)')
+                    : bi('推荐勾选：开启开机自动守护（重启电脑后免手动启动，直接走固定 IP）', 'Recommended: Enable Launch at Login (auto-starts fixed-IP pool after reboot)')}
+                </span>
+              </label>
             </div>
           )}
 

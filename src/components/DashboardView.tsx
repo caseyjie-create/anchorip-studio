@@ -77,6 +77,7 @@ export function DashboardView({
   onLaunchWorkspace,
   onBatchUpsertPacRules,
   onBatchDeletePacRules,
+  onToggleLaunchAtLogin,
   onCopyText,
   onConfirmSwap,
   onClearEvents,
@@ -105,6 +106,7 @@ export function DashboardView({
   onLaunchWorkspace: (id: string) => void
   onBatchUpsertPacRules: (domains: string[], lineId: string, note?: string) => Promise<void>
   onBatchDeletePacRules: (domains: string[], label?: string) => Promise<void>
+  onToggleLaunchAtLogin?: (enabled: boolean) => Promise<void>
   onCopyText: (text: string, label: string) => void
   onConfirmSwap: (lineId: string) => void
   onClearEvents: () => void
@@ -307,6 +309,7 @@ export function DashboardView({
           onLaunchWorkspace={onLaunchWorkspace}
           onBatchUpsertPacRules={onBatchUpsertPacRules}
           onBatchDeletePacRules={onBatchDeletePacRules}
+          onToggleLaunchAtLogin={onToggleLaunchAtLogin}
           onCopyText={onCopyText}
           onGoProviders={onGoProviders}
           onGoRoutingSites={onGoRoutingSites}

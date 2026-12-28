@@ -178,7 +178,9 @@ flowchart LR
 
 ## 🚀 快速上手（60 秒按场景跑通）
 
-1. **下载安装**：前往 [GitHub Releases](https://github.com/caseyjie-create/anchorip-studio/releases/latest) 或 [国内高速直连官网 anchor-ip.cc/download/](https://anchor-ip.cc/download/) 下载 Windows x64（`6.23 MiB`）或 macOS（Apple Silicon `10.96 MiB` / Intel `11.37 MiB`）。
+1. **下载安装**：
+   - **Windows x64**：前往 [国内高速直连官网 anchor-ip.cc/download/](https://anchor-ip.cc/download/) 或 [GitHub Releases](https://github.com/caseyjie-create/anchorip-studio/releases/latest) 下载 NSIS 安装包（内置 WebView2 官方引导，无需管理员权限）。
+   - **macOS（Apple Silicon M1–M4 / Intel）**：推荐用 Homebrew 一行丝滑安装（自动清理隔离属性、免 Gatekeeper 报错）：`brew install --cask caseyjie-create/tap/anchorip-studio`；也可直接下载 `.dmg`，如 macOS 15 Sequoia 提示「已损坏」，拖入「应用程序」后执行一次 `xattr -cr "/Applications/AnchorIP Studio.app"` 即可正常打开。
 2. **接入第一条静态住宅 IP**：点击「添加专线」，粘贴任意代理格式（`socks5://...`、`http://...`、`ip:port:user:pass`）；已有 Clash / Mihomo / v2rayN 选 **常规两跳（免买跳板 VPS）**，海外网络直接选 **直连模式**，自动完成 5 项纯净度验货并开启精确 IP 锁。
 3. **按你的高频场景任选一条路线**：
    - **路线 A（Cursor / Safari / CLI / WSL2 / Docker 全机零 PAC 分流）**：在「分流与场景」顶部开启 **`:18100` 智能分流总口**，勾选 Claude / ChatGPT 等站点，指向 `http://127.0.0.1:18100` 或终端执行 `anchor run -- claude`；

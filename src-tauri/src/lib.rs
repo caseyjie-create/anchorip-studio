@@ -9060,8 +9060,8 @@ pub fn run() {
                 let _ = w.hide();
             }
 
-            // Ensure OS autostart entry matches default/saved `launch_at_login = true` on official builds
-            // without touching developer PC registry during `cargo test` or `tauri dev`.
+            // Only sync OS autostart entry when the user has explicitly opted into `launch_at_login`
+            // (defaults to `false` on fresh installs so unsigned first launch never touches HKCU\Run).
             #[cfg(not(debug_assertions))]
             {
                 let (login_on, min_on) = {

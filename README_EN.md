@@ -177,7 +177,9 @@ flowchart LR
 
 ## 🚀 Quick Start (60 Seconds)
 
-1. **Install**: Download the **6.23 MiB** Windows x64 installer or macOS `.dmg` (`10.96 MiB` Apple Silicon / `11.37 MiB` Intel) from [GitHub Releases](https://github.com/caseyjie-create/anchorip-studio/releases/latest) or [anchor-ip.cc/en/download/](https://anchor-ip.cc/en/download/).
+1. **Install**:
+   - **Windows x64**: Download the lightweight NSIS installer (with embedded WebView2 bootstrapper, no admin required) from [anchor-ip.cc/en/download/](https://anchor-ip.cc/en/download/) or [GitHub Releases](https://github.com/caseyjie-create/anchorip-studio/releases/latest).
+   - **macOS (Apple Silicon M1–M4 / Intel)**: Install cleanly via Homebrew (auto-strips quarantine for a zero-prompt first launch): `brew install --cask caseyjie-create/tap/anchorip-studio`, or download the `.dmg` directly (if macOS Sequoia flags an ad-hoc build as damaged, run once: `xattr -cr "/Applications/AnchorIP Studio.app"`).
 2. **Add a Static Residential IP**: Paste any proxy string (`socks5://...`, `http://...`, `ip:port:user:pass`) → pick **2-Hop via Local Proxy** (no VPS needed) or **Direct Mode** → automatic 5-point verification & Exact IP Lock.
 3. **Pick Your Workflow**:
    - **Track A (IDE / Safari / CLI / WSL2 / Docker)**: Enable the **`:18100` Smart Router**, tick Claude / ChatGPT / Stripe, and point your tools to `http://127.0.0.1:18100` (or run `anchor run -- claude`);

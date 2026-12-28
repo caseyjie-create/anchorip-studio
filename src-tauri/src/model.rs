@@ -491,7 +491,9 @@ pub struct StudioConfig {
     pub sentinel_interval_secs: u64,
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
-    #[serde(default = "default_true")]
+    /// Opt-in OS launch-at-login (defaults to OFF on fresh installs so unsigned first launch never
+    /// writes `HKCU\...\Run` before user consent, preventing domestic AV false positives).
+    #[serde(default)]
     pub launch_at_login: bool,
     #[serde(default)]
     pub start_minimized: bool,
@@ -555,7 +557,7 @@ impl Default for StudioConfig {
             guard_interval_secs: default_guard_interval(),
             sentinel_interval_secs: default_sentinel_interval(),
             minimize_to_tray: true,
-            launch_at_login: true,
+            launch_at_login: false,
             start_minimized: false,
             reprobe_on_wake: true,
             telemetry_enabled: true,
@@ -866,5 +868,9 @@ mod tests {
         assert!(cfg.panic_hotkey.is_none());
         assert!(line.billing_cycle_limit_gb.is_none());
         assert!(line.pause_on_cycle_limit);
+        // Existing v1.1–v1.3.1 users who had `"launchAtLogin": true` keep it enabled on upgrade,
+        // while fresh installs default to `false` to avoid unsigned first-boot registry writes.
+        assert!(cfg.launch_at_login);
+        assert!(!StudioConfig::default().launch_at_login);
     }
 }

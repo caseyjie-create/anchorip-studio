@@ -35,9 +35,11 @@ jobs:
       - run: node --check packages/firefox-extension/popup.js
       - run: node --check packages/firefox-extension/background.js
       - run: node --check scripts/audit-routing-presets.mjs
+      - run: node --check scripts/generate-homebrew-cask.mjs
       - run: node --test packages/anchorip-studio-mcp/test/mcp.test.mjs
       - run: node --test packages/anchorip-cli/test/cli.test.mjs
       - run: node --test scripts/audit-routing-presets.test.mjs
+      - run: node --test scripts/generate-homebrew-cask.test.mjs
 
   build:
     name: Build ${{ matrix.label }}
@@ -90,12 +92,58 @@ jobs:
           # Official release attestation & Ed25519 catalog verification keys (set in GitHub Repo Secrets)
           ANCHORIP_CATALOG_PUBKEY_HEX: ${{ secrets.ANCHORIP_CATALOG_PUBKEY_HEX }}
           ANCHORIP_OFFICIAL_BUILD_KEY: ${{ secrets.ANCHORIP_OFFICIAL_BUILD_KEY }}
+          # Optional Apple Developer signing & notarization secrets (automatically falls back to full bundle ad-hoc `-` when unset)
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_PATH: ${{ secrets.APPLE_API_KEY_PATH }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          MATRIX_OS: ${{ matrix.os }}
           EXTRA_ARGS: ${{ matrix.extra_args }}
         run: |
+          if [ "$MATRIX_OS" = "macos-latest" ] && [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            # Always perform consistent bundle-level ad-hoc signing BEFORE wrapping .app into .dmg
+            # so Apple Silicon / Sequoia never sees a missing or mismatched _CodeSignature.
+            export APPLE_SIGNING_IDENTITY="-"
+            echo "macOS: APPLE_SIGNING_IDENTITY secret unset; using bundle-level ad-hoc signing (-)."
+          fi
           pnpm exec tauri build ${{ matrix.args }}
           if [ -n "$EXTRA_ARGS" ]; then
             pnpm exec tauri build $EXTRA_ARGS
           fi
+      - name: Verify macOS App & DMG Bundle Signatures
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="$(node -p "require('./package.json').version")"
+          for pair in "aarch64-apple-darwin:arm64" "x86_64-apple-darwin:x86_64"; do
+            TARGET="${pair%%:*}"
+            ARCH="${pair##*:}"
+            APP_PATH="target/${TARGET}/release/bundle/macos/AnchorIP Studio.app"
+            DMG_PATH="$(ls target/${TARGET}/release/bundle/dmg/*.dmg | head -n 1)"
+            echo "=== Verifying ${TARGET} (${ARCH}) ==="
+            test -d "$APP_PATH"
+            test -f "$DMG_PATH"
+            /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Contents/Info.plist" | grep -qx "$VER"
+            /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_PATH/Contents/Info.plist" | grep -qx "cc.anchorip.studio"
+            test -f "$APP_PATH/Contents/Resources/icon.icns"
+            lipo -info "$APP_PATH/Contents/MacOS/anchorip-studio" | grep -q "$ARCH"
+            codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+            hdiutil verify "$DMG_PATH"
+            MOUNT_DIR="$(mktemp -d)"
+            hdiutil attach "$DMG_PATH" -nobrowse -readonly -mountpoint "$MOUNT_DIR"
+            trap 'hdiutil detach "$MOUNT_DIR" -force >/dev/null 2>&1 || true; rm -rf "$MOUNT_DIR"' EXIT
+            test -d "$MOUNT_DIR/AnchorIP Studio.app"
+            codesign --verify --deep --strict "$MOUNT_DIR/AnchorIP Studio.app"
+            hdiutil detach "$MOUNT_DIR"
+            rm -rf "$MOUNT_DIR"
+            trap - EXIT
+          done
       - name: Collect Release Artifacts & SHA-256
         shell: bash
         env:
@@ -131,13 +179,68 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - uses: actions/download-artifact@v4
         with:
           path: all-artifacts
           merge-multiple: true
+      - name: Generate Homebrew Cask Formula
+        shell: bash
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          VER="$(node -p "require('./package.json').version")"
+          ARM_SHA_FILE="all-artifacts/AnchorIP-Studio_${VER}_aarch64.dmg.sha256"
+          INTEL_SHA_FILE="all-artifacts/AnchorIP-Studio_${VER}_x64.dmg.sha256"
+          if [ -f "$ARM_SHA_FILE" ] && [ -f "$INTEL_SHA_FILE" ]; then
+            EXTRA_FLAG=""
+            if [ -n "${APPLE_SIGNING_IDENTITY:-}" ] && [ "${APPLE_SIGNING_IDENTITY}" != "-" ]; then
+              EXTRA_FLAG="--notarized"
+            fi
+            node scripts/generate-homebrew-cask.mjs \
+              --version "$VER" \
+              --arm-sha256-file "$ARM_SHA_FILE" \
+              --intel-sha256-file "$INTEL_SHA_FILE" \
+              --out "all-artifacts/anchorip-studio.rb" \
+              $EXTRA_FLAG
+          else
+            echo "::warning::macOS SHA-256 files missing; skipped Homebrew Cask generation."
+          fi
       - name: Publish Release
         uses: softprops/action-gh-release@v2
         with:
           draft: false
           generate_release_notes: true
           files: all-artifacts/*
+      - name: Sync Homebrew Tap (Optional)
+        shell: bash
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_TOKEN secret not set; skipping automatic Homebrew Tap push."
+            exit 0
+          fi
+          if [ ! -f "all-artifacts/anchorip-studio.rb" ]; then
+            echo "No generated anchorip-studio.rb; skipping tap sync."
+            exit 0
+          fi
+          VER="$(node -p "require('./package.json').version")"
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/caseyjie-create/homebrew-tap.git" tap-repo
+          mkdir -p tap-repo/Casks
+          cp all-artifacts/anchorip-studio.rb tap-repo/Casks/anchorip-studio.rb
+          cd tap-repo
+          git config user.name "anchorip-release-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/anchorip-studio.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew tap already up to date for v${VER}."
+          else
+            git commit -m "chore(cask): bump anchorip-studio to v${VER}"
+            git push origin HEAD
+          fi

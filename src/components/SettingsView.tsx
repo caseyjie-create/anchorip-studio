@@ -99,7 +99,7 @@ export function SettingsView({
   masked = false,
   bi,
   busy,
-  appVersion = '1.3.1',
+  appVersion = '1.3.2',
   latestRelease,
   hasUpdate = false,
   focusSection = null,
@@ -172,7 +172,7 @@ export function SettingsView({
   const [guardMinutes, setGuardMinutes] = useState(String(Math.round(config.guardIntervalSecs / 60)))
   const [sentinelSecs, setSentinelSecs] = useState(String(config.sentinelIntervalSecs ?? 30))
   const [minimizeToTray, setMinimizeToTray] = useState(config.minimizeToTray ?? true)
-  const [launchAtLogin, setLaunchAtLogin] = useState(config.launchAtLogin ?? true)
+  const [launchAtLogin, setLaunchAtLogin] = useState(config.launchAtLogin ?? false)
   const [startMinimized, setStartMinimized] = useState(config.startMinimized ?? false)
   const [reprobeOnWake, setReprobeOnWake] = useState(config.reprobeOnWake ?? true)
   const [bypassHeavyDomains, setBypassHeavyDomains] = useState(config.bypassHeavyDomains ?? true)
@@ -245,7 +245,7 @@ export function SettingsView({
     setGuardMinutes(String(Math.round(cfg.guardIntervalSecs / 60)))
     setSentinelSecs(String(cfg.sentinelIntervalSecs ?? 30))
     setMinimizeToTray(cfg.minimizeToTray ?? true)
-    setLaunchAtLogin(cfg.launchAtLogin ?? true)
+    setLaunchAtLogin(cfg.launchAtLogin ?? false)
     setStartMinimized(cfg.startMinimized ?? false)
     setReprobeOnWake(cfg.reprobeOnWake ?? true)
     setBypassHeavyDomains(cfg.bypassHeavyDomains ?? true)
@@ -377,7 +377,7 @@ export function SettingsView({
       guardMinutes !== String(Math.round(config.guardIntervalSecs / 60)) ||
       sentinelSecs !== String(config.sentinelIntervalSecs ?? 30) ||
       minimizeToTray !== (config.minimizeToTray ?? true) ||
-      launchAtLogin !== (config.launchAtLogin ?? true) ||
+      launchAtLogin !== (config.launchAtLogin ?? false) ||
       startMinimized !== (config.startMinimized ?? false) ||
       reprobeOnWake !== (config.reprobeOnWake ?? true) ||
       bypassHeavyDomains !== (config.bypassHeavyDomains ?? true) ||

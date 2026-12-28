@@ -3,9 +3,9 @@ import fs from 'node:fs'
 const PKG_VERSION = (() => {
   try {
     const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-    return String(pkg.version || '1.3.1')
+    return String(pkg.version || '1.3.2')
   } catch {
-    return '1.3.1'
+    return '1.3.2'
   }
 })()
 

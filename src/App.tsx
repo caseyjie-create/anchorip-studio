@@ -118,7 +118,7 @@ import type {
 
 type NavTab = 'dashboard' | 'monitor' | 'workspaces' | 'pool' | 'providers' | 'settings'
 
-const FALLBACK_APP_VERSION = '1.3.1'
+const FALLBACK_APP_VERSION = '1.3.2'
 const UPDATE_SKIP_STORAGE_KEY = 'anchorip_skipped_release_ver'
 const UPDATE_SNOOZE_STORAGE_KEY = 'anchorip_snoozed_release_until'
 
@@ -1208,6 +1208,17 @@ export function App() {
               onLaunchWorkspace={(id) => void handleSafeLaunchWorkspace(id)}
               onBatchUpsertPacRules={handleBatchUpsertPac}
               onBatchDeletePacRules={handleBatchDeletePac}
+              onToggleLaunchAtLogin={async (enabled: boolean) => {
+                await runAction('autostart', async () => {
+                  await saveStudioSettings({ launchAtLogin: enabled })
+                  return enabled
+                    ? bi(
+                        '已开启开机自动守护（重启电脑后自动拉起固定 IP 端口池）',
+                        'Enabled launch at login for automatic fixed-IP protection',
+                      )
+                    : bi('已关闭开机自动启动', 'Disabled launch at login')
+                })
+              }}
               onCopyText={copyTextWithToast}
               onConfirmSwap={(lineId) =>
                 void runAction(`swap:${lineId}`, async () => {
