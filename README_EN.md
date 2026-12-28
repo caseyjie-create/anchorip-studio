@@ -4,14 +4,18 @@
 
 **One Machine. Locked Static Residential IPs for Claude, ChatGPT, Cursor, Autonomous AI Agents (MCP / Playwright / OpenClaw), TikTok Shop, Amazon & Antidetect Matrices.**
 
-100% Clean-Room Rust · Zero VPN Core · **6.23 MiB** Windows Installer · **`:18100`** Single-Port Smart Router · **Fail-Closed** `<1ms` Kill-Switch · **Community ASN Radar** · **Per-Lease AI Sandbox**
+100% Clean-Room Rust · Zero VPN Core · **8.05 MiB** Windows Installer (WebView2 Embedded) · **`:18100`** Single-Port Smart Router · **Fail-Closed** `<1ms` Kill-Switch · **Community ASN Radar** · **Per-Lease AI Sandbox**
 
-[![Release](https://img.shields.io/github/v/release/caseyjie-create/anchorip-studio?label=Download&color=2563eb)](https://github.com/caseyjie-create/anchorip-studio/releases/latest)
+[![Release](https://img.shields.io/github/v/release/caseyjie-create/anchorip-studio?label=Download&color=2563eb)](https://anchor-ip.cc/en/download/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%20(ARM64%20%2F%20x64)-0f172a)](#quick-start-60-seconds)
-[![Size](https://img.shields.io/badge/Windows%20Installer-6.23%20MiB%20Pure%20Rust-059669)](#10-dimension-architecture-comparison)
+[![Size](https://img.shields.io/badge/Windows%20Installer-8.05%20MiB%20(WebView2%20Embedded)-059669)](#10-dimension-architecture-comparison)
 [![AI Agent Ready](https://img.shields.io/badge/AI%20Agent-MCP%20%2B%20CDP%20%2B%20CLI-7c3aed)](#4-ai-agent-local-identity-foundation)
 [![Zero VPN Core](https://img.shields.io/badge/Architecture-Zero%20VPN%20Core%20%7C%20Zero%20SysProxy%20Hijack-0ea5e9)](#security-privacy--license)
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0-64748b)](./LICENSE)
+
+⬇️ **[⚡ Windows x64 Direct Download (v1.3.2 · 8.05 MiB)](https://dl.anchor-ip.cc/releases/1.3.2/AnchorIP-Studio_1.3.2_x64-setup.exe)** · **[🍎 macOS Apple Silicon (10.83 MiB)](https://dl.anchor-ip.cc/releases/1.3.2/AnchorIP-Studio_1.3.2_aarch64.dmg)** · **[💻 macOS Intel (11.60 MiB)](https://dl.anchor-ip.cc/releases/1.3.2/AnchorIP-Studio_1.3.2_x64.dmg)** · **[All Mirrors / Extensions / SHA-256](https://anchor-ip.cc/en/download/)**
+
+🍺 **macOS 1-Line Install (Homebrew)**: `brew install --cask caseyjie-create/tap/anchorip-studio`
 
 [中文文档](./README.md) · [English](./README_EN.md) · [Website anchor-ip.cc](https://anchor-ip.cc/en/) · [40+ Feature Atlas](https://anchor-ip.cc/en/features/) · [Free Online IP Check](https://anchor-ip.cc/en/check/)
 
@@ -26,7 +30,7 @@
 </p>
 
 > [!TIP]
-> **New in v1.3.0 (UI 3.5 Release)**: **`:18100` Single-Port Unified Smart Router** (Cursor, Safari, CLI, WSL2 & Docker with zero PAC scripts), **AI Agent Local Identity Foundation** (dual-gate local MCP + isolated `:18501+` lease sandboxes + 16 KiB hard MB cutoff + 2FA human handoff), **Community ASN & Provider Reputation Radar**, **50-Proxy Batch Pre-Verify & Standby Pool**, **Sticky Session Auto-Roller**, **Chrome 127+ Offline Cookie Bridge**, **Built-in Pure-Rust `russh` Agentless 3-Hop SSH**, and **LAN Mobile Remote Panel (`:18198`)**. [Explore all 40+ features →](https://anchor-ip.cc/en/features/)
+> **New in v1.3.2 (Smooth-Install + UI 3.5 Release)**: Windows NSIS installer now embeds the WebView2 bootstrapper, fresh installs defer autostart to opt-in onboarding checkboxes (zero unsigned first-boot registry writes), and macOS builds ship full-bundle ad-hoc signed with our official Homebrew Tap (`brew install --cask caseyjie-create/tap/anchorip-studio`) — alongside the full v1.3 suite (**`:18100` Smart Router**, **AI Agent Local Identity Foundation**, **Community ASN Radar**, **50-Proxy Batch Pre-Verify**, **Chrome 127+ Offline Cookie Bridge**, **Built-in `russh` 3-Hop SSH**, and **LAN Mobile Panel**). [Explore all 40+ features →](https://anchor-ip.cc/en/features/)
 
 ---
 
@@ -39,7 +43,7 @@ Developers running **Claude / Claude Code / ChatGPT / Cursor**, engineers automa
 3. **Sharing your primary residential port with autonomous AI Agents** risks runaway loops burning metered GBs or hitting out-of-scope domains;
 4. **Heavy multi-protocol proxy clients** hijack OS system proxies, DNS, or TUN adapters and clash with your existing network tools.
 
-**AnchorIP Studio** is a **100% clean-room Rust + Tauri 2 desktop workbench** (`6.23 MiB` Windows / `10.96 MiB` macOS Apple Silicon) with **zero VPN/circumvention core and zero OS proxy hijacking**. It inspects existing local proxy ports strictly read-only (or connects directly on overseas networks) and turns any static residential proxy into a verified, Fail-Closed, multi-account & AI-Agent-ready workbench.
+**AnchorIP Studio** is a **100% clean-room Rust + Tauri 2 desktop workbench** (`8.05 MiB` Windows w/ embedded WebView2 / `10.83 MiB` macOS Apple Silicon) with **zero VPN/circumvention core and zero OS proxy hijacking**. It inspects existing local proxy ports strictly read-only (or connects directly on overseas networks) and turns any static residential proxy into a verified, Fail-Closed, multi-account & AI-Agent-ready workbench.
 
 ---
 
@@ -178,8 +182,8 @@ flowchart LR
 ## 🚀 Quick Start (60 Seconds)
 
 1. **Install**:
-   - **Windows x64**: Download the lightweight NSIS installer (with embedded WebView2 bootstrapper, no admin required) from [anchor-ip.cc/en/download/](https://anchor-ip.cc/en/download/) or [GitHub Releases](https://github.com/caseyjie-create/anchorip-studio/releases/latest).
-   - **macOS (Apple Silicon M1–M4 / Intel)**: Install cleanly via Homebrew (auto-strips quarantine for a zero-prompt first launch): `brew install --cask caseyjie-create/tap/anchorip-studio`, or download the `.dmg` directly (if macOS Sequoia flags an ad-hoc build as damaged, run once: `xattr -cr "/Applications/AnchorIP Studio.app"`).
+   - **Windows x64**: **[⚡ Direct Download v1.3.2 (8.05 MiB, WebView2 Embedded)](https://dl.anchor-ip.cc/releases/1.3.2/AnchorIP-Studio_1.3.2_x64-setup.exe)** or visit [anchor-ip.cc/en/download/](https://anchor-ip.cc/en/download/) / [GitHub Releases](https://github.com/caseyjie-create/anchorip-studio/releases/latest) (no admin required).
+   - **macOS (Apple Silicon M1–M4 / Intel)**: Install cleanly via Homebrew (auto-strips quarantine for a zero-prompt first launch): `brew install --cask caseyjie-create/tap/anchorip-studio`, or download **[Apple Silicon DMG](https://dl.anchor-ip.cc/releases/1.3.2/AnchorIP-Studio_1.3.2_aarch64.dmg)** / **[Intel DMG](https://dl.anchor-ip.cc/releases/1.3.2/AnchorIP-Studio_1.3.2_x64.dmg)** directly (if macOS Sequoia flags an ad-hoc build as damaged, run once: `xattr -cr "/Applications/AnchorIP Studio.app"`).
 2. **Add a Static Residential IP**: Paste any proxy string (`socks5://...`, `http://...`, `ip:port:user:pass`) → pick **2-Hop via Local Proxy** (no VPS needed) or **Direct Mode** → automatic 5-point verification & Exact IP Lock.
 3. **Pick Your Workflow**:
    - **Track A (IDE / Safari / CLI / WSL2 / Docker)**: Enable the **`:18100` Smart Router**, tick Claude / ChatGPT / Stripe, and point your tools to `http://127.0.0.1:18100` (or run `anchor run -- claude`);
@@ -192,7 +196,7 @@ flowchart LR
 
 | Dimension | Generic Proxy Clients / YAML | Antidetect Browser Only | AnchorIP Studio v1.3 |
 | --- | --- | --- | --- |
-| **Core Engine & Size** | Heavy VPN/TUN cores (80–140 MiB) | Custom Chromium + cloud sync (200+ MiB) | **Pure Rust standard forwarder (6.23 MiB, zero VPN core)** |
+| **Core Engine & Size** | Heavy VPN/TUN cores (80–140 MiB) | Custom Chromium + cloud sync (200+ MiB) | **Pure Rust standard forwarder (8.05 MiB w/ WebView2, zero VPN core)** |
 | **OS Network Impact** | Hijacks OS proxy, DNS, or TUN drivers | Isolated per profile only; no CLI/IDE | **Strictly read-only detection; zero OS proxy hijack** |
 | **Single-Port Routing** | Fragile YAML overwritten on reload | Not supported outside browser | **`:18100` Smart Router for Cursor, Safari, WSL2 & Docker** |
 | **Exit Drift Protection** | No exact-IP lock; silent IP leaks | Startup geo check only; no live cut | **`<1ms` Fail-Closed Kill-Switch + Panic Hotkey + Standby Swap** |

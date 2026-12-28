@@ -4,14 +4,18 @@
 
 **与 Clash Verge Rev / Mihomo / v2rayN / Surge 零冲突只读共存，为 Claude / ChatGPT / Cursor、AI Agent（MCP / Playwright / OpenClaw）与跨境电商多店矩阵，锁死纯净静态住宅 IP。**
 
-100% 净室 Rust 自研 · 零加密隧道内核 · Windows 仅 **6.23 MiB** · 单端口 **`:18100`** 智能分流 · **Fail-Closed** 毫秒物理断网 · **全网 ASN 口碑雷达** · **AI Agent 隔离沙盒**
+100% 净室 Rust 自研 · 零加密隧道内核 · Windows 仅 **8.05 MiB（内置 WebView2）** · 单端口 **`:18100`** 智能分流 · **Fail-Closed** 毫秒物理断网 · **全网 ASN 口碑雷达** · **AI Agent 隔离沙盒**
 
-[![Release](https://img.shields.io/github/v/release/caseyjie-create/anchorip-studio?label=Download&color=2563eb)](https://github.com/caseyjie-create/anchorip-studio/releases/latest)
+[![Release](https://img.shields.io/github/v/release/caseyjie-create/anchorip-studio?label=Download&color=2563eb)](https://anchor-ip.cc/download/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%20(ARM64%20%2F%20x64)-0f172a)](#快速上手60-秒按场景跑通)
-[![Size](https://img.shields.io/badge/Windows%20Installer-6.23%20MiB%20Pure%20Rust-059669)](#10-维度架构对比)
+[![Size](https://img.shields.io/badge/Windows%20Installer-8.05%20MiB%20(WebView2%20Embedded)-059669)](#10-维度架构对比)
 [![MCP & CLI](https://img.shields.io/badge/AI%20Agent-MCP%20%2B%20CDP%20%2B%20CLI-7c3aed)](#支柱四ai-agent-本地身份底座mcp--playwright--openclaw)
 [![Zero VPN Core](https://img.shields.io/badge/Architecture-Zero%20VPN%20Core%20%7C%20Zero%20SysProxy%20Hijack-0ea5e9)](#核心安全与合规红线)
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0-64748b)](./LICENSE)
+
+⬇️ **[⚡ Windows x64 国内高速直下 (v1.3.2 · 8.05 MiB)](https://dl.anchor-ip.cc/releases/1.3.2/AnchorIP-Studio_1.3.2_x64-setup.exe)** · **[🍎 macOS M1–M4 直下 (10.83 MiB)](https://dl.anchor-ip.cc/releases/1.3.2/AnchorIP-Studio_1.3.2_aarch64.dmg)** · **[💻 macOS Intel 直下 (11.60 MiB)](https://dl.anchor-ip.cc/releases/1.3.2/AnchorIP-Studio_1.3.2_x64.dmg)** · **[全部线路 / 扩展 / SHA-256](https://anchor-ip.cc/download/)**
+
+🍺 **macOS 一行无弹窗安装（Homebrew）**：`brew install --cask caseyjie-create/tap/anchorip-studio`
 
 [中文文档](./README.md) · [English](./README_EN.md) · [官方网站 anchor-ip.cc](https://anchor-ip.cc) · [40+ 功能全景图谱](https://anchor-ip.cc/features/) · [免费在线验 IP](https://anchor-ip.cc/check/)
 
@@ -26,7 +30,7 @@
 </p>
 
 > [!TIP]
-> **v1.3.0 正式发布（UI 3.5 全量跃升版）**：新增 **`:18100` 单端口智能分流总口**（Cursor / Safari / CLI / WSL2 / Docker 零 PAC 自动分线）、**AI Agent 本地身份底座**（双门禁本地 MCP + 独立 `:18501+` 租借沙盒 + 16 KiB 流量硬断 + 2FA 人工接管）、**全网 ASN 与服务商真实口碑雷达**、**50 条批量免入库预检 & 备用池保端口顶替**、**粘性住宅自动淘金**、**Chrome 127+ 离线 Cookie 桥接**、**纯 Rust 内置 `russh` 零部署 SSH 三跳** 与 **手机局域网遥控面板（`:18198`）**。[前往官网查看全部 40+ 功能全景 →](https://anchor-ip.cc/features/)
+> **v1.3.2 正式发布（丝滑安装 + UI 3.5 全量版）**：Windows 安装包内置微软 WebView2 引导器（离线/LTSC 也能稳装）、新装默认关闭开机自启（零首次写注册表减少杀软拦截）、macOS 双架构整包签名并上线 Homebrew Tap 一行安装；同时完整集成 **`:18100` 单端口智能分流总口**、**AI Agent 本地身份底座**（双门禁 MCP + `:18501+` 租借沙盒 + 16 KiB 流量硬断 + 2FA 人工接管）、**全网 ASN 实测口碑雷达**、**50 条批量免入库预检**、**Chrome 127+ 离线 Cookie 桥接**、**纯 Rust `russh` 零部署 SSH 三跳** 与 **手机局域网遥控（`:18198`）**。[前往官网查看全部 40+ 功能全景 →](https://anchor-ip.cc/features/)
 
 ---
 
@@ -39,7 +43,7 @@
 3. **AI Agent 接管主浏览器与主代理极易失控** → 一次死循环或提示词越界就能烧光昂贵的按量住宅 GB，甚至连带主账号风控；
 4. **装第二个重型代理客户端极易抢占系统代理 / TUN 驱动** → 把原本正常的日常网络彻底搞崩。
 
-**AnchorIP Studio** 采用 **100% 净室 Rust + Tauri 2 架构**（Windows 安装包仅 **6.23 MiB**，零加密隧道内核、零虚拟网卡、绝不修改系统代理与 DNS），以**严格只读方式**识别你现有的本地代理端口，把任意静态住宅 IP 升级为「**可批量验货、可智能分流、漂移毫秒断网、可安全借给 AI Agent、一账号一隔离空间**」的专业工作台。
+**AnchorIP Studio** 采用 **100% 净室 Rust + Tauri 2 架构**（Windows 安装包仅 **8.05 MiB** 含微软 WebView2 引导器，零加密隧道内核、零虚拟网卡、绝不修改系统代理与 DNS），以**严格只读方式**识别你现有的本地代理端口，把任意静态住宅 IP 升级为「**可批量验货、可智能分流、漂移毫秒断网、可安全借给 AI Agent、一账号一隔离空间**」的专业工作台。
 
 ---
 
@@ -179,8 +183,8 @@ flowchart LR
 ## 🚀 快速上手（60 秒按场景跑通）
 
 1. **下载安装**：
-   - **Windows x64**：前往 [国内高速直连官网 anchor-ip.cc/download/](https://anchor-ip.cc/download/) 或 [GitHub Releases](https://github.com/caseyjie-create/anchorip-studio/releases/latest) 下载 NSIS 安装包（内置 WebView2 官方引导，无需管理员权限）。
-   - **macOS（Apple Silicon M1–M4 / Intel）**：推荐用 Homebrew 一行丝滑安装（自动清理隔离属性、免 Gatekeeper 报错）：`brew install --cask caseyjie-create/tap/anchorip-studio`；也可直接下载 `.dmg`，如 macOS 15 Sequoia 提示「已损坏」，拖入「应用程序」后执行一次 `xattr -cr "/Applications/AnchorIP Studio.app"` 即可正常打开。
+   - **Windows x64**：点此 **[⚡ 国内高速直下 v1.3.2（8.05 MiB，内置 WebView2）](https://dl.anchor-ip.cc/releases/1.3.2/AnchorIP-Studio_1.3.2_x64-setup.exe)**，或前往 [官网下载页](https://anchor-ip.cc/download/) / [GitHub Releases](https://github.com/caseyjie-create/anchorip-studio/releases/latest)（无需管理员权限）。
+   - **macOS（Apple Silicon M1–M4 / Intel）**：推荐用 Homebrew 一行丝滑安装（自动清理隔离属性、免 Gatekeeper 报错）：`brew install --cask caseyjie-create/tap/anchorip-studio`；也可直接高速下载 **[M1–M4 DMG](https://dl.anchor-ip.cc/releases/1.3.2/AnchorIP-Studio_1.3.2_aarch64.dmg)** / **[Intel DMG](https://dl.anchor-ip.cc/releases/1.3.2/AnchorIP-Studio_1.3.2_x64.dmg)**，如 macOS 15 Sequoia 提示「已损坏」，拖入「应用程序」后执行一次 `xattr -cr "/Applications/AnchorIP Studio.app"` 即可正常打开。
 2. **接入第一条静态住宅 IP**：点击「添加专线」，粘贴任意代理格式（`socks5://...`、`http://...`、`ip:port:user:pass`）；已有 Clash / Mihomo / v2rayN 选 **常规两跳（免买跳板 VPS）**，海外网络直接选 **直连模式**，自动完成 5 项纯净度验货并开启精确 IP 锁。
 3. **按你的高频场景任选一条路线**：
    - **路线 A（Cursor / Safari / CLI / WSL2 / Docker 全机零 PAC 分流）**：在「分流与场景」顶部开启 **`:18100` 智能分流总口**，勾选 Claude / ChatGPT 等站点，指向 `http://127.0.0.1:18100` 或终端执行 `anchor run -- claude`；
@@ -193,7 +197,7 @@ flowchart LR
 
 | 对比维度 | 传统通用代理客户端 / 手写 YAML | 单纯指纹浏览器 | AnchorIP Studio v1.3（净室固定 IP 工作台） |
 | --- | --- | --- | --- |
-| **核心引擎与体积** | 重型隧道内核 + 虚拟网卡（80–140 MiB） | 定制 Chromium 内核 + 云同步（200+ MiB） | **纯 Rust 标准转发引擎（6.23 MiB，零隧道内核）** |
+| **核心引擎与体积** | 重型隧道内核 + 虚拟网卡（80–140 MiB） | 定制 Chromium 内核 + 云同步（200+ MiB） | **纯 Rust 标准转发引擎（8.05 MiB 含 WebView2，零隧道内核）** |
 | **系统网络影响** | 篡改系统代理 / DNS / TUN，易互抢冲突 | 仅管指纹浏览器内，不管 IDE / 终端 | **严格只读识别本机上游，0 系统代理劫持** |
 | **单端口智能分流** | 手写复杂 YAML，更新配置即覆盖 | 不支持浏览器以外的软件/容器 | **`:18100` 单端口总口覆盖 Cursor / Safari / WSL2 / Docker** |
 | **IP 漂移物理防漏** | 无精确 IP 锁，商家换 IP 后静默裸奔 | 仅启动前看一次归属，运行中不断流 | **`<1ms` 内存 Fail-Closed 熔断 + 全局急停 + 备用池顶替** |
