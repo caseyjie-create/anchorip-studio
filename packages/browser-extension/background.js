@@ -1,3 +1,7 @@
+if (typeof importScripts === 'function') {
+  importScripts('pac-builder.js')
+}
+
 const ALARM_NAME = 'anchorip-studio-pac-sync'
 const STALE_PROBE_SECS = 300
 const OBSERVE_CACHE_TTL_MS = 2500
@@ -302,17 +306,20 @@ async function syncWithStudio() {
       await refreshActiveTabBadge()
       return null
     }
-    const status = await res.json()
+    const rawStatus = await res.json()
+    const pacBuilder = typeof globalThis !== 'undefined' ? globalThis.AnchorPacBuilder : null
+    const status = pacBuilder ? pacBuilder.stripRemotePacFields(rawStatus) : rawStatus
     let sovereignty = await checkProxySovereignty()
 
-    const nextHash = status.pacHash || String(status.pacScript?.length || 0)
+    const localPac = pacBuilder ? pacBuilder.buildLocalPacFromStatus(status) : null
+    const nextHash = localPac?.pacHash || ''
     if (
       pacEnabled &&
       !sovereignty.hijackedByOther &&
-      status.pacScript &&
+      localPac?.pacScript &&
       (nextHash !== lastPacHash || !sovereignty.ownedByUs)
     ) {
-      await applyPacScript(status.pacScript)
+      await applyPacScript(localPac.pacScript)
       sovereignty = await checkProxySovereignty()
     }
 

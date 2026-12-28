@@ -2,13 +2,13 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <title>AnchorIP Studio 浏览器助手</title>
+    <title>AnchorIP Studio Browser Helper</title>
     <link rel="stylesheet" href="popup.css" />
   </head>
   <body>
     <header class="hdr">
       <div class="brand">
-        <span class="dot">AI</span>
+        <img class="brand-icon" src="icons/icon32.png" alt="AnchorIP Studio" width="28" height="28" />
         <div>
           <strong>AnchorIP Studio</strong>
           <small id="status-sub">正在连接本地网关…</small>
@@ -17,11 +17,32 @@
       <span id="pac-badge" class="badge">PAC 未启用</span>
     </header>
 
-    <section id="pair-box" class="card hidden">
-      <label for="pair-input">粘贴 AnchorIP Studio 扩展配对码（端口:令牌）</label>
+    <section id="pair-box" class="card onboard-card hidden">
+      <div class="onboard-head">
+        <span id="onboard-pill" class="onboard-pill">桌面端配套助手</span>
+        <strong id="onboard-title" class="onboard-title">连接本机 AnchorIP Studio 网关</strong>
+        <p id="onboard-desc" class="onboard-desc">
+          仅与本机 <code>127.0.0.1</code> 回环通信，用于按网站绑定固定住宅 IP 分流、检测代理冲突与锁定 WebRTC 防漏，绝不上传浏览记录。
+        </p>
+      </div>
+
+      <div id="offline-banner" class="offline-banner hidden"></div>
+
+      <ol class="onboard-steps">
+        <li id="step-1">打开免费开源桌面端 <strong>AnchorIP Studio</strong>（v1.3+）</li>
+        <li id="step-2">进入「设置 → 浏览器扩展」复制配对码（<code>18199:ast_...</code>）</li>
+        <li id="step-3">粘贴到下方完成本地安全配对</li>
+      </ol>
+
+      <label id="pair-label" for="pair-input">粘贴 AnchorIP Studio 扩展配对码（端口:令牌）</label>
       <div class="row">
         <input id="pair-input" type="password" autocomplete="off" placeholder="18199:ast_..." />
         <button id="pair-save" class="primary">配对</button>
+      </div>
+
+      <div class="row onboard-actions">
+        <button id="retry-connect" class="hidden flex-1">重试连接本机</button>
+        <button id="download-studio" class="ghost-link flex-1">下载免费桌面端 (anchor-ip.cc) ↗</button>
       </div>
     </section>
 
@@ -29,7 +50,7 @@
       <div id="lock-alert" class="alert hidden"></div>
 
       <div id="verdict-card" class="card verdict-neutral">
-        <div class="muted">当前标签页走流核验</div>
+        <div id="verdict-label" class="muted">当前标签页走流核验</div>
         <div id="cur-domain" class="domain">—</div>
         <div id="cur-match" class="match">未绑定固定专线（沿用默认网络）</div>
         <div id="cur-attribution" class="muted small"></div>
@@ -37,43 +58,43 @@
       </div>
 
       <div class="card">
-        <label for="line-select">一键把当前网页加入固定住宅 IP</label>
+        <label id="bind-label" for="line-select">一键把当前网页加入固定住宅 IP</label>
         <select id="line-select"></select>
-        <div class="row" style="margin-top:8px">
-          <button id="bind-root-btn" class="primary" style="flex:1">整站走此固定 IP</button>
+        <div class="row mt-8">
+          <button id="bind-root-btn" class="primary flex-1">整站走此固定 IP</button>
           <button id="bind-btn" title="仅绑定当前精确子域名">仅当前子域</button>
           <button id="unbind-btn">解绑</button>
         </div>
-        <div class="row" style="margin-top:6px">
-          <button id="temp-route-btn" style="flex:1" title="仅在内存中临时试走 15 分钟，到期自动恢复，不修改永久规则">⏱ 临时试走 15 分钟</button>
+        <div class="row mt-6">
+          <button id="temp-route-btn" class="flex-1" title="仅在内存中临时试走 15 分钟，到期自动恢复，不修改永久规则">⏱ 临时试走 15 分钟</button>
           <button id="temp-clear-btn" class="hidden" title="立即取消当前域名的临时覆盖">取消临时</button>
         </div>
-        <button id="bundle-btn" class="bundle-btn hidden" style="margin-top:6px;width:100%"></button>
+        <button id="bundle-btn" class="bundle-btn hidden mt-6 w-full"></button>
       </div>
 
-      <!-- v0.3 Subdomain Leak Sniffer (ActiveTab instant scan + Optional webRequest deep listen) -->
+      <!-- Subdomain Leak Sniffer (ActiveTab instant scan + Optional webRequest deep listen) -->
       <div class="card" id="sniff-card">
-        <div class="row between" style="margin-bottom:6px">
-          <strong style="font-size:12px">当前页子域名防漏嗅探</strong>
-          <div class="row" style="gap:4px">
+        <div class="row between mb-6">
+          <strong id="sniff-title" class="section-title">当前页子域名防漏嗅探</strong>
+          <div class="row gap-4">
             <button id="sniff-toggle" class="mini-btn" title="切换是否扫描当前页第三方资源域名">扫描：开</button>
             <button id="deep-sniff-btn" class="mini-btn" title="可选授权：实时捕获重定向与深层子请求（纯内存不落盘）">深度监听</button>
           </div>
         </div>
-        <div id="sniff-summary" class="muted small" style="margin-top:0">点击弹窗时仅在本机瞬时分析当前页资源，绝不自动上传。</div>
+        <div id="sniff-summary" class="muted small mt-0">点击弹窗时仅在本机瞬时分析当前页资源，绝不自动上传。</div>
         <div id="sniff-unbound-wrap" class="sniff-section hidden">
-          <div class="sniff-head">未走固定 IP（走直连/上游）</div>
+          <div id="sniff-unbound-head" class="sniff-head">未走固定 IP（走直连/上游）</div>
           <div id="sniff-unbound-list" class="sniff-list"></div>
         </div>
         <div id="sniff-bound-wrap" class="sniff-section hidden">
-          <div class="sniff-head ok">已走固定 IP 的伴生域</div>
+          <div id="sniff-bound-head" class="sniff-head ok">已走固定 IP 的伴生域</div>
           <div id="sniff-bound-list" class="sniff-list"></div>
         </div>
         <div id="suggest-confirm-box" class="suggest-box hidden">
-          <div style="font-weight:700;margin-bottom:4px">确认提交公共规则建议（人工审核后热更全网）</div>
-          <div class="muted" style="font-size:11px;margin-bottom:4px">仅发送以下 2 个公开字段，零浏览记录、零设备标识、零客户端 IP：</div>
+          <div id="suggest-title" class="suggest-title">确认提交公共规则建议（人工审核后热更全网）</div>
+          <div id="suggest-sub" class="muted suggest-sub">仅发送以下 2 个公开字段，零浏览记录、零设备标识、零客户端 IP：</div>
           <pre id="suggest-preview" class="suggest-code"></pre>
-          <div class="row" style="margin-top:6px;justify-content:flex-end">
+          <div class="row mt-6 justify-end">
             <button id="suggest-cancel" class="mini-btn">取消</button>
             <button id="suggest-submit" class="mini-btn primary">确认提交</button>
           </div>
@@ -85,16 +106,20 @@
         <button id="webrtc-toggle" title="锁定浏览器 WebRTC 仅走代理，防止泄漏真实公网/局域网 IP">WebRTC 防漏：检查中</button>
       </div>
       <div class="card row between">
-        <span id="sovereignty-pill" class="muted small">代理控制权：检查中…</span>
+        <span id="sovereignty-pill" class="muted small mt-0">代理控制权：检查中…</span>
         <button id="check-btn">浏览器真走流自检 ↗</button>
       </div>
     </section>
 
     <div id="msg" class="msg hidden"></div>
     <footer class="foot">
-      <span>后台自动同步 PAC · 零系统代理劫持</span>
-      <button id="reset-pair" class="link">重新配对</button>
+      <span id="foot-note">本地生成 PAC · 零系统代理劫持</span>
+      <div class="row gap-8">
+        <button id="privacy-link" class="link">隐私声明</button>
+        <button id="reset-pair" class="link">重新配对</button>
+      </div>
     </footer>
+    <script src="pac-builder.js"></script>
     <script src="popup.js"></script>
   </body>
 </html>

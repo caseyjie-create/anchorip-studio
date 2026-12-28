@@ -1,8 +1,16 @@
 {
   "manifest_version": 3,
-  "name": "AnchorIP Studio 浏览器助手",
+  "default_locale": "en",
+  "name": "__MSG_extName__",
   "version": "1.3.2",
-  "description": "免改系统代理！在 Chrome / Edge 中一键按应用域名组绑定 AnchorIP Studio 锁定的固定住宅 IP，自动检测代理抢占冲突、锁定 WebRTC 防漏、扫描当前页遗漏子域名并在标签页实时显示三态实证状态。",
+  "description": "__MSG_extDesc__",
+  "homepage_url": "https://anchor-ip.cc/",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
   "permissions": ["activeTab", "tabs", "alarms", "storage", "proxy", "privacy", "scripting"],
   "optional_permissions": ["webRequest"],
   "optional_host_permissions": ["http://*/*", "https://*/*"],
@@ -11,7 +19,13 @@
     "service_worker": "background.js"
   },
   "action": {
-    "default_title": "AnchorIP Studio 浏览器助手",
+    "default_title": "__MSG_extActionTitle__",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    },
     "default_popup": "popup.html"
   }
 }

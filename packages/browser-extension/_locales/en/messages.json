@@ -1,0 +1,14 @@
+{
+  "extName": {
+    "message": "AnchorIP Studio Browser Helper",
+    "description": "Extension display name in English"
+  },
+  "extDesc": {
+    "message": "Companion for AnchorIP Studio: per-site fixed IP PAC routing, WebRTC leak lock, proxy conflict check & live tab badges.",
+    "description": "Short description under 132 chars for Chrome Web Store"
+  },
+  "extActionTitle": {
+    "message": "AnchorIP Studio Browser Helper",
+    "description": "Toolbar button tooltip"
+  }
+}

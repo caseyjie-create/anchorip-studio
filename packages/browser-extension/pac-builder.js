@@ -1,0 +1,300 @@
+// AnchorIP Studio — Deterministic Local PAC Synthesizer (MV3 Store Compliant)
+// Builds FindProxyForURL(url, host) strictly locally from structured JSON rules fetched
+// over loopback 127.0.0.1. Zero remotely fetched executable code is ever applied.
+;(function attachAnchorPacBuilder(root) {
+  const DEFAULT_HEAVY_BYPASS_DOMAINS = [
+    'gvt1.com',
+    'update.googleapis.com',
+    'dl.google.com',
+    'windowsupdate.com',
+    'swcdn.apple.com',
+  ]
+
+  function parseIpv4Uint(raw) {
+    const parts = String(raw || '').trim().split('.')
+    if (parts.length !== 4) return null
+    let acc = 0
+    for (const part of parts) {
+      if (!/^\d{1,3}$/.test(part)) return null
+      const num = Number(part)
+      if (!Number.isInteger(num) || num < 0 || num > 255) return null
+      acc = ((acc << 8) | num) >>> 0
+    }
+    return acc
+  }
+
+  function uintToIpv4(num) {
+    const u = num >>> 0
+    return `${(u >>> 24) & 255}.${(u >>> 16) & 255}.${(u >>> 8) & 255}.${u & 255}`
+  }
+
+  function isValidIpv6Literal(raw) {
+    const s = String(raw || '').trim().toLowerCase()
+    if (!s.includes(':') || !/^[0-9a-f:]+$/.test(s)) return false
+    if (s.includes(':::')) return false
+    const doubleColons = s.split('::').length - 1
+    if (doubleColons > 1) return false
+    const groups = s.split(':').filter((g) => g.length > 0)
+    if (groups.length === 0 || groups.length > 8) return false
+    return groups.every((g) => g.length <= 4)
+  }
+
+  function normalizeRuleTarget(raw) {
+    let s = String(raw || '').trim()
+    if (!s) return ''
+    if (/^https?:\/\//i.test(s)) {
+      s = s.replace(/^https?:\/\//i, '').trim()
+    }
+    // Check IPv4 CIDR before stripping path slashes
+    if (/^\d{1,3}(?:\.\d{1,3}){3}\/\d{1,2}$/.test(s)) {
+      const [ipStr, prefixStr] = s.split('/')
+      const ipUint = parseIpv4Uint(ipStr)
+      const prefix = Number(prefixStr)
+      if (ipUint !== null && Number.isInteger(prefix) && prefix >= 0 && prefix <= 32) {
+        const mask = prefix === 0 ? 0 : (~0 << (32 - prefix)) >>> 0
+        return `${uintToIpv4((ipUint & mask) >>> 0)}/${prefix}`
+      }
+      return ''
+    }
+    // Strip path/query/hash for URLs or host entries
+    const cutIdx = s.search(/[/?#]/)
+    if (cutIdx >= 0) s = s.slice(0, cutIdx)
+    s = s.trim()
+    if (!s || /[\s@\\'"();{}]/.test(s)) return ''
+
+    // Bracketed IPv6 literal with optional :port
+    if (s.startsWith('[')) {
+      const end = s.indexOf(']')
+      if (end < 0) return ''
+      const inner = s.slice(1, end).toLowerCase()
+      return isValidIpv6Literal(inner) ? inner : ''
+    }
+
+    // Bare IPv6 literal
+    if (s.includes(':') && isValidIpv6Literal(s)) {
+      return s.toLowerCase()
+    }
+
+    // Strip optional :port on hostname or IPv4
+    const colon = s.indexOf(':')
+    if (colon >= 0) {
+      const portPart = s.slice(colon + 1)
+      if (/^\d+$/.test(portPart)) {
+        s = s.slice(0, colon)
+      } else {
+        return ''
+      }
+    }
+
+    s = s.replace(/^\*\./, '').replace(/^\.+|\.+$/g, '').toLowerCase()
+    if (!s || s.length > 253) return ''
+
+    if (parseIpv4Uint(s) !== null) {
+      return s
+    }
+
+    // Strict RFC hostname characters only — prevents any PAC string escaping issues
+    if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/.test(s)) {
+      return ''
+    }
+    return s
+  }
+
+  function ipv4CidrToPacExpr(target) {
+    const slash = target.indexOf('/')
+    if (slash < 0) return null
+    const ipUint = parseIpv4Uint(target.slice(0, slash))
+    const prefixStr = target.slice(slash + 1)
+    if (ipUint === null || !/^\d{1,2}$/.test(prefixStr)) return null
+    const prefix = Number(prefixStr)
+    if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32) return null
+    const maskUint = prefix === 0 ? 0 : (~0 << (32 - prefix)) >>> 0
+    const netIp = uintToIpv4((ipUint & maskUint) >>> 0)
+    const maskIp = uintToIpv4(maskUint)
+    // Guard isInNet with an IPv4 regex so Chrome PAC never triggers OS DNS resolution on domain hosts.
+    return `(/^\\d+\\.\\d+\\.\\d+\\.\\d+$/.test(host) && isInNet(host, '${netIp}', '${maskIp}'))`
+  }
+
+  function pacConditionForRule(target) {
+    const clean = normalizeRuleTarget(target)
+    if (!clean) return ''
+    const cidrExpr = ipv4CidrToPacExpr(clean)
+    if (cidrExpr) return cidrExpr
+    if (parseIpv4Uint(clean) !== null || isValidIpv6Literal(clean)) {
+      return `host === '${clean}'`
+    }
+    return `host === '${clean}' || dnsDomainIs(host, '.${clean}')`
+  }
+
+  function validLocalPort(port) {
+    const n = Number(port)
+    return Number.isInteger(n) && n > 0 && n <= 65535 ? n : 0
+  }
+
+  function hashPacScript(script) {
+    // Deterministic dual 32-bit FNV-1a hex digest (16 hex chars)
+    let h1 = 0x811c9dc5
+    let h2 = 0x9e3779b9
+    for (let i = 0; i < script.length; i += 1) {
+      const c = script.charCodeAt(i)
+      h1 ^= c
+      h1 = Math.imul(h1, 0x01000193) >>> 0
+      h2 ^= c + (i & 0xff)
+      h2 = Math.imul(h2, 0x85ebca6b) >>> 0
+    }
+    return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`
+  }
+
+  /**
+   * Builds the standards-compliant PAC script deterministically from AnchorIP Studio's
+   * structured JSON `/api/v1/status` payload.
+   *
+   * Precedence (100% aligned with Rust `local_api::render_pac_script_with_temp`):
+   *   1. Active non-expired temporary overrides (`tempRoutes`)
+   *   2. Direct bypass domains (`bypassHeavyDomains` defaults + `bypassDomains`)
+   *   3. Permanent enabled PAC rules (`pacRules`) — Fail-Closed `:9` when line is disabled/standby/missing
+   *   4. `ipwho.is` witness route pointing to an active non-paused PAC line
+   *   5. `DIRECT` fallback
+   */
+  function buildLocalPacFromStatus(status, nowMs = Date.now()) {
+    const lines = Array.isArray(status?.lines) ? status.lines : []
+    const snapshots = Array.isArray(status?.snapshots) ? status.snapshots : []
+    const pacRules = Array.isArray(status?.pacRules) ? status.pacRules : []
+    const tempRoutes = Array.isArray(status?.tempRoutes) ? status.tempRoutes : []
+    const bypassDomains = Array.isArray(status?.bypassDomains) ? status.bypassDomains : []
+    const bypassHeavy = status?.bypassHeavyDomains !== false
+
+    const snapByLineId = new Map()
+    for (const s of snapshots) {
+      if (s?.lineId) snapByLineId.set(s.lineId, s)
+    }
+
+    const isLinePaused = (line) => {
+      if (!line) return true
+      if (line.manualPaused || line.quotaPaused) return true
+      const snap = snapByLineId.get(line.id)
+      return snap?.gateState === 'pausedManual' || snap?.gateState === 'pausedByLock'
+    }
+
+    const findBoundLine = (lineId) =>
+      lines.find((l) => l && l.id === lineId && !l.standby && validLocalPort(l.localPort) > 0) ||
+      null
+
+    const bypassSet = new Set()
+    if (bypassHeavy) {
+      for (const d of DEFAULT_HEAVY_BYPASS_DOMAINS) {
+        bypassSet.add(d)
+      }
+    }
+    for (const d of bypassDomains) {
+      const clean = normalizeRuleTarget(d)
+      if (clean) bypassSet.add(clean)
+    }
+    const sortedBypass = Array.from(bypassSet).sort()
+
+    let hasIpwhoRule = bypassSet.has('ipwho.is')
+    let primaryActivePacPort = 0
+    let fallbackEnabledPacPort = 0
+    const rulesJs = []
+
+    // 1. Temporary 15-min overrides sit ABOVE bypass & permanent PAC rules
+    for (const tr of tempRoutes) {
+      if (!tr?.pattern || !tr?.lineId) continue
+      if (tr.expiresAt) {
+        const exp = Date.parse(tr.expiresAt)
+        if (Number.isFinite(exp) && exp <= nowMs) continue
+      }
+      const target = normalizeRuleTarget(tr.pattern)
+      if (!target) continue
+      const cond = pacConditionForRule(target)
+      if (!cond) continue
+      const matchedLine = findBoundLine(tr.lineId)
+      const targetPort = matchedLine ? validLocalPort(matchedLine.localPort) || 9 : 9
+      rulesJs.push(`  if (${cond}) return 'PROXY 127.0.0.1:${targetPort}'; // temp override`)
+    }
+
+    // 2. Direct bypass domains (heavy updates + user bypass)
+    for (const target of sortedBypass) {
+      const cond = pacConditionForRule(target)
+      if (!cond) continue
+      rulesJs.push(`  if (${cond}) return 'DIRECT';`)
+    }
+
+    // 3. Permanent enabled PAC rules (FAIL-CLOSED: missing/standby line routes to closed loopback :9)
+    for (const rule of pacRules) {
+      if (!rule || rule.enabled === false) continue
+      const target = normalizeRuleTarget(rule.domain)
+      if (!target) continue
+      if (target === 'ipwho.is') hasIpwhoRule = true
+      const cond = pacConditionForRule(target)
+      if (!cond) continue
+      const matchedLine = findBoundLine(rule.lineId)
+      const targetPort = matchedLine ? validLocalPort(matchedLine.localPort) || 9 : 9
+      if (matchedLine && matchedLine.enabled && !matchedLine.standby && targetPort > 0) {
+        if (!isLinePaused(matchedLine) && !primaryActivePacPort) {
+          primaryActivePacPort = targetPort
+        } else if (!fallbackEnabledPacPort) {
+          fallbackEnabledPacPort = targetPort
+        }
+      }
+      rulesJs.push(`  if (${cond}) return 'PROXY 127.0.0.1:${targetPort}';`)
+    }
+
+    // 4. Dedicated in-browser PAC witness (`ipwho.is`) for `127.0.0.1:<port>/verify`
+    if (!hasIpwhoRule) {
+      let witnessPort = primaryActivePacPort
+      if (!witnessPort) {
+        const activeNonPaused = lines.find(
+          (l) => l && l.enabled && !l.standby && validLocalPort(l.localPort) > 0 && !isLinePaused(l),
+        )
+        if (activeNonPaused) witnessPort = validLocalPort(activeNonPaused.localPort)
+      }
+      if (!witnessPort) witnessPort = fallbackEnabledPacPort
+      if (!witnessPort) {
+        const anyEnabled = lines.find(
+          (l) => l && l.enabled && !l.standby && validLocalPort(l.localPort) > 0,
+        )
+        if (anyEnabled) witnessPort = validLocalPort(anyEnabled.localPort)
+      }
+      if (witnessPort > 0) {
+        rulesJs.push(`  if (host === 'ipwho.is') return 'PROXY 127.0.0.1:${witnessPort}';`)
+      }
+    }
+
+    const body = rulesJs.length > 0 ? `${rulesJs.join('\n')}\n` : ''
+    const pacScript =
+      `// AnchorIP Studio Locally Synthesized PAC (Domains, IPs & IPv4 CIDRs -> Fixed-IP Channels)\n` +
+      `function FindProxyForURL(url, host) {\n` +
+      body +
+      `  return 'DIRECT';\n` +
+      `}\n`
+
+    return {
+      pacScript,
+      pacHash: hashPacScript(pacScript),
+      ruleCount: rulesJs.length,
+    }
+  }
+
+  function stripRemotePacFields(status) {
+    if (!status || typeof status !== 'object') return status
+    const { pacScript: _ignoredPacScript, ...safeStatus } = status
+    return safeStatus
+  }
+
+  const api = {
+    DEFAULT_HEAVY_BYPASS_DOMAINS,
+    normalizeRuleTarget,
+    pacConditionForRule,
+    buildLocalPacFromStatus,
+    hashPacScript,
+    stripRemotePacFields,
+  }
+
+  if (root) {
+    root.AnchorPacBuilder = api
+  }
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = api
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : this)

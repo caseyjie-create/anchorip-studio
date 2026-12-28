@@ -411,6 +411,68 @@ function showMsg(text, isErr = false) {
   el.className = isErr ? 'msg err' : 'msg'
 }
 
+function clearMsg() {
+  const el = $('msg')
+  if (!el) return
+  el.textContent = ''
+  el.className = 'msg hidden'
+}
+
+function isEnglishUi() {
+  const raw =
+    (typeof chrome !== 'undefined' && chrome.i18n?.getUILanguage?.()) ||
+    (typeof navigator !== 'undefined' && navigator.language) ||
+    'zh-CN'
+  return !String(raw).toLowerCase().startsWith('zh')
+}
+
+const IS_EN = isEnglishUi()
+
+function applyStaticLocale() {
+  if (!IS_EN) return
+  document.documentElement.lang = 'en'
+  document.title = 'AnchorIP Studio Browser Helper'
+  const setText = (id, text) => {
+    const el = $(id)
+    if (el) el.textContent = text
+  }
+  const setHtml = (id, html) => {
+    const el = $(id)
+    if (el) el.innerHTML = html
+  }
+  setText('onboard-pill', 'Desktop Companion')
+  setText('onboard-title', 'Pair with Local AnchorIP Studio')
+  setHtml(
+    'onboard-desc',
+    'Talks only to local loopback <code>127.0.0.1</code> to bind fixed residential IP PAC rules, lock WebRTC leaks, and detect proxy conflicts — zero browsing telemetry.',
+  )
+  setHtml('step-1', 'Launch the free open-source <strong>AnchorIP Studio</strong> desktop app (v1.3+)')
+  setHtml('step-2', 'Copy the pairing code (<code>18199:ast_...</code>) from <strong>Settings → Browser Extension</strong>')
+  setText('step-3', 'Paste below to establish a local loopback session')
+  setText('pair-label', 'Pairing Code (port:token)')
+  setText('pair-save', 'Pair')
+  setText('retry-connect', 'Retry Local Connection')
+  setText('download-studio', 'Download Desktop App (anchor-ip.cc) ↗')
+  setText('verdict-label', 'Active Tab Routing Verdict')
+  setText('bind-label', 'Route Active Website Through a Fixed IP')
+  setText('bind-btn', 'Subdomain Only')
+  setText('unbind-btn', 'Unbind')
+  setText('temp-route-btn', '⏱ 15-Min Temp Route')
+  setText('temp-clear-btn', 'Clear Temp')
+  setText('sniff-title', 'Page Subdomain Leak Sniffer')
+  setText('sniff-summary', 'Analyzes third-party hosts on the active tab locally on click. Never auto-uploads.')
+  setText('sniff-unbound-head', 'Not Routed via Fixed IP (Direct / Default)')
+  setText('sniff-bound-head', 'Companion Hosts on Fixed IP')
+  setText('suggest-title', 'Confirm Public Rule Suggestion (Reviewed Before Release)')
+  setText('suggest-sub', 'Only sends these 2 public fields — zero browsing history, device ID, or IP:')
+  setText('suggest-cancel', 'Cancel')
+  setText('suggest-submit', 'Submit')
+  setText('check-btn', 'Verify Live Exit ↗')
+  setText('foot-note', 'Local PAC synthesis · Zero OS proxy hijack')
+  setText('privacy-link', 'Privacy')
+  setText('reset-pair', 'Re-pair')
+}
+
 function notifyBackground(type, extra = {}) {
   try {
     chrome.runtime.sendMessage({ type, ...extra }, () => {
@@ -489,8 +551,38 @@ async function apiFetch(path, options = {}) {
     },
   })
   const data = await res.json().catch(() => ({}))
-  if (!res.ok) throw new Error(data.message || data.error || `HTTP ${res.status}`)
+  if (!res.ok) {
+    const err = new Error(data.message || data.error || `HTTP ${res.status}`)
+    err.status = res.status
+    throw err
+  }
   return data
+}
+
+function buildLocalPac(status) {
+  const builder = typeof globalThis !== 'undefined' ? globalThis.AnchorPacBuilder : null
+  if (!builder) {
+    throw new Error(IS_EN ? 'Local PAC builder unavailable' : '本地 PAC 生成器未加载')
+  }
+  return builder.buildLocalPacFromStatus(status)
+}
+
+function sanitizeStatus(rawStatus) {
+  const builder = typeof globalThis !== 'undefined' ? globalThis.AnchorPacBuilder : null
+  return builder ? builder.stripRemotePacFields(rawStatus) : rawStatus
+}
+
+async function syncAndApplyLocalPac(enablePac = true) {
+  const rawStatus = await apiFetch('/api/v1/status')
+  const safeStatus = sanitizeStatus(rawStatus)
+  latestStatus = safeStatus
+  if (enablePac) {
+    const localPac = buildLocalPac(safeStatus)
+    await applyChromePac(localPac.pacScript, localPac.pacHash)
+  } else {
+    notifyBackground('SYNC_NOW')
+  }
+  return safeStatus
 }
 
 async function applyChromePac(pacScript, pacHash) {
@@ -511,7 +603,11 @@ async function applyChromePac(pacScript, pacHash) {
   const sov = await getProxySovereignty()
   if (sov.hijackedByOther) {
     void refreshAll()
-    throw new Error('代理控制权正被其他扩展（如 SwitchyOmega）或系统策略占用，请先停用冲突扩展！')
+    throw new Error(
+      IS_EN
+        ? 'Proxy settings are controlled by another extension or policy. Disable conflicting proxy extensions first.'
+        : '代理控制权正被其他扩展（如 SwitchyOmega）或系统策略占用，请先停用冲突扩展！',
+    )
   }
 }
 
@@ -530,33 +626,40 @@ function updatePacBadge() {
   const b = $('pac-badge')
   const toggle = $('pac-toggle')
   if (cfg.pacEnabled) {
-    b.textContent = 'PAC 自动同步中'
+    b.textContent = IS_EN ? 'PAC Active' : 'PAC 自动同步中'
     b.className = 'badge on'
-    toggle.textContent = '停用 PAC 分流'
+    toggle.textContent = IS_EN ? 'Pause PAC Routing' : '停用 PAC 分流'
   } else {
-    b.textContent = 'PAC 未启用'
+    b.textContent = IS_EN ? 'PAC Off' : 'PAC 未启用'
     b.className = 'badge'
-    toggle.textContent = '启用 PAC 自动分流'
+    toggle.textContent = IS_EN ? 'Enable PAC Routing' : '启用 PAC 自动分流'
   }
 }
 
 async function refreshAll() {
   updatePacBadge()
+  const offlineBanner = $('offline-banner')
+  const retryBtn = $('retry-connect')
   if (!cfg.token) {
     $('pair-box').classList.remove('hidden')
     $('main-box').classList.add('hidden')
-    $('status-sub').textContent = '请先粘贴配对码'
+    offlineBanner?.classList.add('hidden')
+    retryBtn?.classList.add('hidden')
+    $('status-sub').textContent = IS_EN ? 'Ready to pair with desktop app' : '等待与本地桌面端配对'
     return
   }
 
   try {
-    const [tabs, status, sovereignty, webrtcVal] = await Promise.all([
+    const [tabs, rawStatus, sovereignty, webrtcVal] = await Promise.all([
       chrome.tabs.query({ active: true, currentWindow: true }),
       apiFetch('/api/v1/status'),
       getProxySovereignty(),
       getWebrtcPolicy(),
     ])
+    const status = sanitizeStatus(rawStatus)
     latestStatus = status
+    offlineBanner?.classList.add('hidden')
+    retryBtn?.classList.add('hidden')
     const activeLines = (status.lines || []).filter((l) => !l.standby && l.localPort > 0)
     await chrome.storage.local.set({
       lastStatus: status,
@@ -565,7 +668,9 @@ async function refreshAll() {
     })
     $('pair-box').classList.add('hidden')
     $('main-box').classList.remove('hidden')
-    $('status-sub').textContent = `已连接 Studio v${status.version} · ${activeLines.length} 条专线`
+    $('status-sub').textContent = IS_EN
+      ? `Connected Studio v${status.version} · ${activeLines.length} lines`
+      : `已连接 Studio v${status.version} · ${activeLines.length} 条专线`
 
     const sovPill = $('sovereignty-pill')
     if (sovPill) {
@@ -743,9 +848,33 @@ async function refreshAll() {
     await refreshSubdomainSniffer()
     notifyBackground('UPDATE_BADGE')
   } catch (err) {
-    $('status-sub').textContent = '连接失败'
+    await chrome.storage.local.set({ studioOnline: false })
+    notifyBackground('UPDATE_BADGE')
     $('pair-box').classList.remove('hidden')
-    showMsg(`无法连接 AnchorIP Studio：${err.message}`, true)
+    $('main-box').classList.add('hidden')
+    const isAuthErr = err?.status === 401
+    $('status-sub').textContent = isAuthErr
+      ? IS_EN
+        ? 'Pairing code expired'
+        : '配对码已失效'
+      : IS_EN
+        ? `Desktop app offline (127.0.0.1:${cfg.port})`
+        : `桌面端未启动 (127.0.0.1:${cfg.port})`
+    if (offlineBanner) {
+      offlineBanner.textContent = isAuthErr
+        ? IS_EN
+          ? 'The saved pairing token was rejected by AnchorIP Studio. Copy the latest pairing code from Settings → Browser Extension and pair again.'
+          : '已保存的配对令牌校验未通过，请在桌面端「设置 → 浏览器扩展」复制最新配对码重新配对。'
+        : IS_EN
+          ? `AnchorIP Studio desktop app is not listening on 127.0.0.1:${cfg.port} yet. Start AnchorIP Studio and click Retry, or download it below.`
+          : `本机 127.0.0.1:${cfg.port} 暂未检测到 AnchorIP Studio 运行。请先启动桌面端后点击「重试连接本机」，或点击下方链接免费下载。`
+      offlineBanner.classList.remove('hidden')
+    }
+    if (retryBtn && !isAuthErr) {
+      retryBtn.classList.remove('hidden')
+    } else if (retryBtn) {
+      retryBtn.classList.add('hidden')
+    }
   }
 }
 
@@ -807,8 +936,14 @@ async function scanActiveTabResourceHosts(tabId) {
     }
     const deepBtn = $('deep-sniff-btn')
     if (deepBtn) {
-      deepBtn.textContent = deep.deepActive ? '深度监听：开' : '深度监听'
-      deepBtn.style.color = deep.deepActive ? '#059669' : ''
+      deepBtn.textContent = deep.deepActive
+        ? IS_EN
+          ? 'Deep Listen: On'
+          : '深度监听：开'
+        : IS_EN
+          ? 'Deep Listen'
+          : '深度监听'
+      deepBtn.classList.toggle('active-deep', Boolean(deep.deepActive))
     }
   }
   hosts.delete('')
@@ -930,9 +1065,8 @@ async function refreshSubdomainSniffer() {
       label.className = 'sniff-host'
       label.textContent = h
       const tag = document.createElement('span')
-      tag.style.color = '#059669'
-      tag.style.fontWeight = '600'
-      tag.textContent = '✓ 固定 IP'
+      tag.className = 'sniff-tag-ok'
+      tag.textContent = IS_EN ? '✓ Fixed IP' : '✓ 固定 IP'
       row.appendChild(label)
       row.appendChild(tag)
       boundList.appendChild(row)
@@ -962,26 +1096,55 @@ function parsePairingInput(rawInput) {
 
 $('pair-save').addEventListener('click', async () => {
   const { port, token } = parsePairingInput($('pair-input').value)
-  if (!token) return showMsg('请输入有效配对码（格式 18199:ast_...）', true)
+  if (!token) {
+    return showMsg(
+      IS_EN ? 'Enter a valid pairing code (format: 18199:ast_...)' : '请输入有效配对码（格式 18199:ast_...）',
+      true,
+    )
+  }
   cfg.port = port
   cfg.token = token
   await chrome.storage.local.set({ studioPort: cfg.port, studioToken: cfg.token })
-  showMsg('已保存配对码，正在同步…')
+  showMsg(IS_EN ? 'Pairing code saved. Connecting locally…' : '已保存配对码，正在同步…')
   notifyBackground('SYNC_NOW')
   await refreshAll()
 })
 
+$('retry-connect')?.addEventListener('click', async () => {
+  clearMsg()
+  showMsg(IS_EN ? 'Retrying local connection to AnchorIP Studio…' : '正在重试连接本机 AnchorIP Studio…')
+  await refreshAll()
+})
+
+$('download-studio')?.addEventListener('click', () => {
+  chrome.tabs.create({
+    url: IS_EN ? 'https://anchor-ip.cc/en/download/' : 'https://anchor-ip.cc/download/',
+  })
+})
+
+$('privacy-link')?.addEventListener('click', () => {
+  chrome.tabs.create({
+    url: IS_EN
+      ? 'https://anchor-ip.cc/en/extension-privacy/'
+      : 'https://anchor-ip.cc/extension-privacy/',
+  })
+})
+
 async function bindTargetDomain(targetDomain) {
-  if (!targetDomain) return showMsg('当前标签页无法绑定域名', true)
+  if (!targetDomain) return showMsg(IS_EN ? 'Cannot bind this tab URL' : '当前标签页无法绑定域名', true)
   const lineId = $('line-select').value
-  if (!lineId) return showMsg('请先在客户端添加固定专线', true)
+  if (!lineId) return showMsg(IS_EN ? 'Add a fixed line in AnchorIP Studio first' : '请先在客户端添加固定专线', true)
   try {
-    const res = await apiFetch('/api/v1/pac-rules', {
+    await apiFetch('/api/v1/pac-rules', {
       method: 'POST',
       body: JSON.stringify({ domain: targetDomain, lineId }),
     })
-    await applyChromePac(res.pacScript, res.pacHash)
-    showMsg(`✅ 已将 ${targetDomain} 绑定至固定 IP 并同步生效，刷新网页即可走固定出口`)
+    await syncAndApplyLocalPac(true)
+    showMsg(
+      IS_EN
+        ? `✅ Bound ${targetDomain} to fixed IP & synced local PAC. Reload tab to verify.`
+        : `✅ 已将 ${targetDomain} 绑定至固定 IP 并本地同步 PAC，刷新网页即可走固定出口`,
+    )
     await refreshAll()
   } catch (err) {
     showMsg(err.message, true)
@@ -998,16 +1161,20 @@ $('bind-btn').addEventListener('click', () => {
 
 $('temp-route-btn')?.addEventListener('click', async () => {
   const target = currentRootDomain || currentDomain
-  if (!target) return showMsg('当前标签页无法临时试走', true)
+  if (!target) return showMsg(IS_EN ? 'Cannot temp-route this tab URL' : '当前标签页无法临时试走', true)
   const lineId = $('line-select').value
-  if (!lineId) return showMsg('请先在客户端添加固定专线', true)
+  if (!lineId) return showMsg(IS_EN ? 'Add a fixed line in AnchorIP Studio first' : '请先在客户端添加固定专线', true)
   try {
-    const res = await apiFetch('/api/v1/temp-route', {
+    await apiFetch('/api/v1/temp-route', {
       method: 'POST',
       body: JSON.stringify({ domain: target, lineId, ttlMins: 15 }),
     })
-    await applyChromePac(res.pacScript, res.pacHash)
-    showMsg(`⏱ 已为 ${target} 开启 15 分钟临时试走（不写入永久规则，到期自动恢复）`)
+    await syncAndApplyLocalPac(true)
+    showMsg(
+      IS_EN
+        ? `⏱ Enabled 15-min temp route for ${target} (in-memory only, auto-reverts).`
+        : `⏱ 已为 ${target} 开启 15 分钟临时试走（不写入永久规则，到期自动恢复）`,
+    )
     await refreshAll()
   } catch (err) {
     showMsg(err.message, true)
@@ -1018,11 +1185,11 @@ $('temp-clear-btn')?.addEventListener('click', async () => {
   const target = currentTempPattern || currentRootDomain || currentDomain
   if (!target) return
   try {
-    const res = await apiFetch(`/api/v1/temp-route?domain=${encodeURIComponent(target)}`, {
+    await apiFetch(`/api/v1/temp-route?domain=${encodeURIComponent(target)}`, {
       method: 'DELETE',
     })
-    if (cfg.pacEnabled) await applyChromePac(res.pacScript, res.pacHash)
-    showMsg(`已取消 ${target} 的临时试走覆盖`)
+    await syncAndApplyLocalPac(cfg.pacEnabled)
+    showMsg(IS_EN ? `Cleared temp route for ${target}` : `已取消 ${target} 的临时试走覆盖`)
     await refreshAll()
   } catch (err) {
     showMsg(err.message, true)
@@ -1032,7 +1199,7 @@ $('temp-clear-btn')?.addEventListener('click', async () => {
 $('bundle-btn').addEventListener('click', async () => {
   if (!currentBundle) return
   const lineId = $('line-select').value
-  if (!lineId) return showMsg('请先在客户端添加固定专线', true)
+  if (!lineId) return showMsg(IS_EN ? 'Add a fixed line in AnchorIP Studio first' : '请先在客户端添加固定专线', true)
   try {
     const res = await apiFetch('/api/v1/pac-rules/batch', {
       method: 'POST',
@@ -1042,8 +1209,12 @@ $('bundle-btn').addEventListener('click', async () => {
         note: currentBundle.name,
       }),
     })
-    await applyChromePac(res.pacScript, res.pacHash)
-    showMsg(`已一键绑定「${currentBundle.name}」共 ${res.appliedCount} 个关联域名，登录与 API 出口一致`)
+    await syncAndApplyLocalPac(true)
+    showMsg(
+      IS_EN
+        ? `Bound ${res.appliedCount} companion rules for "${currentBundle.name}".`
+        : `已一键绑定「${currentBundle.name}」共 ${res.appliedCount} 个关联域名，登录与 API 出口一致`,
+    )
     await refreshAll()
   } catch (err) {
     showMsg(err.message, true)
@@ -1068,17 +1239,16 @@ $('unbind-btn').addEventListener('click', async () => {
       list.length > 1
         ? `domains=${encodeURIComponent(list.join(','))}`
         : `domain=${encodeURIComponent(currentDomain)}`
-    let res = await apiFetch(`/api/v1/pac-rules?${query}`, {
+    await apiFetch(`/api/v1/pac-rules?${query}`, {
       method: 'DELETE',
     })
     if (currentTempPattern) {
-      res = await apiFetch(`/api/v1/temp-route?domain=${encodeURIComponent(currentTempPattern)}`, {
+      await apiFetch(`/api/v1/temp-route?domain=${encodeURIComponent(currentTempPattern)}`, {
         method: 'DELETE',
       })
     }
-    if (cfg.pacEnabled) await applyChromePac(res.pacScript, res.pacHash)
-    else notifyBackground('SYNC_NOW')
-    showMsg(`已解绑 ${currentRootDomain || currentDomain}`)
+    await syncAndApplyLocalPac(cfg.pacEnabled)
+    showMsg(IS_EN ? `Unbound ${currentRootDomain || currentDomain}` : `已解绑 ${currentRootDomain || currentDomain}`)
     await refreshAll()
   } catch (err) {
     showMsg(err.message, true)
@@ -1089,10 +1259,19 @@ $('pac-toggle').addEventListener('click', async () => {
   try {
     if (cfg.pacEnabled) {
       await clearChromePac()
-      showMsg('已停用 PAC 自动分流，恢复浏览器原有代理设置')
-    } else if (latestStatus?.pacScript) {
-      await applyChromePac(latestStatus.pacScript, latestStatus.pacHash)
-      showMsg('已同步并启用 PAC 自动分流（后续变更每分钟自动同步）')
+      showMsg(
+        IS_EN
+          ? 'PAC routing paused. Browser proxy settings restored.'
+          : '已停用 PAC 自动分流，恢复浏览器原有代理设置',
+      )
+    } else if (latestStatus) {
+      const localPac = buildLocalPac(latestStatus)
+      await applyChromePac(localPac.pacScript, localPac.pacHash)
+      showMsg(
+        IS_EN
+          ? 'Local PAC routing enabled (auto-syncs every minute).'
+          : '已本地生成并启用 PAC 自动分流（后续变更每分钟自动同步）',
+      )
     }
   } catch (err) {
     showMsg(err.message, true)
@@ -1129,8 +1308,8 @@ $('reset-pair').addEventListener('click', async () => {
   cfg.token = ''
   if ($('pair-input')) $('pair-input').value = ''
   await chrome.storage.local.remove(['studioToken', 'lastStatus', 'lastPacHash'])
-  $('pair-box').classList.remove('hidden')
-  $('main-box').classList.add('hidden')
+  clearMsg()
+  await refreshAll()
 })
 
 $('sniff-toggle')?.addEventListener('click', async () => {
@@ -1201,6 +1380,7 @@ $('suggest-submit')?.addEventListener('click', async () => {
   }
 })
 
+applyStaticLocale()
 loadStorage().then(async () => {
   const extra = await chrome.storage.local.get(['sniffEnabled'])
   cfg.sniffEnabled = extra.sniffEnabled !== false

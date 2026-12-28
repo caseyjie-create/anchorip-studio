@@ -1,0 +1,14 @@
+{
+  "extName": {
+    "message": "AnchorIP Studio 瀏覽器助手",
+    "description": "Extension display name in Traditional Chinese"
+  },
+  "extDesc": {
+    "message": "AnchorIP Studio 桌面端配套助手：依網域綁定固定住宅 IP 分流、偵測代理衝突、鎖定 WebRTC 防漏並即時核驗分頁出口。",
+    "description": "Short description under 132 chars for Chrome Web Store"
+  },
+  "extActionTitle": {
+    "message": "AnchorIP Studio 瀏覽器助手",
+    "description": "Toolbar button tooltip"
+  }
+}
