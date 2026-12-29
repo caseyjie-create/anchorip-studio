@@ -8,12 +8,12 @@
 
 [![Release](https://img.shields.io/github/v/release/caseyjie-create/anchorip-studio?label=Download&color=2563eb)](https://anchor-ip.cc/en/download/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%20(ARM64%20%2F%20x64)-0f172a)](#quick-start-60-seconds)
-[![Size](https://img.shields.io/badge/Windows%20Installer-8.05%20MiB%20(WebView2%20Embedded)-059669)](#10-dimension-architecture-comparison)
+[![Size](https://img.shields.io/badge/Windows%20Installer-8.14%20MiB%20(WebView2%20Embedded)-059669)](#10-dimension-architecture-comparison)
 [![AI Agent Ready](https://img.shields.io/badge/AI%20Agent-MCP%20%2B%20CDP%20%2B%20CLI-7c3aed)](#4-ai-agent-local-identity-foundation)
 [![Zero VPN Core](https://img.shields.io/badge/Architecture-Zero%20VPN%20Core%20%7C%20Zero%20SysProxy%20Hijack-0ea5e9)](#security-privacy--license)
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0-64748b)](./LICENSE)
 
-⬇️ **[⚡ Windows x64 Direct Download (v1.3.3 · 8.05 MiB)](https://dl.anchor-ip.cc/releases/1.3.3/AnchorIP-Studio_1.3.3_x64-setup.exe)** · **[🍎 macOS Apple Silicon (10.83 MiB)](https://dl.anchor-ip.cc/releases/1.3.3/AnchorIP-Studio_1.3.3_aarch64.dmg)** · **[💻 macOS Intel (11.60 MiB)](https://dl.anchor-ip.cc/releases/1.3.3/AnchorIP-Studio_1.3.3_x64.dmg)** · **[All Mirrors / Extensions / SHA-256](https://anchor-ip.cc/en/download/)**
+⬇️ **[⚡ Windows x64 Direct Download (v1.3.3 · 8.14 MiB)](https://dl.anchor-ip.cc/releases/1.3.3/AnchorIP-Studio_1.3.3_x64-setup.exe)** · **[🍎 macOS Apple Silicon (10.89 MiB)](https://dl.anchor-ip.cc/releases/1.3.3/AnchorIP-Studio_1.3.3_aarch64.dmg)** · **[💻 macOS Intel (11.69 MiB)](https://dl.anchor-ip.cc/releases/1.3.3/AnchorIP-Studio_1.3.3_x64.dmg)** · **[All Mirrors / Extensions / SHA-256](https://anchor-ip.cc/en/download/)**
 
 🍺 **macOS 1-Line Install (Homebrew)**: `brew install --cask caseyjie-create/tap/anchorip-studio`
 
@@ -182,7 +182,7 @@ flowchart LR
 ## 🚀 Quick Start (60 Seconds)
 
 1. **Install**:
-   - **Windows x64**: **[⚡ Direct Download v1.3.3 (8.05 MiB, WebView2 Embedded)](https://dl.anchor-ip.cc/releases/1.3.3/AnchorIP-Studio_1.3.3_x64-setup.exe)** or visit [anchor-ip.cc/en/download/](https://anchor-ip.cc/en/download/) / [GitHub Releases](https://github.com/caseyjie-create/anchorip-studio/releases/latest) (no admin required).
+   - **Windows x64**: **[⚡ Direct Download v1.3.3 (8.14 MiB, WebView2 Embedded)](https://dl.anchor-ip.cc/releases/1.3.3/AnchorIP-Studio_1.3.3_x64-setup.exe)** or visit [anchor-ip.cc/en/download/](https://anchor-ip.cc/en/download/) / [GitHub Releases](https://github.com/caseyjie-create/anchorip-studio/releases/latest) (no admin required).
    - **macOS (Apple Silicon M1–M4 / Intel)**: Install cleanly via Homebrew (auto-strips quarantine for a zero-prompt first launch): `brew install --cask caseyjie-create/tap/anchorip-studio`, or download **[Apple Silicon DMG](https://dl.anchor-ip.cc/releases/1.3.3/AnchorIP-Studio_1.3.3_aarch64.dmg)** / **[Intel DMG](https://dl.anchor-ip.cc/releases/1.3.3/AnchorIP-Studio_1.3.3_x64.dmg)** directly (if macOS Sequoia flags an ad-hoc build as damaged, run once: `xattr -cr "/Applications/AnchorIP Studio.app"`).
 2. **Add a Static Residential IP**: Paste any proxy string (`socks5://...`, `http://...`, `ip:port:user:pass`) → pick **2-Hop via Local Proxy** (no VPS needed) or **Direct Mode** → automatic 5-point verification & Exact IP Lock.
 3. **Pick Your Workflow**:

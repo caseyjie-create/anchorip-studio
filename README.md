@@ -8,12 +8,12 @@
 
 [![Release](https://img.shields.io/github/v/release/caseyjie-create/anchorip-studio?label=Download&color=2563eb)](https://anchor-ip.cc/download/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%20(ARM64%20%2F%20x64)-0f172a)](#快速上手60-秒按场景跑通)
-[![Size](https://img.shields.io/badge/Windows%20Installer-8.05%20MiB%20(WebView2%20Embedded)-059669)](#10-维度架构对比)
+[![Size](https://img.shields.io/badge/Windows%20Installer-8.14%20MiB%20(WebView2%20Embedded)-059669)](#10-维度架构对比)
 [![MCP & CLI](https://img.shields.io/badge/AI%20Agent-MCP%20%2B%20CDP%20%2B%20CLI-7c3aed)](#支柱四ai-agent-本地身份底座mcp--playwright--openclaw)
 [![Zero VPN Core](https://img.shields.io/badge/Architecture-Zero%20VPN%20Core%20%7C%20Zero%20SysProxy%20Hijack-0ea5e9)](#核心安全与合规红线)
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0-64748b)](./LICENSE)
 
-⬇️ **[⚡ Windows x64 国内高速直下 (v1.3.3 · 8.05 MiB)](https://dl.anchor-ip.cc/releases/1.3.3/AnchorIP-Studio_1.3.3_x64-setup.exe)** · **[🍎 macOS M1–M4 直下 (10.83 MiB)](https://dl.anchor-ip.cc/releases/1.3.3/AnchorIP-Studio_1.3.3_aarch64.dmg)** · **[💻 macOS Intel 直下 (11.60 MiB)](https://dl.anchor-ip.cc/releases/1.3.3/AnchorIP-Studio_1.3.3_x64.dmg)** · **[全部线路 / 扩展 / SHA-256](https://anchor-ip.cc/download/)**
+⬇️ **[⚡ Windows x64 国内高速直下 (v1.3.3 · 8.14 MiB)](https://dl.anchor-ip.cc/releases/1.3.3/AnchorIP-Studio_1.3.3_x64-setup.exe)** · **[🍎 macOS M1–M4 直下 (10.89 MiB)](https://dl.anchor-ip.cc/releases/1.3.3/AnchorIP-Studio_1.3.3_aarch64.dmg)** · **[💻 macOS Intel 直下 (11.69 MiB)](https://dl.anchor-ip.cc/releases/1.3.3/AnchorIP-Studio_1.3.3_x64.dmg)** · **[全部线路 / 扩展 / SHA-256](https://anchor-ip.cc/download/)**
 
 🍺 **macOS 一行无弹窗安装（Homebrew）**：`brew install --cask caseyjie-create/tap/anchorip-studio`
 
@@ -183,7 +183,7 @@ flowchart LR
 ## 🚀 快速上手（60 秒按场景跑通）
 
 1. **下载安装**：
-   - **Windows x64**：点此 **[⚡ 国内高速直下 v1.3.3（8.05 MiB，内置 WebView2）](https://dl.anchor-ip.cc/releases/1.3.3/AnchorIP-Studio_1.3.3_x64-setup.exe)**，或前往 [官网下载页](https://anchor-ip.cc/download/) / [GitHub Releases](https://github.com/caseyjie-create/anchorip-studio/releases/latest)（无需管理员权限）。
+   - **Windows x64**：点此 **[⚡ 国内高速直下 v1.3.3（8.14 MiB，内置 WebView2）](https://dl.anchor-ip.cc/releases/1.3.3/AnchorIP-Studio_1.3.3_x64-setup.exe)**，或前往 [官网下载页](https://anchor-ip.cc/download/) / [GitHub Releases](https://github.com/caseyjie-create/anchorip-studio/releases/latest)（无需管理员权限）。
    - **macOS（Apple Silicon M1–M4 / Intel）**：推荐用 Homebrew 一行丝滑安装（自动清理隔离属性、免 Gatekeeper 报错）：`brew install --cask caseyjie-create/tap/anchorip-studio`；也可直接高速下载 **[M1–M4 DMG](https://dl.anchor-ip.cc/releases/1.3.3/AnchorIP-Studio_1.3.3_aarch64.dmg)** / **[Intel DMG](https://dl.anchor-ip.cc/releases/1.3.3/AnchorIP-Studio_1.3.3_x64.dmg)**，如 macOS 15 Sequoia 提示「已损坏」，拖入「应用程序」后执行一次 `xattr -cr "/Applications/AnchorIP Studio.app"` 即可正常打开。
 2. **接入第一条静态住宅 IP**：点击「添加专线」，粘贴任意代理格式（`socks5://...`、`http://...`、`ip:port:user:pass`）；已有 Clash / Mihomo / v2rayN 选 **常规两跳（免买跳板 VPS）**，海外网络直接选 **直连模式**，自动完成 5 项纯净度验货并开启精确 IP 锁。
 3. **按你的高频场景任选一条路线**：
