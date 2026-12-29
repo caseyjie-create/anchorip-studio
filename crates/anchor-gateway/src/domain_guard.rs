@@ -195,8 +195,37 @@ fn self_has_non_empty_raw_rules(rules: &[String]) -> bool {
     rules.iter().any(|r| !r.trim().is_empty())
 }
 
+/// Returns `true` for non-canonical numeric/octal/hex IPv4 literals (e.g. `127.1`, `0177.0.0.1`,
+/// `2130706433`, `0x7f000001`) that bypass string/IpAddr checks while OS `getaddrinfo` resolves them.
+pub fn is_non_canonical_numeric_ipv4(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.');
+    if h.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = h.split('.').collect();
+    if parts.len() > 4 || parts.iter().any(|p| p.is_empty()) {
+        return false;
+    }
+    let all_numeric_parts = parts.iter().all(|p| {
+        if let Some(hex) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
+            !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        } else {
+            p.bytes().all(|b| b.is_ascii_digit())
+        }
+    });
+    if !all_numeric_parts {
+        return false;
+    }
+    if parts.len() != 4 {
+        return true;
+    }
+    parts.iter().any(|p| {
+        p.starts_with("0x") || p.starts_with("0X") || (p.len() > 1 && p.starts_with('0'))
+    }) || h.parse::<Ipv4Addr>().is_err()
+}
+
 /// Validates a SOCKS5 `ATYP=0x03` domain name so userinfo (`@`), brackets (`[`), colons (`:`),
-/// slashes (`/`), or ASCII control/CRLF characters can never smuggle past host normalization.
+/// slashes (`/`), non-canonical numeric IPv4, or ASCII control/CRLF characters can never smuggle past host normalization.
 pub fn validate_socks_domain(raw: &str) -> Result<String, &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 253 {
@@ -208,6 +237,9 @@ pub fn validate_socks_domain(raw: &str) -> Result<String, &'static str> {
             || matches!(b, b'@' | b'/' | b'\\' | b'?' | b'#' | b'[' | b']' | b':')
     }) {
         return Err("illegal character in SOCKS5 domain");
+    }
+    if is_non_canonical_numeric_ipv4(trimmed) {
+        return Err("non-canonical numeric IPv4 literal rejected");
     }
     Ok(trimmed.to_owned())
 }
@@ -264,6 +296,9 @@ pub fn normalize_target_host(raw: &str) -> String {
             return v4.to_string();
         }
         return v6.to_string();
+    }
+    if is_non_canonical_numeric_ipv4(&candidate) {
+        return String::new();
     }
     candidate
 }
@@ -352,6 +387,19 @@ mod tests {
             global_enabled,
             lines,
         }
+    }
+
+    #[test]
+    fn non_canonical_numeric_ipv4_is_rejected_without_blocking_real_domains() {
+        for bad in ["127.1", "0177.0.0.1", "2130706433", "0x7f000001", "2689558538"] {
+            assert!(is_non_canonical_numeric_ipv4(bad), "expected reject for {bad}");
+            assert_eq!(normalize_target_host(bad), "");
+            assert!(validate_socks_domain(bad).is_err());
+        }
+        assert_eq!(normalize_target_host("127.0.0.1"), "127.0.0.1");
+        assert_eq!(normalize_target_host("160.79.104.10"), "160.79.104.10");
+        assert_eq!(normalize_target_host("163.com"), "163.com");
+        assert_eq!(normalize_target_host("12306.cn"), "12306.cn");
     }
 
     #[test]

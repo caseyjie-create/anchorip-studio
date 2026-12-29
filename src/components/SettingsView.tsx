@@ -61,7 +61,6 @@ function buildSettingsSignature(cfg: StudioConfig, nonce: number): string {
     rs: cfg.ruleSuggestionsEnabled ?? true,
     pc: cfg.proxycheckApiKey,
     iq: cfg.ipqsApiKey,
-    mcp: cfg.mcpControl ?? null,
   })
 }
 
@@ -99,7 +98,7 @@ export function SettingsView({
   masked = false,
   bi,
   busy,
-  appVersion = '1.3.2',
+  appVersion = '1.3.3',
   latestRelease,
   hasUpdate = false,
   focusSection = null,
@@ -724,12 +723,14 @@ export function SettingsView({
                     </select>
                     <input
                       className="input mono"
+                      type={masked ? 'password' : 'text'}
                       value={pHost}
                       onChange={(e) => setPHost(e.target.value)}
                       placeholder="127.0.0.1"
                     />
                     <input
                       className="input mono"
+                      type={masked ? 'password' : 'text'}
                       value={pPort}
                       onChange={(e) => setPPort(e.target.value)}
                       placeholder="7897"
@@ -750,12 +751,14 @@ export function SettingsView({
                     </select>
                     <input
                       className="input mono"
+                      type={masked ? 'password' : 'text'}
                       value={bHost}
                       onChange={(e) => setBHost(e.target.value)}
                       placeholder="127.0.0.1"
                     />
                     <input
                       className="input mono"
+                      type={masked ? 'password' : 'text'}
                       value={bPort}
                       onChange={(e) => setBPort(e.target.value)}
                       placeholder="10808"
@@ -813,6 +816,7 @@ export function SettingsView({
                 </select>
                 <input
                   className="input mono"
+                  type={masked ? 'password' : 'text'}
                   value={webhookUrl}
                   onChange={(e) => setWebhookUrl(e.target.value)}
                   placeholder={
@@ -848,6 +852,7 @@ export function SettingsView({
                     <label>{bi('Telegram Chat ID（向 @userinfobot 获取，群组以 -100 开头）', 'Telegram Chat ID')}</label>
                     <input
                       className="input mono"
+                      type={masked ? 'password' : 'text'}
                       value={telegramChatId}
                       onChange={(e) => setTelegramChatId(e.target.value)}
                       placeholder="-1001234567890"
@@ -1586,11 +1591,13 @@ export function SettingsView({
                       className="btn btn-primary btn-sm"
                       disabled={!importJson.trim() || backupPass.trim().length < 6}
                       onClick={() =>
-                        void onImportBackup(importJson, backupPass).then(() => {
-                          setImportJson('')
-                          setImportOpen(false)
-                          setRestoreNonce((n) => n + 1)
-                        })
+                        void onImportBackup(importJson, backupPass)
+                          .then(() => {
+                            setImportJson('')
+                            setImportOpen(false)
+                            setRestoreNonce((n) => n + 1)
+                          })
+                          .catch(() => {})
                       }
                     >
                       {bi('解密并恢复配置', 'Decrypt & Restore')}

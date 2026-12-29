@@ -1,0 +1,94 @@
+# Changelog / 更新日志
+
+All notable changes to **AnchorIP Studio** are documented in this file.
+From `v1.3.3` onward, every GitHub Release automatically embeds the matching bilingual changelog section and SHA-256 checksums table from this file.
+
+自 `v1.3.3` 起，每次 GitHub Release 发布均会自动从本文件提取完整的中英双语更新日志与 SHA-256 校验表。
+
+---
+
+## [1.3.3] - 2026-12-29
+
+### 中文更新说明（LTS 长期稳定封板版）
+
+> **这是 `1.3.x` 分支的长期稳定封板版本（LTS Freeze）**：对网关内核、桌面后端、UI 3.5 交互与隐私打码、CLI / MCP、浏览器扩展以及发版打包链路完成了 4 路全量审计与系统性加固，并自本版本起正式启用自动化双语更新日志。短期内无重大变更计划，可安心长期使用。
+
+#### 安全与防漏加固（Gateway & Fail-Closed）
+- **非规范数字 IPv4 与 DNS Rebinding SSRF 防护**：统一拦截八进制/十六进制/整数简写形式的 IPv4 绕过地址；在配置本地上游代理时增加 1500ms 有界 DNS 解析检查（兼容 `198.18.0.0/15` TUN Fake-IP 段），并拦截常见 DNS Rebinding 域名回环探测。
+- **零真空配额恢复与锁状态一致性**：抽取 `unpause_line_respecting_lock`，确保 `ExactIpLock` / `RegionLock` 专线在日流量滚零或上调配额后，若缺失或过期探测样本，必须先进入 `Verifying` 复核态，绝不直接降级放行。
+- **长连接泄漏与优雅回收**：为所有隧道中继增加双向 1800s 空闲看门狗、半关闭 60s 排空超时与对端写错中止；`:18100` 智能总口在 `FailClosedBlock` 切换时立即轮换取消令牌切断回退隧道，并在 `allow_wsl_docker_bridge` 或局域网凭据变更时自动重启监听器。
+- **SSH 三跳连接韧性**：保留健康 SSH 会话处理 `ChannelOpenFailure`，在驱逐与退出时异步发送 `disconnect`，避免长跑句柄与连接堆积。
+- **全监听器 `EMFILE` 退避与对齐安全**：为专线、智能总口、租借沙盒、SSH 桥接与本地 API 的 accept 循环增加 50ms 可取消退避；Windows `GetExtendedTcpTable` / `GetAdaptersInfo` 升级为 8 字节对齐缓冲并增加重试；macOS `lsof` 进程反查增加互斥合并与 IPv4/IPv6 单族精确匹配。
+- **IPv6 PAC 匹配与预检配额口径一致**：`local_api.rs` 生成 IPv6 规则时同时匹配裸地址与 `[addr]` 方括号形式；`/api/v1/status` 补充导出 `manualPaused` / `quotaPaused`；`/api/v1/agent/preflight` 改读 UTC `daily_traffic_by_line`，与配额熔断逻辑完全一致。
+
+#### 桌面后端稳定性与长跑修复（Tauri Backend）
+- **macOS 设备密钥防覆盖保护**：增加内存缓存与 `symlink_metadata` 校验，在 `EMFILE` 或密钥文件损坏时严格拒绝覆盖重建，防止已加密凭据永久丢失；新建密钥采用临时文件 + `0600` 原子替换。
+- **AI Agent 租借生命周期加固**：终态租借历史上限设为 50 条防内存增长；`tick_reap` 按「流量超额 → TTL 到期 → 死 PID（≥5s）」严格顺序回收并清理 `pid`；Windows `taskkill` 前通过 `GetProcessTimes` 校验创建时间防误杀复用 PID；修复 `tracked_workspaces` 清理按 PID 匹配且正常 `Released` 不误发过期告警。
+- **工作空间删除、临时目录清扫与导入安全**：`delete_workspace` 升级为异步加锁删除并清理关联 Profile / 快照目录；后台每小时自动清扫残留的阅后即焚临时目录；导入备份包同步应用开机自启设置；导入工作空间包自动清理失效浏览器路径并重分配冲突 CDP 端口；日报统计改为本地自然日口径；遥测重试支持新鲜上游列表刷新。
+
+#### UI 3.5 交互、隐私打码与双语打磨
+- **新手向导与表单防丢失**：修复已有专线时进入向导误覆盖首条专线的风险，草稿提交保留全部高级字段；关键模态框与表单（规则包、工作空间迁移包、省流排除、PAC、应用路由、平滑换 IP、加密备份与设置）在校验失败时保持弹窗打开并保留输入，防止用户重写；修复设置页切换 MCP 开关时误重置未保存表单草稿。
+- **隐私打码全覆盖**：上游地址/端口、Webhook URL、Telegram Chat ID、AdsPower API Key 均随隐私打码自动脱敏为密文框；隐私打码模式下隐藏/禁用所有明文密码查看开关；默认新建专线名不再回填 `ip:port`，并遮罩界面与错误提示中的自由文本 IP 与端口。
+- **轮询竞态与吞吐归零**：为 `App.tsx` 3 秒轮询增加请求序号与在途防重入保护，后台隐藏标签页自动降频暂停并在切回时立即刷新；修复 `DashboardView` 空闲时实时网速不归零的问题；修复 `TrafficMonitorView` 过滤依赖数组。
+- **英文界面补全与规则合并健壮性**：补齐防关联拦截弹窗、同步目录结果、 drift-lock 原因、守护事件与 Webhook 测试提示的英文翻译；`routing-presets.ts` 增加数组类型与重复 ID 保护；`WorkspacesView` CDP 端口草稿改为字符串并校验系统监听端口冲突，自定义 `.exe` 规则自动复用已有记录 ID；`LinesPoolView` 端口重排后刷新状态并显示实际分配端口范围。
+
+#### CLI、MCP、浏览器扩展与打包链路
+- **`anchorip-cli` Windows 安全加固**：修复 `buildSpawnSpec` 在 Windows 下通过 `cmd.exe` 拼接参数导致 `&` 等字符逃逸与非零退出码丢失的问题——直接通过 `PATH`+`PATHEXT` 解析并以 `shell: false` 启动 `.exe`/`.com`，仅对 `.cmd`/`.bat` 执行严格 `^` 转义；补齐 `SIGINT`/`SIGTERM` 透传、`--line=<val>`、YAML 行内 `#` 注释剥离与 30s 启动超时。
+- **`anchorip-studio-mcp` 协议加固**：支持 JSON-RPC 2.0 批处理数组请求与 `method` 类型校验；未设置环境变量时动态重读 `~/.anchorip-cli.json` 适配令牌/端口轮换；为 `apiGet`/`apiPost` 增加 8s/30s 超时并优先透传后端 `message`。
+- **Chrome / Edge / Firefox 扩展修复**：
+  - `pac-builder.js`：收紧 IPv6 校验、展开 `::ffff:a.b.c.d`、允许下划线子域名、生成方括号兼容条件，并将缺失/未监听/`verifying` 快照统一视为未就绪（Fail-Closed）。
+  - `browser-extension/popup.js`：全面补全英文态动态文案与提示；切换 PAC 开关后立即刷新判定卡；移除最后 1 处内联样式。
+  - `firefox-extension`：移除空快照豁免、在 URL 解析失败前先查容器绑定（异常 URL 对已绑定容器 Fail-Closed `:9`）、`FETCH_STUDIO_LINES` 返回对账后映射并加渲染序号防竞态、支持 `1–65535` 端口校验、空配对码提示及区分 `HTTP 401/403` 与离线。
+- **纯 Node POSIX 斜杠打包 & 自动双语 Release Notes**：新增零 Python 依赖的 `scripts/lib/zip-writer.mjs` 驱动 Chrome/Edge 与 Firefox 扩展打包，强制 `/` 路径并校验清单版本与根 `package.json` 一致；新增 `scripts/extract-release-notes.mjs` 接入 GitHub Actions，自动生成带快速安装命令与 SHA-256 校验表的正式 Release 说明。
+
+---
+
+### English Release Notes (LTS Freeze)
+
+> **Long-Term Stability Freeze for `1.3.x`**: Completed a 4-way full-stack audit across the Rust gateway, Tauri desktop backend, UI 3.5 frontend, CLI/MCP, browser extensions, and release automation. Starting with `v1.3.3`, every GitHub Release automatically embeds rich bilingual release notes and SHA-256 checksums.
+
+#### Security & Fail-Closed Hardening
+- **Non-canonical IPv4 & DNS rebinding SSRF guards**: Rejected octal/hex/integer IPv4 bypass encodings across SOCKS5/HTTP/LoopGuard, and added bounded 1500ms DNS SSRF validation when an upstream proxy is configured (preserving `198.18.0.0/15` TUN Fake-IP ranges) while blocking known rebinding domains.
+- **Lock-safe quota recovery**: Introduced `unpause_line_respecting_lock` so `ExactIpLock` / `RegionLock` lines resuming from daily rollover or raised quota enter `Verifying` whenever probe data is missing or stale — never opening straight to `Active`.
+- **Bounded stream relays & router hygiene**: Added 1800s bidirectional idle watchdogs, 60s half-close drain timeouts, and write-error peer aborts; `:18100` Smart Router now rotates its fallback cancel token on `FailClosedBlock` and restarts when WSL bridge / LAN auth settings change.
+- **SSH jump handle resilience**: Preserved healthy SSH handles on `ChannelOpenFailure` and asynchronously disconnected handles on eviction and shutdown.
+- **EMFILE accept backoff & alignment safety**: Added 50ms cancellable backoff to all accept loops; upgraded Windows `GetExtendedTcpTable` / `GetAdaptersInfo` buffers to 8-byte aligned allocations with retry; serialized macOS `lsof` lookups with family-scoped matching.
+- **IPv6 PAC & quota API parity**: Emitted `(host === 'ip' || host === '[ip]')` rules for IPv6 targets, exported `manualPaused`/`quotaPaused` in `/api/v1/status`, and aligned `/api/v1/agent/preflight` `dailyUsedBytes` with UTC enforcement.
+
+#### Desktop Backend & Long-Uptime Fixes
+- **macOS device-key Fail-Closed protection**: Cached device key in memory and refused to overwrite corrupt/unreadable `.device.key` files via `symlink_metadata`, writing new keys atomically with `0600` permissions.
+- **Agent lease lifecycle & PID-recycle safety**: Bounded terminal lease history (max 50), ordered `tick_reap` checks (`BudgetExceeded` → `Expired` → dead PID ≥5s), verified Windows `GetProcessTimes` before `taskkill`, matched PID before clearing `tracked_workspaces`, and suppressed false expiry alerts on normal `Released` transitions.
+- **Cleanup & import safety**: Converted `delete_workspace` to async locked removal of profile/snapshot directories; added hourly ephemeral sandbox sweeps; applied autostart flags on backup restore; cleared missing browser paths and re-allocated conflicting CDP ports on workspace import; aligned daily digest to local day; refreshed telemetry fallback upstreams on retry.
+
+#### UI 3.5, Privacy Masking & i18n Polish
+- **Draft safety & onboarding isolation**: Prevented onboarding from silently overwriting an existing line, preserved advanced line fields on submit, kept forms/modals open with user input intact on validation failure, and stopped MCP toggle updates from resetting unrelated Settings drafts.
+- **Privacy masking coverage**: Masked upstream host/port, Webhook URL, Telegram Chat ID, and AdsPower API key under privacy mode, disabled password reveal toggles while masked, stopped defaulting blank line names to `ip:port`, and masked free-text IPs/ports across views and error banners.
+- **Polling & throughput accuracy**: Added sequence/in-flight guards and background-tab throttling to `App.tsx` 3s polling; fixed `DashboardView` idle throughput decay to `0 B/s`; fixed `TrafficMonitorView` `useMemo` dependency array.
+- **i18n & preset robustness**: Localized remaining English messages (anti-association modal, sync directory statuses, drift-lock banner, guard events, webhook test toast); hardened `routing-presets.ts` against duplicate IDs and non-array layers; upgraded `WorkspacesView` CDP port input to string with system-port collision checks and reused existing app route IDs; refreshed actual port range after `LinesPoolView` reassignment.
+
+#### CLI, MCP, Browser Extensions & Release Packaging
+- **`anchorip-cli`**: Eliminated Windows `cmd.exe` argument injection and exit-code masking by resolving executables via `PATH`+`PATHEXT` and spawning `.exe`/`.com` with `shell: false` (escaping metacharacters strictly for `.cmd`/`.bat`); added `SIGINT`/`SIGTERM` forwarding, `--line=<val>`, inline YAML `#` comment stripping, and 30s launch timeout.
+- **`anchorip-studio-mcp`**: Added JSON-RPC 2.0 batch array support, `method` type validation, 8s/30s fetch timeouts, `body.message` error preference, and dynamic `~/.anchorip-cli.json` reload on token/port rotation.
+- **Browser extensions**: Tightened `pac-builder.js` IPv6 validation, `::ffff:` unwrapping, underscore hostnames, bracket matching, and strict `gateState === 'active'` checks; fully localized Chrome/Edge dynamic popup UI and refreshed verdict card on PAC toggle with zero inline styles; hardened Firefox container routing against empty snapshots, malformed URLs on bound containers (Fail-Closed `:9`), stale async renders, `1–65535` pairing ports, and `HTTP 401/403` feedback.
+- **Pure-Node ZIP packagers & automated Release Notes**: Added zero-Python `scripts/lib/zip-writer.mjs` enforcing POSIX `/` entry paths and manifest-to-root version parity; wired `scripts/extract-release-notes.mjs` into `.github/workflows/release.yml` so every release includes bilingual notes, quick-install commands, and SHA-256 checksums.
+
+---
+
+## [1.3.2] - 2026-12-28
+
+- **中文**：Windows NSIS 安装包内置微软 WebView2 引导器（离线/LTSC 稳装）；新装默认关闭开机自启减少首次写注册表误报；macOS Apple Silicon / Intel 双架构整包签名并上线 Homebrew Tap（`brew install --cask caseyjie-create/tap/anchorip-studio`）；Chrome/Edge/Firefox 扩展完成商店合规升级。
+- **English**: Embedded WebView2 bootstrapper in Windows NSIS installer; deferred autostart to opt-in onboarding on fresh installs; shipped full-bundle ad-hoc signed macOS ARM64/x64 DMGs with official Homebrew Tap; completed Chrome/Edge/Firefox extension store compliance upgrades.
+
+---
+
+## [1.3.1] - 2026-12-27
+
+- **中文**：完成 UI 3.5 全量界面重构与装机统计口径修复，同步上线新版官网 `anchor-ip.cc` 40+ 功能全景展示。
+- **English**: Completed UI 3.5 workbench redesign and install telemetry accuracy fixes, alongside the refreshed `anchor-ip.cc` feature atlas.
+
+---
+
+## [1.3.0] - 2026-12-27
+
+- **中文**：重磅上线 `:18100` 单端口智能分流总口、AI Agent 本地身份底座（双门禁 MCP + `:18501+` 租借沙盒 + 16 KiB 流量硬断 + 2FA 人工接管）、全网 ASN 实测口碑雷达、50 条批量免入库预检、Chrome 127+ 离线 Cookie 桥接、内置 `russh` 零部署 SSH 三跳与 `:18198` 手机局域网遥控。
+- **English**: Launched `:18100` Smart Router, AI Agent Local Identity Foundation (dual-gate MCP + `:18501+` lease sandboxes + 16 KiB cutoff + human handoff), Community ASN Radar, 50-proxy batch pre-verify, Chrome 127+ offline Cookie bridge, built-in `russh` 3-hop SSH, and `:18198` mobile LAN panel.

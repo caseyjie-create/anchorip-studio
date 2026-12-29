@@ -335,7 +335,7 @@ export function BatchVerifyModal({
 
         {error && (
           <div className="gh-callout gh-callout-danger" style={{ fontSize: 12 }}>
-            <ShieldAlert size={14} /> {error}
+            <ShieldAlert size={14} /> {maskFreeTextIpsAndPorts(error, privacyMasked)}
           </div>
         )}
 

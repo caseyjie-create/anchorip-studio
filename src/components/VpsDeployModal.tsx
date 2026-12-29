@@ -308,18 +308,20 @@ export function VpsDeployModal({
                   <input
                     className="input mono"
                     disabled={deploying}
-                    type={showSecret ? 'text' : 'password'}
+                    type={showSecret && !masked ? 'text' : 'password'}
                     value={secret}
                     onChange={(e) => setSecret(e.target.value)}
                     placeholder="••••••••••••"
                   />
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => setShowSecret((v) => !v)}
-                  >
-                    {showSecret ? <EyeOff size={12} /> : <Eye size={12} />}
-                  </button>
+                  {!masked && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => setShowSecret((v) => !v)}
+                    >
+                      {showSecret ? <EyeOff size={12} /> : <Eye size={12} />}
+                    </button>
+                  )}
                 </div>
               </div>
             ) : (

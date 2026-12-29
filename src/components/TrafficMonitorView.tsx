@@ -664,7 +664,7 @@ export function TrafficMonitorView({
       copy.sort((a, b) => b.bytesDown + b.bytesUp - (a.bytesDown + a.bytesUp))
     }
     return copy
-  }, [displayedSource, statusFilter, lineFilter, search, probes, aliasSearchDomains, sortKey])
+  }, [lineScopedSource, statusFilter, search, probes, aliasSearchDomains, sortKey])
 
   // Map each domain to a clean site group (matching preset name + primary root domain)
   const siteGroups = useMemo(() => {

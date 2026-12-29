@@ -30,13 +30,35 @@
 
   function isValidIpv6Literal(raw) {
     const s = String(raw || '').trim().toLowerCase()
-    if (!s.includes(':') || !/^[0-9a-f:]+$/.test(s)) return false
+    if (!s.includes(':') || !/^[0-9a-f:.]+$/.test(s)) return false
     if (s.includes(':::')) return false
     const doubleColons = s.split('::').length - 1
     if (doubleColons > 1) return false
-    const groups = s.split(':').filter((g) => g.length > 0)
-    if (groups.length === 0 || groups.length > 8) return false
-    return groups.every((g) => g.length <= 4)
+    const hasIpv4Tail = s.includes('.')
+    if (hasIpv4Tail) {
+      const lastColon = s.lastIndexOf(':')
+      if (lastColon < 0 || parseIpv4Uint(s.slice(lastColon + 1)) === null) return false
+      const head = s.slice(0, lastColon).replace(/::$/, '')
+      const headGroups = head ? head.split(':').filter((g) => g.length > 0) : []
+      if (!headGroups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return false
+      return doubleColons === 1 ? headGroups.length <= 6 : headGroups.length === 6
+    }
+    const parts = s.split('::')
+    if (doubleColons === 1) {
+      const left = parts[0] ? parts[0].split(':') : []
+      const right = parts[1] ? parts[1].split(':') : []
+      const all = [...left, ...right]
+      return all.length < 8 && all.every((g) => /^[0-9a-f]{1,4}$/.test(g))
+    }
+    const groups = s.split(':')
+    return groups.length === 8 && groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))
+  }
+
+  function unwrapIpv4MappedIpv6(ipv6) {
+    const m = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(String(ipv6 || '').trim())
+    if (!m) return null
+    const parsed = parseIpv4Uint(m[1])
+    return parsed === null ? null : uintToIpv4(parsed)
   }
 
   function normalizeRuleTarget(raw) {
@@ -67,12 +89,14 @@
       const end = s.indexOf(']')
       if (end < 0) return ''
       const inner = s.slice(1, end).toLowerCase()
-      return isValidIpv6Literal(inner) ? inner : ''
+      if (!isValidIpv6Literal(inner)) return ''
+      return unwrapIpv4MappedIpv6(inner) || inner
     }
 
     // Bare IPv6 literal
     if (s.includes(':') && isValidIpv6Literal(s)) {
-      return s.toLowerCase()
+      const lower = s.toLowerCase()
+      return unwrapIpv4MappedIpv6(lower) || lower
     }
 
     // Strip optional :port on hostname or IPv4
@@ -93,8 +117,8 @@
       return s
     }
 
-    // Strict RFC hostname characters only — prevents any PAC string escaping issues
-    if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/.test(s)) {
+    // Strict hostname characters only (allow `_` for service/CDN subdomains)
+    if (!/^[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?)*$/.test(s)) {
       return ''
     }
     return s
@@ -120,8 +144,11 @@
     if (!clean) return ''
     const cidrExpr = ipv4CidrToPacExpr(clean)
     if (cidrExpr) return cidrExpr
-    if (parseIpv4Uint(clean) !== null || isValidIpv6Literal(clean)) {
+    if (parseIpv4Uint(clean) !== null) {
       return `host === '${clean}'`
+    }
+    if (isValidIpv6Literal(clean)) {
+      return `(host === '${clean}' || host === '[${clean}]')`
     }
     return `host === '${clean}' || dnsDomainIs(host, '.${clean}')`
   }
@@ -173,7 +200,8 @@
       if (!line) return true
       if (line.manualPaused || line.quotaPaused) return true
       const snap = snapByLineId.get(line.id)
-      return snap?.gateState === 'pausedManual' || snap?.gateState === 'pausedByLock'
+      if (!snap || snap.listening === false) return true
+      return snap.gateState !== 'active'
     }
 
     const findBoundLine = (lineId) =>

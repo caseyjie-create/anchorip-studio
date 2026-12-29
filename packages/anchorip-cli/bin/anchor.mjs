@@ -18,9 +18,9 @@ import {
 function readCliVersion() {
   try {
     const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-    return String(pkg.version || '1.3.2')
+    return String(pkg.version || '1.3.3')
   } catch {
-    return '1.3.2'
+    return '1.3.3'
   }
 }
 
@@ -52,6 +52,8 @@ function parseLineOption(args) {
     if (args[i] === '--line' && i + 1 < args.length) {
       lineOpt = args[i + 1]
       i += 1
+    } else if (args[i].startsWith('--line=')) {
+      lineOpt = args[i].slice('--line='.length)
     } else if (args[i] === '--no-node-proxy') {
       noNodeProxy = true
     } else if (args[i] === '--') {
@@ -247,11 +249,26 @@ async function main() {
       stdio: 'inherit',
       env: childEnv,
     })
+    const forwardSig = (sig) => {
+      try {
+        if (child.pid && !child.killed) child.kill(sig)
+      } catch {
+        // Ignore if child already exited
+      }
+    }
+    const onSigInt = () => forwardSig('SIGINT')
+    const onSigTerm = () => forwardSig('SIGTERM')
+    process.on('SIGINT', onSigInt)
+    process.on('SIGTERM', onSigTerm)
     child.on('error', (err) => {
+      process.off('SIGINT', onSigInt)
+      process.off('SIGTERM', onSigTerm)
       console.error(`[AnchorIP] 无法启动命令 ${spec.command}: ${err.message}`)
       process.exit(127)
     })
     child.on('exit', (code, signal) => {
+      process.off('SIGINT', onSigInt)
+      process.off('SIGTERM', onSigTerm)
       if (signal) process.exit(1)
       process.exit(code ?? 0)
     })

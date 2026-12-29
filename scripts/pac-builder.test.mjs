@@ -39,8 +39,8 @@ test('buildLocalPacFromStatus enforces tempRoutes > bypass > pacRules > ipwho.is
       { id: 'line-uk', name: 'UK-02', localPort: 18102, enabled: true, standby: false },
     ],
     snapshots: [
-      { lineId: 'line-us', gateState: 'open', listening: true },
-      { lineId: 'line-uk', gateState: 'open', listening: true },
+      { lineId: 'line-us', gateState: 'active', listening: true },
+      { lineId: 'line-uk', gateState: 'active', listening: true },
     ],
     bypassHeavyDomains: true,
     bypassDomains: ['cdn.example.com'],
@@ -125,4 +125,32 @@ test('buildLocalPacFromStatus rejects malformed/injection targets and strips rem
   assert.equal(a.pacHash, b.pacHash)
   assert.equal(a.pacScript.includes('evil.com'), false)
   assert.equal(evaluatePac(a.pacScript, 'https://api.openai.com/', 'api.openai.com'), 'PROXY 127.0.0.1:18101')
+})
+
+test('buildLocalPacFromStatus handles IPv6 brackets, ::ffff unwrapping, underscores, and unready witness lines', () => {
+  const status = {
+    lines: [
+      { id: 'line-verifying', name: 'Verifying', localPort: 18103, enabled: true, standby: false },
+      { id: 'line-active', name: 'Active', localPort: 18104, enabled: true, standby: false },
+    ],
+    snapshots: [
+      { lineId: 'line-verifying', gateState: 'verifying', listening: true },
+      { lineId: 'line-active', gateState: 'active', listening: true },
+    ],
+    bypassHeavyDomains: false,
+    bypassDomains: [],
+    pacRules: [
+      { domain: '2001:db8::1', lineId: 'line-active', enabled: true },
+      { domain: '::ffff:203.0.113.55', lineId: 'line-active', enabled: true },
+      { domain: '_service.example.com', lineId: 'line-active', enabled: true },
+    ],
+    tempRoutes: [],
+  }
+  const { pacScript } = pacBuilder.buildLocalPacFromStatus(status)
+  assert.equal(evaluatePac(pacScript, 'https://[2001:db8::1]/', '[2001:db8::1]'), 'PROXY 127.0.0.1:18104')
+  assert.equal(evaluatePac(pacScript, 'https://[2001:db8::1]/', '2001:db8::1'), 'PROXY 127.0.0.1:18104')
+  assert.equal(evaluatePac(pacScript, 'https://203.0.113.55/', '203.0.113.55'), 'PROXY 127.0.0.1:18104')
+  assert.equal(evaluatePac(pacScript, 'https://_service.example.com/', '_service.example.com'), 'PROXY 127.0.0.1:18104')
+  // ipwho.is witness must skip `verifying` line and select `active` line
+  assert.equal(evaluatePac(pacScript, 'https://ipwho.is/', 'ipwho.is'), 'PROXY 127.0.0.1:18104')
 })

@@ -10,8 +10,8 @@ use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -742,28 +742,66 @@ pub(crate) async fn relay_and_track_with_options(
     let (mut cr, mut cw) = client.into_split();
     let (mut ur, mut uw) = upstream.into_split();
 
+    let peer_abort = CancellationToken::new();
+    let half_closed = CancellationToken::new();
+    let started = Instant::now();
+    let last_activity = Arc::new(AtomicU64::new(0));
+
     let rt_up = Arc::clone(&runtime);
     let c_up = Arc::clone(&up_counter);
     let lg_up = lease_guard.clone();
+    let pa_up = peer_abort.clone();
+    let hc_up = half_closed.clone();
+    let act_up = Arc::clone(&last_activity);
+
     let rt_down = Arc::clone(&runtime);
     let c_down = Arc::clone(&down_counter);
     let lg_down = lease_guard.clone();
+    let pa_down = peer_abort.clone();
+    let hc_down = half_closed.clone();
+    let act_down = Arc::clone(&last_activity);
 
     let c2u = async move {
         let mut buf = [0u8; 16 * 1024];
         loop {
-            let n = match cr.read(&mut buf).await {
-                Ok(n) => n,
-                Err(_) => {
-                    let _ = uw.shutdown().await;
-                    break;
-                }
+            let wait = if hc_up.is_cancelled() {
+                HALF_CLOSE_DRAIN_TIMEOUT
+            } else {
+                IDLE_POLL_INTERVAL
+            };
+            let n = tokio::select! {
+                _ = pa_up.cancelled() => break,
+                res = timeout(wait, cr.read(&mut buf)) => match res {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(_)) => {
+                        hc_up.cancel();
+                        let _ = uw.shutdown().await;
+                        break;
+                    }
+                    Err(_) => {
+                        if hc_up.is_cancelled()
+                            || started
+                                .elapsed()
+                                .as_secs()
+                                .saturating_sub(act_up.load(Ordering::Relaxed))
+                                >= BIDIRECTIONAL_IDLE_TIMEOUT_SECS
+                        {
+                            pa_up.cancel();
+                            let _ = uw.shutdown().await;
+                            break;
+                        }
+                        continue;
+                    }
+                },
             };
             if n == 0 {
+                hc_up.cancel();
                 let _ = uw.shutdown().await;
                 break;
             }
+            act_up.store(started.elapsed().as_secs(), Ordering::Relaxed);
             if uw.write_all(&buf[..n]).await.is_err() {
+                pa_up.cancel();
                 let _ = uw.shutdown().await;
                 break;
             }
@@ -772,6 +810,7 @@ pub(crate) async fn relay_and_track_with_options(
             if let Some(ref lg) = lg_up
                 && lg.record_chunk(n as u64)
             {
+                pa_up.cancel();
                 let _ = uw.shutdown().await;
                 break;
             }
@@ -782,18 +821,44 @@ pub(crate) async fn relay_and_track_with_options(
     let u2c = async move {
         let mut buf = [0u8; 16 * 1024];
         loop {
-            let n = match ur.read(&mut buf).await {
-                Ok(n) => n,
-                Err(_) => {
-                    let _ = cw.shutdown().await;
-                    break;
-                }
+            let wait = if hc_down.is_cancelled() {
+                HALF_CLOSE_DRAIN_TIMEOUT
+            } else {
+                IDLE_POLL_INTERVAL
+            };
+            let n = tokio::select! {
+                _ = pa_down.cancelled() => break,
+                res = timeout(wait, ur.read(&mut buf)) => match res {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(_)) => {
+                        hc_down.cancel();
+                        let _ = cw.shutdown().await;
+                        break;
+                    }
+                    Err(_) => {
+                        if hc_down.is_cancelled()
+                            || started
+                                .elapsed()
+                                .as_secs()
+                                .saturating_sub(act_down.load(Ordering::Relaxed))
+                                >= BIDIRECTIONAL_IDLE_TIMEOUT_SECS
+                        {
+                            pa_down.cancel();
+                            let _ = cw.shutdown().await;
+                            break;
+                        }
+                        continue;
+                    }
+                },
             };
             if n == 0 {
+                hc_down.cancel();
                 let _ = cw.shutdown().await;
                 break;
             }
+            act_down.store(started.elapsed().as_secs(), Ordering::Relaxed);
             if cw.write_all(&buf[..n]).await.is_err() {
+                pa_down.cancel();
                 let _ = cw.shutdown().await;
                 break;
             }
@@ -802,6 +867,7 @@ pub(crate) async fn relay_and_track_with_options(
             if let Some(ref lg) = lg_down
                 && lg.record_chunk(n as u64)
             {
+                pa_down.cancel();
                 let _ = cw.shutdown().await;
                 break;
             }
@@ -855,6 +921,132 @@ pub(crate) async fn relay_and_track_with_options(
         down_counter.load(Ordering::Relaxed),
         gate_err,
     );
+}
+
+const HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
+const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(300);
+const BIDIRECTIONAL_IDLE_TIMEOUT_SECS: u64 = 1800;
+
+/// Relays two arbitrary async streams with write-error peer abort, bounded half-close drain (60s),
+/// and bidirectional idle timeout (30 min) so dead/half-closed tunnels never leak sockets or SSH channels.
+pub async fn relay_streams_bounded<A, B>(a: A, b: B, cancel: CancellationToken)
+where
+    A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut ar, mut aw) = tokio::io::split(a);
+    let (mut br, mut bw) = tokio::io::split(b);
+    let peer_abort = CancellationToken::new();
+    let half_closed = CancellationToken::new();
+    let started = Instant::now();
+    let last_activity = Arc::new(AtomicU64::new(0));
+
+    let pa1 = peer_abort.clone();
+    let hc1 = half_closed.clone();
+    let act1 = Arc::clone(&last_activity);
+    let a2b = async move {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            let wait = if hc1.is_cancelled() {
+                HALF_CLOSE_DRAIN_TIMEOUT
+            } else {
+                IDLE_POLL_INTERVAL
+            };
+            let n = tokio::select! {
+                _ = pa1.cancelled() => break,
+                res = timeout(wait, ar.read(&mut buf)) => match res {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(_)) => {
+                        hc1.cancel();
+                        let _ = bw.shutdown().await;
+                        break;
+                    }
+                    Err(_) => {
+                        if hc1.is_cancelled()
+                            || started
+                                .elapsed()
+                                .as_secs()
+                                .saturating_sub(act1.load(Ordering::Relaxed))
+                                >= BIDIRECTIONAL_IDLE_TIMEOUT_SECS
+                        {
+                            pa1.cancel();
+                            let _ = bw.shutdown().await;
+                            break;
+                        }
+                        continue;
+                    }
+                },
+            };
+            if n == 0 {
+                hc1.cancel();
+                let _ = bw.shutdown().await;
+                break;
+            }
+            act1.store(started.elapsed().as_secs(), Ordering::Relaxed);
+            if bw.write_all(&buf[..n]).await.is_err() {
+                pa1.cancel();
+                let _ = bw.shutdown().await;
+                break;
+            }
+        }
+    };
+
+    let pa2 = peer_abort.clone();
+    let hc2 = half_closed.clone();
+    let act2 = Arc::clone(&last_activity);
+    let b2a = async move {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            let wait = if hc2.is_cancelled() {
+                HALF_CLOSE_DRAIN_TIMEOUT
+            } else {
+                IDLE_POLL_INTERVAL
+            };
+            let n = tokio::select! {
+                _ = pa2.cancelled() => break,
+                res = timeout(wait, br.read(&mut buf)) => match res {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(_)) => {
+                        hc2.cancel();
+                        let _ = aw.shutdown().await;
+                        break;
+                    }
+                    Err(_) => {
+                        if hc2.is_cancelled()
+                            || started
+                                .elapsed()
+                                .as_secs()
+                                .saturating_sub(act2.load(Ordering::Relaxed))
+                                >= BIDIRECTIONAL_IDLE_TIMEOUT_SECS
+                        {
+                            pa2.cancel();
+                            let _ = aw.shutdown().await;
+                            break;
+                        }
+                        continue;
+                    }
+                },
+            };
+            if n == 0 {
+                hc2.cancel();
+                let _ = aw.shutdown().await;
+                break;
+            }
+            act2.store(started.elapsed().as_secs(), Ordering::Relaxed);
+            if aw.write_all(&buf[..n]).await.is_err() {
+                pa2.cancel();
+                let _ = aw.shutdown().await;
+                break;
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = cancel.cancelled() => {}
+        _ = async {
+            let _ = tokio::join!(a2b, b2a);
+        } => {}
+    }
 }
 
 pub(crate) async fn read_request_header<S: AsyncRead + Unpin>(stream: &mut S) -> Result<String> {

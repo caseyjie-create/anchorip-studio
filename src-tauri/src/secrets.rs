@@ -139,28 +139,61 @@ pub fn unseal_secret(value: &str) -> String {
 }
 
 #[cfg(not(windows))]
-fn load_or_create_device_key() -> Result<[u8; 32]> {
-    use crate::storage::data_dir;
+fn load_or_create_device_key_at(path: &std::path::Path) -> Result<[u8; 32]> {
     use rand::RngCore;
     use std::fs;
+    use std::io::ErrorKind;
 
+    static DEVICE_KEY_CACHE: parking_lot::Mutex<Option<(std::path::PathBuf, [u8; 32])>> =
+        parking_lot::Mutex::new(None);
+
+    let mut cache_guard = DEVICE_KEY_CACHE.lock();
+    if let Some((cached_path, cached_key)) = cache_guard.as_ref()
+        && cached_path == path
+    {
+        return Ok(*cached_key);
+    }
+
+    match fs::symlink_metadata(path) {
+        Ok(_) => {
+            let bytes = fs::read(path)
+                .map_err(|e| anyhow::anyhow!("无法读取已有主密钥文件 {:?}: {e}", path))?;
+            if bytes.len() != 32 {
+                anyhow::bail!("主密钥文件 {:?} 长度异常（{} 字节），已拒绝覆盖以防凭据丢失", path, bytes.len());
+            }
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes);
+            *cache_guard = Some((path.to_path_buf(), key));
+            Ok(key)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut key = [0u8; 32];
+            rand::thread_rng().fill_bytes(&mut key);
+            let tmp = path.with_extension("key.tmp");
+            fs::write(&tmp, key)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            }
+            fs::rename(&tmp, path)?;
+            *cache_guard = Some((path.to_path_buf(), key));
+            Ok(key)
+        }
+        Err(err) => {
+            anyhow::bail!("检查主密钥文件 {:?} 失败，已拒绝重建以防覆盖: {err}", path)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn load_or_create_device_key() -> Result<[u8; 32]> {
+    use crate::storage::data_dir;
     let path = data_dir()?.join(".device.key");
-    if let Ok(bytes) = fs::read(&path)
-        && bytes.len() == 32
-    {
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&bytes);
-        return Ok(key);
-    }
-    let mut key = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut key);
-    fs::write(&path, key)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(key)
+    load_or_create_device_key_at(&path)
 }
 
 #[cfg(not(windows))]
@@ -459,5 +492,20 @@ mod tests {
             restored.lines[0].lan_password.as_deref(),
             Some("lan_pass_xyz")
         );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn load_or_create_device_key_refuses_to_overwrite_corrupt_file() {
+        let tmp = std::env::temp_dir().join(format!("anchor_key_test_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let key_path = tmp.join(".device.key");
+        let original = b"12345";
+        std::fs::write(&key_path, original).unwrap();
+        let err = load_or_create_device_key_at(&key_path);
+        assert!(err.is_err(), "corrupt key file must return Err");
+        let after = std::fs::read(&key_path).unwrap();
+        assert_eq!(after.as_slice(), original, "corrupt key file must not be overwritten");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

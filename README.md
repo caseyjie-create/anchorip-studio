@@ -13,7 +13,7 @@
 [![Zero VPN Core](https://img.shields.io/badge/Architecture-Zero%20VPN%20Core%20%7C%20Zero%20SysProxy%20Hijack-0ea5e9)](#核心安全与合规红线)
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0-64748b)](./LICENSE)
 
-⬇️ **[⚡ Windows x64 国内高速直下 (v1.3.2 · 8.05 MiB)](https://dl.anchor-ip.cc/releases/1.3.2/AnchorIP-Studio_1.3.2_x64-setup.exe)** · **[🍎 macOS M1–M4 直下 (10.83 MiB)](https://dl.anchor-ip.cc/releases/1.3.2/AnchorIP-Studio_1.3.2_aarch64.dmg)** · **[💻 macOS Intel 直下 (11.60 MiB)](https://dl.anchor-ip.cc/releases/1.3.2/AnchorIP-Studio_1.3.2_x64.dmg)** · **[全部线路 / 扩展 / SHA-256](https://anchor-ip.cc/download/)**
+⬇️ **[⚡ Windows x64 国内高速直下 (v1.3.3 · 8.05 MiB)](https://dl.anchor-ip.cc/releases/1.3.3/AnchorIP-Studio_1.3.3_x64-setup.exe)** · **[🍎 macOS M1–M4 直下 (10.83 MiB)](https://dl.anchor-ip.cc/releases/1.3.3/AnchorIP-Studio_1.3.3_aarch64.dmg)** · **[💻 macOS Intel 直下 (11.60 MiB)](https://dl.anchor-ip.cc/releases/1.3.3/AnchorIP-Studio_1.3.3_x64.dmg)** · **[全部线路 / 扩展 / SHA-256](https://anchor-ip.cc/download/)**
 
 🍺 **macOS 一行无弹窗安装（Homebrew）**：`brew install --cask caseyjie-create/tap/anchorip-studio`
 
@@ -30,7 +30,7 @@
 </p>
 
 > [!TIP]
-> **v1.3.2 正式发布（丝滑安装 + UI 3.5 全量版）**：Windows 安装包内置微软 WebView2 引导器（离线/LTSC 也能稳装）、新装默认关闭开机自启（零首次写注册表减少杀软拦截）、macOS 双架构整包签名并上线 Homebrew Tap 一行安装；同时完整集成 **`:18100` 单端口智能分流总口**、**AI Agent 本地身份底座**（双门禁 MCP + `:18501+` 租借沙盒 + 16 KiB 流量硬断 + 2FA 人工接管）、**全网 ASN 实测口碑雷达**、**50 条批量免入库预检**、**Chrome 127+ 离线 Cookie 桥接**、**纯 Rust `russh` 零部署 SSH 三跳** 与 **手机局域网遥控（`:18198`）**。[前往官网查看全部 40+ 功能全景 →](https://anchor-ip.cc/features/)
+> **v1.3.3 正式发布（1.3.x LTS 长期稳定封板版）**：完成网关内核、桌面后端、UI 3.5 隐私打码、CLI/MCP、浏览器扩展与打包链路 4 路全量审计与加固，并自本版本起自动随 Release 生成完整双语更新日志与 SHA-256 校验表（[查看 CHANGELOG.md](./CHANGELOG.md)）；Windows 安装包内置微软 WebView2 引导器、新装默认关闭开机自启、macOS 双架构整包签名并上线 Homebrew Tap 一行安装；完整集成 **`:18100` 单端口智能分流总口**、**AI Agent 本地身份底座**（双门禁 MCP + `:18501+` 租借沙盒 + 16 KiB 流量硬断 + 2FA 人工接管）、**全网 ASN 实测口碑雷达**、**50 条批量免入库预检**、**Chrome 127+ 离线 Cookie 桥接**、**纯 Rust `russh` 零部署 SSH 三跳** 与 **手机局域网遥控（`:18198`）**。[前往官网查看全部 40+ 功能全景 →](https://anchor-ip.cc/features/)
 
 ---
 
@@ -183,8 +183,8 @@ flowchart LR
 ## 🚀 快速上手（60 秒按场景跑通）
 
 1. **下载安装**：
-   - **Windows x64**：点此 **[⚡ 国内高速直下 v1.3.2（8.05 MiB，内置 WebView2）](https://dl.anchor-ip.cc/releases/1.3.2/AnchorIP-Studio_1.3.2_x64-setup.exe)**，或前往 [官网下载页](https://anchor-ip.cc/download/) / [GitHub Releases](https://github.com/caseyjie-create/anchorip-studio/releases/latest)（无需管理员权限）。
-   - **macOS（Apple Silicon M1–M4 / Intel）**：推荐用 Homebrew 一行丝滑安装（自动清理隔离属性、免 Gatekeeper 报错）：`brew install --cask caseyjie-create/tap/anchorip-studio`；也可直接高速下载 **[M1–M4 DMG](https://dl.anchor-ip.cc/releases/1.3.2/AnchorIP-Studio_1.3.2_aarch64.dmg)** / **[Intel DMG](https://dl.anchor-ip.cc/releases/1.3.2/AnchorIP-Studio_1.3.2_x64.dmg)**，如 macOS 15 Sequoia 提示「已损坏」，拖入「应用程序」后执行一次 `xattr -cr "/Applications/AnchorIP Studio.app"` 即可正常打开。
+   - **Windows x64**：点此 **[⚡ 国内高速直下 v1.3.3（8.05 MiB，内置 WebView2）](https://dl.anchor-ip.cc/releases/1.3.3/AnchorIP-Studio_1.3.3_x64-setup.exe)**，或前往 [官网下载页](https://anchor-ip.cc/download/) / [GitHub Releases](https://github.com/caseyjie-create/anchorip-studio/releases/latest)（无需管理员权限）。
+   - **macOS（Apple Silicon M1–M4 / Intel）**：推荐用 Homebrew 一行丝滑安装（自动清理隔离属性、免 Gatekeeper 报错）：`brew install --cask caseyjie-create/tap/anchorip-studio`；也可直接高速下载 **[M1–M4 DMG](https://dl.anchor-ip.cc/releases/1.3.3/AnchorIP-Studio_1.3.3_aarch64.dmg)** / **[Intel DMG](https://dl.anchor-ip.cc/releases/1.3.3/AnchorIP-Studio_1.3.3_x64.dmg)**，如 macOS 15 Sequoia 提示「已损坏」，拖入「应用程序」后执行一次 `xattr -cr "/Applications/AnchorIP Studio.app"` 即可正常打开。
 2. **接入第一条静态住宅 IP**：点击「添加专线」，粘贴任意代理格式（`socks5://...`、`http://...`、`ip:port:user:pass`）；已有 Clash / Mihomo / v2rayN 选 **常规两跳（免买跳板 VPS）**，海外网络直接选 **直连模式**，自动完成 5 项纯净度验货并开启精确 IP 锁。
 3. **按你的高频场景任选一条路线**：
    - **路线 A（Cursor / Safari / CLI / WSL2 / Docker 全机零 PAC 分流）**：在「分流与场景」顶部开启 **`:18100` 智能分流总口**，勾选 Claude / ChatGPT 等站点，指向 `http://127.0.0.1:18100` 或终端执行 `anchor run -- claude`；

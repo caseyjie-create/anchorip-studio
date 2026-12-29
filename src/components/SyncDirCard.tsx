@@ -313,7 +313,22 @@ export function SyncDirCard({
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             {result.status === 'conflict' ? <AlertTriangle size={13} /> : <CheckCircle2 size={13} />}
-            <span>{result.message}</span>
+            <span>
+              {bi(
+                result.message,
+                result.status === 'pushed'
+                  ? 'Encrypted config snapshot pushed to sync directory.'
+                  : result.status === 'pulled'
+                    ? 'Config synced from directory and applied locally.'
+                    : result.status === 'up_to_date'
+                      ? 'Already up to date with sync directory.'
+                      : result.status === 'conflict'
+                        ? 'Sync conflict detected — choose which version to keep below.'
+                        : result.status === 'empty'
+                          ? 'No sync snapshot found in directory yet.'
+                          : result.message,
+              )}
+            </span>
           </div>
           {result.conflictBackupPath && (
             <div className="muted mono" style={{ fontSize: 11 }}>

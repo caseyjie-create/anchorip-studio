@@ -524,14 +524,18 @@ async function getWebrtcPolicy() {
 }
 
 function formatProbeAge(probe) {
-  if (!probe) return '未体检'
+  if (!probe) return IS_EN ? 'unverified' : '未体检'
   const raw = probe.sentinelCheckedAt || probe.probedAt
   const ts = raw ? Date.parse(raw) : NaN
-  if (!Number.isFinite(ts)) return '未体检'
+  if (!Number.isFinite(ts)) return IS_EN ? 'unverified' : '未体检'
   const secs = Math.max(0, Math.floor((Date.now() - ts) / 1000))
-  if (secs < 60) return `${secs}秒前核验`
-  if (secs < 3600) return `${Math.floor(secs / 60)}分钟前核验`
-  return `${Math.floor(secs / 3600)}小时前（待复核）`
+  if (secs < 60) return IS_EN ? `verified ${secs}s ago` : `${secs}秒前核验`
+  if (secs < 3600) {
+    const mins = Math.floor(secs / 60)
+    return IS_EN ? `verified ${mins}m ago` : `${mins}分钟前核验`
+  }
+  const hrs = Math.floor(secs / 3600)
+  return IS_EN ? `${hrs}h ago (stale)` : `${hrs}小时前（待复核）`
 }
 
 async function loadStorage() {
@@ -675,11 +679,17 @@ async function refreshAll() {
     const sovPill = $('sovereignty-pill')
     if (sovPill) {
       if (sovereignty.hijackedByOther) {
-        sovPill.textContent = '🔴 代理权被其他扩展抢占！'
+        sovPill.textContent = IS_EN
+          ? '🔴 Proxy hijacked by another extension!'
+          : '🔴 代理权被其他扩展抢占！'
       } else if (cfg.pacEnabled && sovereignty.ownedByUs) {
-        sovPill.textContent = '🛡️ 代理控制权：AnchorIP 独占'
+        sovPill.textContent = IS_EN
+          ? '🛡️ Proxy Control: AnchorIP Exclusive'
+          : '🛡️ 代理控制权：AnchorIP 独占'
       } else {
-        sovPill.textContent = '⚪ 代理控制权：待启用 PAC'
+        sovPill.textContent = IS_EN
+          ? '⚪ Proxy Control: Enable PAC'
+          : '⚪ 代理控制权：待启用 PAC'
       }
     }
 
@@ -688,16 +698,22 @@ async function refreshAll() {
       const locked = webrtcVal?.value === 'disable_non_proxied_udp' && !webrtcVal?.hijacked
       webrtcBtn.dataset.locked = locked ? '1' : '0'
       webrtcBtn.textContent = webrtcVal?.hijacked
-        ? '🔴 WebRTC 被其他扩展占用'
+        ? IS_EN
+          ? '🔴 WebRTC locked by another extension'
+          : '🔴 WebRTC 被其他扩展占用'
         : locked
-          ? '🛡️ WebRTC 防漏：已锁'
-          : '⚠️ 开启 WebRTC 防漏'
+          ? IS_EN
+            ? '🛡️ WebRTC Guard: Locked'
+            : '🛡️ WebRTC 防漏：已锁'
+          : IS_EN
+            ? '⚠️ Enable WebRTC Guard'
+            : '⚠️ 开启 WebRTC 防漏'
     }
 
     const activeUrl = tabs?.[0]?.url || ''
     currentDomain = extractWebHostname(activeUrl)
     currentRootDomain = extractRootDomain(currentDomain)
-    $('cur-domain').textContent = currentDomain || '非网页标签'
+    $('cur-domain').textContent = currentDomain || (IS_EN ? 'Browser page' : '非网页标签')
 
     const rootBtn = $('bind-root-btn')
     const subBtn = $('bind-btn')
@@ -706,17 +722,21 @@ async function refreshAll() {
     subBtn.disabled = !currentDomain
     unbindBtn.disabled = !currentDomain
     if (currentRootDomain && currentRootDomain !== currentDomain) {
-      rootBtn.textContent = `整站走固定 IP (*.${currentRootDomain})`
+      rootBtn.textContent = IS_EN
+        ? `Route site (*.${currentRootDomain})`
+        : `整站走固定 IP (*.${currentRootDomain})`
       subBtn.classList.remove('hidden')
     } else {
-      rootBtn.textContent = '当前网站走此固定 IP'
+      rootBtn.textContent = IS_EN ? 'Route this site to fixed IP' : '当前网站走此固定 IP'
       subBtn.classList.add('hidden')
     }
 
     currentBundle = findBundleForDomain(currentDomain)
     const bundleBtn = $('bundle-btn')
     if (currentBundle && currentBundle.domains.length > 1) {
-      bundleBtn.textContent = `一键绑定「${currentBundle.name}」(${currentBundle.domains.length} 个关联域名)`
+      bundleBtn.textContent = IS_EN
+        ? `Bind bundle "${currentBundle.name}" (${currentBundle.domains.length} domains)`
+        : `一键绑定「${currentBundle.name}」(${currentBundle.domains.length} 个关联域名)`
       bundleBtn.classList.remove('hidden')
     } else {
       bundleBtn.classList.add('hidden')
@@ -727,14 +747,14 @@ async function refreshAll() {
     if (activeLines.length === 0) {
       const placeholder = document.createElement('option')
       placeholder.value = ''
-      placeholder.textContent = '暂无可用固定专线'
+      placeholder.textContent = IS_EN ? 'No active fixed lines' : '暂无可用固定专线'
       select.appendChild(placeholder)
     } else {
       for (const line of activeLines) {
         const probe = status.probes?.[line.id]
         const opt = document.createElement('option')
         opt.value = line.id
-        opt.textContent = `${line.name} (:${line.localPort})${!line.enabled ? ' [已禁用]' : ''}${probe?.exitIp ? ` · ${probe.exitIp} (${probe.grade})` : ''}`
+        opt.textContent = `${line.name} (:${line.localPort})${!line.enabled ? (IS_EN ? ' [Disabled]' : ' [已禁用]') : ''}${probe?.exitIp ? ` · ${probe.exitIp} (${probe.grade})` : ''}`
         select.appendChild(opt)
       }
     }
@@ -747,7 +767,9 @@ async function refreshAll() {
     if (!currentDomain) {
       currentTempPattern = null
       currentMatchedRuleDomain = null
-      $('cur-match').textContent = '⚪ 当前为浏览器内置页或本地回环页（不走外部代理）'
+      $('cur-match').textContent = IS_EN
+        ? '⚪ Built-in browser or loopback page (not proxied)'
+        : '⚪ 当前为浏览器内置页或本地回环页（不走外部代理）'
       if ($('cur-attribution')) $('cur-attribution').textContent = ''
       $('cur-observe').textContent = ''
     } else {
@@ -767,29 +789,46 @@ async function refreshAll() {
         const a = obs.ruleAttribution
         if (a.source === 'temp_override') {
           const leftMins = a.expiresAt ? Math.max(1, Math.ceil((Date.parse(a.expiresAt) - Date.now()) / 60000)) : 15
-          attrEl.textContent = `规则归因：⏱ 15分钟临时试走 (${a.ruleDomain} → ${a.lineName || a.lineId}，剩余约 ${leftMins} 分钟)`
+          attrEl.textContent = IS_EN
+            ? `Rule: ⏱ 15m temp route (${a.ruleDomain} → ${a.lineName || a.lineId}, ~${leftMins}m left)`
+            : `规则归因：⏱ 15分钟临时试走 (${a.ruleDomain} → ${a.lineName || a.lineId}，剩余约 ${leftMins} 分钟)`
         } else if (a.source === 'bypass') {
-          attrEl.textContent = `规则归因：⚡ 省流排除直连 (${a.ruleDomain})`
+          attrEl.textContent = IS_EN
+            ? `Rule: ⚡ Direct bypass (${a.ruleDomain})`
+            : `规则归因：⚡ 省流排除直连 (${a.ruleDomain})`
         } else if (a.source === 'pac_rule') {
-          attrEl.textContent = `规则归因：📌 永久 PAC 规则 (${a.ruleDomain} → ${a.lineName || a.lineId})`
+          attrEl.textContent = IS_EN
+            ? `Rule: 📌 Permanent PAC rule (${a.ruleDomain} → ${a.lineName || a.lineId})`
+            : `规则归因：📌 永久 PAC 规则 (${a.ruleDomain} → ${a.lineName || a.lineId})`
         } else {
-          attrEl.textContent = '规则归因：默认未命中（沿用当前网络）'
+          attrEl.textContent = IS_EN
+            ? 'Rule: Unmatched (default network)'
+            : '规则归因：默认未命中（沿用当前网络）'
         }
       }
       if (cfg.pacEnabled && sovereignty.hijackedByOther) {
         verdictCard.className = 'card verdict-err'
-        $('cur-match').textContent = '🔴 代理控制权被其他扩展抢占（当前未走固定 IP！）'
-        lockAlert.textContent =
-          '🔴 严重警告：检测到 SwitchyOmega / ZeroOmega / 其他代理扩展或系统策略接管了浏览器代理设置，AnchorIP PAC 当前无法生效！请停用冲突的代理扩展后重新启用。'
+        $('cur-match').textContent = IS_EN
+          ? '🔴 Proxy controlled by another extension (not on fixed IP!)'
+          : '🔴 代理控制权被其他扩展抢占（当前未走固定 IP！）'
+        lockAlert.textContent = IS_EN
+          ? '🔴 Warning: Another proxy extension or policy controls browser proxy settings. Disable conflicting extensions and re-enable PAC.'
+          : '🔴 严重警告：检测到 SwitchyOmega / ZeroOmega / 其他代理扩展或系统策略接管了浏览器代理设置，AnchorIP PAC 当前无法生效！请停用冲突的代理扩展后重新启用。'
         lockAlert.classList.remove('hidden')
       } else if (obs.bypassedBy && !obs.tempOverride) {
         verdictCard.className = 'card verdict-warn'
         if (obs.overriddenPacRule) {
-          $('cur-match').textContent = `⚠️ 直连覆盖：已被省流规则 (${obs.bypassedBy}) 置顶改为直连`
-          lockAlert.textContent = `⚠️ 当前域名虽在分流名单中，但命中了省流排除规则「${obs.bypassedBy}」，已优先直连（未走固定 IP）！如需走固定出口，请在客户端将其移出省流排除。`
+          $('cur-match').textContent = IS_EN
+            ? `⚠️ Bypass override: forced DIRECT by ${obs.bypassedBy}`
+            : `⚠️ 直连覆盖：已被省流规则 (${obs.bypassedBy}) 置顶改为直连`
+          lockAlert.textContent = IS_EN
+            ? `⚠️ This host matches bypass rule "${obs.bypassedBy}", overriding its fixed-IP rule to DIRECT.`
+            : `⚠️ 当前域名虽在分流名单中，但命中了省流排除规则「${obs.bypassedBy}」，已优先直连（未走固定 IP）！如需走固定出口，请在客户端将其移出省流排除。`
           lockAlert.classList.remove('hidden')
         } else {
-          $('cur-match').textContent = `🟠 省流直连中（命中排除规则 ${obs.bypassedBy}）`
+          $('cur-match').textContent = IS_EN
+            ? `🟠 Data-saver DIRECT bypass (${obs.bypassedBy})`
+            : `🟠 省流直连中（命中排除规则 ${obs.bypassedBy}）`
         }
       } else if (matched) {
         const line = activeLines.find((l) => l.id === matched.lineId)
@@ -801,49 +840,83 @@ async function refreshAll() {
         if (line) select.value = matched.lineId
         if (snap?.gateState === 'pausedByLock') {
           verdictCard.className = 'card verdict-err'
-          $('cur-match').textContent = `🔴 已触发防漂移断网拦截：${line?.name || ''}`
-          lockAlert.textContent = `🔴 专线「${line?.name || ''}」已触发防漂移物理熔断，已拦截流量！请在 AnchorIP Studio 确认更换出口后恢复。`
+          $('cur-match').textContent = IS_EN
+            ? `🔴 Drift lock blocked: ${line?.name || ''}`
+            : `🔴 已触发防漂移断网拦截：${line?.name || ''}`
+          lockAlert.textContent = IS_EN
+            ? `🔴 Line "${line?.name || ''}" is paused by drift lock (Fail-Closed). Confirm exit swap in AnchorIP Studio to resume.`
+            : `🔴 专线「${line?.name || ''}」已触发防漂移物理熔断，已拦截流量！请在 AnchorIP Studio 确认更换出口后恢复。`
           lockAlert.classList.remove('hidden')
         } else if (snap?.gateState === 'verifying') {
           verdictCard.className = 'card verdict-warn'
-          $('cur-match').textContent = `🟡 零真空复核中（放行前核验出口一致性）：${line?.name || ''}`
-          lockAlert.textContent = `🟡 专线「${line?.name || ''}」正在开机/唤醒复核中，核验通过前暂不放行连接（约 1~2 秒）。`
+          $('cur-match').textContent = IS_EN
+            ? `🟡 Verifying exit before opening gate: ${line?.name || ''}`
+            : `🟡 零真空复核中（放行前核验出口一致性）：${line?.name || ''}`
+          lockAlert.textContent = IS_EN
+            ? `🟡 Line "${line?.name || ''}" is verifying exit consistency; connections held briefly.`
+            : `🟡 专线「${line?.name || ''}」正在开机/唤醒复核中，核验通过前暂不放行连接（约 1~2 秒）。`
           lockAlert.classList.remove('hidden')
         } else if (!line || !line.enabled || !snap?.listening) {
           verdictCard.className = 'card verdict-err'
-          $('cur-match').textContent = `🔴 绑定专线未启用（防漏阻断中）`
-          lockAlert.textContent = `🔴 绑定的专线「${line?.name || '已删除'}」当前未启用，已按防漏策略阻断直连！请改绑可用专线或在客户端启用。`
+          $('cur-match').textContent = IS_EN
+            ? '🔴 Bound line unavailable (Fail-Closed :9)'
+            : `🔴 绑定专线未启用（防漏阻断中）`
+          lockAlert.textContent = IS_EN
+            ? `🔴 Bound line "${line?.name || 'deleted'}" is unavailable — direct fallback blocked.`
+            : `🔴 绑定的专线「${line?.name || '已删除'}」当前未启用，已按防漏策略阻断直连！请改绑可用专线或在客户端启用。`
           lockAlert.classList.remove('hidden')
         } else if (snap?.gateState === 'pausedManual') {
           verdictCard.className = 'card verdict-warn'
-          $('cur-match').textContent = `🟠 专线「${line.name}」手动暂停中`
-          lockAlert.textContent = `🟠 专线「${line.name}」当前处于手动暂停状态，已阻断连接。`
+          $('cur-match').textContent = IS_EN
+            ? `🟠 Line "${line.name}" manually paused`
+            : `🟠 专线「${line.name}」手动暂停中`
+          lockAlert.textContent = IS_EN
+            ? `🟠 Line "${line.name}" is paused manually — connections blocked.`
+            : `🟠 专线「${line.name}」当前处于手动暂停状态，已阻断连接。`
           lockAlert.classList.remove('hidden')
         } else if (!cfg.pacEnabled || !sovereignty.ownedByUs) {
           verdictCard.className = 'card verdict-warn'
-          $('cur-match').textContent = `⚠️ 已绑定「${line.name}」，但尚未开启下方 PAC 分流开关！`
+          $('cur-match').textContent = IS_EN
+            ? `⚠️ Bound to "${line.name}", but PAC switch below is Off`
+            : `⚠️ 已绑定「${line.name}」，但尚未开启下方 PAC 分流开关！`
         } else if (probe?.rotationDetected) {
           verdictCard.className = 'card verdict-err'
-          $('cur-match').textContent = `🔴 疑似伪静态/轮换出口：${probe.exitIp || ''} · ${line.name}`
-          lockAlert.textContent = `🔴 检测到该线路多源/二次建连吐出多个出口 IP，疑似轮换代理，请勿用于高敏账号！`
+          $('cur-match').textContent = IS_EN
+            ? `🔴 Rotating exit suspected: ${probe.exitIp || ''} · ${line.name}`
+            : `🔴 疑似伪静态/轮换出口：${probe.exitIp || ''} · ${line.name}`
+          lockAlert.textContent = IS_EN
+            ? '🔴 Multiple exit IPs detected on double-check — avoid using for sensitive accounts!'
+            : `🔴 检测到该线路多源/二次建连吐出多个出口 IP，疑似轮换代理，请勿用于高敏账号！`
           lockAlert.classList.remove('hidden')
         } else if (!probe?.ok || ageSecs > 300) {
           verdictCard.className = 'card verdict-warn'
-          $('cur-match').textContent = `🟡 待复核（${formatProbeAge(probe)}）：${probe?.exitIp || line.lockedIp || '—'} · ${line.name}`
+          $('cur-match').textContent = IS_EN
+            ? `🟡 Needs re-verify (${formatProbeAge(probe)}): ${probe?.exitIp || line.lockedIp || '—'} · ${line.name}`
+            : `🟡 待复核（${formatProbeAge(probe)}）：${probe?.exitIp || line.lockedIp || '—'} · ${line.name}`
         } else if (conns.length > 0) {
           verdictCard.className = 'card verdict-ok'
-          $('cur-match').textContent = `🟢 网关已实证：${probe.exitIp || line.lockedIp} [${probe.countryCode || 'IP'}] · ${formatProbeAge(probe)}`
+          $('cur-match').textContent = IS_EN
+            ? `🟢 Gateway verified: ${probe.exitIp || line.lockedIp} [${probe.countryCode || 'IP'}] · ${formatProbeAge(probe)}`
+            : `🟢 网关已实证：${probe.exitIp || line.lockedIp} [${probe.countryCode || 'IP'}] · ${formatProbeAge(probe)}`
         } else {
           verdictCard.className = 'card verdict-ok'
-          $('cur-match').textContent = `🔵 规则已就绪（${formatProbeAge(probe)}）：${probe.exitIp || line.lockedIp} · 刷新页面产生实测命中`
+          $('cur-match').textContent = IS_EN
+            ? `🔵 Rule ready (${formatProbeAge(probe)}): ${probe.exitIp || line.lockedIp} · reload tab to verify`
+            : `🔵 规则已就绪（${formatProbeAge(probe)}）：${probe.exitIp || line.lockedIp} · 刷新页面产生实测命中`
         }
       } else {
-        $('cur-match').textContent = '⚪ 未绑定固定专线（沿用原网络）'
+        $('cur-match').textContent = IS_EN
+          ? '⚪ Not bound to a fixed line (default network)'
+          : '⚪ 未绑定固定专线（沿用原网络）'
       }
       const conns = obs.connections || []
       $('cur-observe').textContent = conns.length
-        ? `实测走流记录：最近 ${conns.length} 条请求已通过 ${conns[0].lineName} 转发`
-        : '刷新网页后这里将实时显示命中该端口的连接数'
+        ? IS_EN
+          ? `Recent hits: ${conns.length} request(s) via ${conns[0].lineName}`
+          : `实测走流记录：最近 ${conns.length} 条请求已通过 ${conns[0].lineName} 转发`
+        : IS_EN
+          ? 'Reload this tab to see live requests hit the fixed port.'
+          : '刷新网页后这里将实时显示命中该端口的连接数'
     }
     await refreshSubdomainSniffer()
     notifyBackground('UPDATE_BADGE')
@@ -961,7 +1034,13 @@ function openSuggestionConfirm(presetId, host) {
 async function refreshSubdomainSniffer() {
   const toggleBtn = $('sniff-toggle')
   if (toggleBtn) {
-    toggleBtn.textContent = cfg.sniffEnabled ? '扫描：开' : '扫描：关'
+    toggleBtn.textContent = cfg.sniffEnabled
+      ? IS_EN
+        ? 'Scan: On'
+        : '扫描：开'
+      : IS_EN
+        ? 'Scan: Off'
+        : '扫描：关'
   }
   const unboundWrap = $('sniff-unbound-wrap')
   const boundWrap = $('sniff-bound-wrap')
@@ -974,7 +1053,9 @@ async function refreshSubdomainSniffer() {
   if (!cfg.sniffEnabled) {
     unboundWrap.classList.add('hidden')
     boundWrap.classList.add('hidden')
-    summaryEl.textContent = '已关闭当前页子域名防漏嗅探（纯本地开关）。'
+    summaryEl.textContent = IS_EN
+      ? 'Subdomain leak sniffer is paused (local setting).'
+      : '已关闭当前页子域名防漏嗅探（纯本地开关）。'
     return
   }
 
@@ -984,7 +1065,9 @@ async function refreshSubdomainSniffer() {
   if (!hosts.length) {
     unboundWrap.classList.add('hidden')
     boundWrap.classList.add('hidden')
-    summaryEl.textContent = '当前页暂无第三方伴生域名（或为浏览器内置页面）。'
+    summaryEl.textContent = IS_EN
+      ? 'No third-party companion hosts on this tab.'
+      : '当前页暂无第三方伴生域名（或为浏览器内置页面）。'
     return
   }
 
@@ -1005,8 +1088,15 @@ async function refreshSubdomainSniffer() {
     else unboundHosts.push(h)
   }
 
-  const bypassSuffix = bypassedHosts.length > 0 ? ` · ${bypassedHosts.length} 个省流直连` : ''
-  summaryEl.textContent = `共发现 ${hosts.length} 个伴生域：${boundHosts.length} 个已走固定 IP · ${unboundHosts.length} 个未绑定${bypassSuffix}。`
+  const bypassSuffix =
+    bypassedHosts.length > 0
+      ? IS_EN
+        ? ` · ${bypassedHosts.length} direct bypass`
+        : ` · ${bypassedHosts.length} 个省流直连`
+      : ''
+  summaryEl.textContent = IS_EN
+    ? `Found ${hosts.length} companion host(s): ${boundHosts.length} fixed IP · ${unboundHosts.length} unbound${bypassSuffix}.`
+    : `共发现 ${hosts.length} 个伴生域：${boundHosts.length} 个已走固定 IP · ${unboundHosts.length} 个未绑定${bypassSuffix}。`
   const canSuggest = Boolean(
     currentBundle?.presetId && latestStatus?.ruleSuggestionsEnabled !== false,
   )
@@ -1024,13 +1114,14 @@ async function refreshSubdomainSniffer() {
       label.title = h
 
       const actions = document.createElement('div')
-      actions.className = 'row'
-      actions.style.gap = '4px'
+      actions.className = 'row gap-4'
 
       const addBtn = document.createElement('button')
       addBtn.className = 'mini-btn'
-      addBtn.textContent = '+ 补绑'
-      addBtn.title = `将 ${extractRootDomain(h) || h} 加入当前固定 IP 的 PAC 规则`
+      addBtn.textContent = IS_EN ? '+ Bind' : '+ 补绑'
+      addBtn.title = IS_EN
+        ? `Add ${extractRootDomain(h) || h} to the current fixed-IP PAC rules`
+        : `将 ${extractRootDomain(h) || h} 加入当前固定 IP 的 PAC 规则`
       addBtn.addEventListener('click', () => {
         void bindTargetDomain(extractRootDomain(h) || h)
       })
@@ -1039,8 +1130,10 @@ async function refreshSubdomainSniffer() {
       if (canSuggest) {
         const sugBtn = document.createElement('button')
         sugBtn.className = 'mini-btn'
-        sugBtn.textContent = '贡献规则'
-        sugBtn.title = `显式提交到「${currentBundle.name}」公共规则建议（提交前会先预览确认）`
+        sugBtn.textContent = IS_EN ? 'Suggest' : '贡献规则'
+        sugBtn.title = IS_EN
+          ? `Submit a public rule suggestion for "${currentBundle.name}" (previewed before sending)`
+          : `显式提交到「${currentBundle.name}」公共规则建议（提交前会先预览确认）`
         sugBtn.addEventListener('click', () => {
           openSuggestionConfirm(currentBundle.presetId, h)
         })
@@ -1272,7 +1365,15 @@ $('pac-toggle').addEventListener('click', async () => {
           ? 'Local PAC routing enabled (auto-syncs every minute).'
           : '已本地生成并启用 PAC 自动分流（后续变更每分钟自动同步）',
       )
+    } else {
+      await syncAndApplyLocalPac(true)
+      showMsg(
+        IS_EN
+          ? 'Local PAC routing enabled (auto-syncs every minute).'
+          : '已本地生成并启用 PAC 自动分流（后续变更每分钟自动同步）',
+      )
     }
+    await refreshAll()
   } catch (err) {
     showMsg(err.message, true)
   }
@@ -1285,13 +1386,25 @@ $('webrtc-toggle')?.addEventListener('click', () => {
     if (chrome.runtime.lastError || !res?.ok) {
       showMsg(
         res?.hijacked
-          ? 'WebRTC 策略当前被其他浏览器扩展或企业策略抢占，请先停用冲突扩展'
-          : '无法修改浏览器 WebRTC 策略（可能被其他扩展或系统策略锁定）',
+          ? IS_EN
+            ? 'WebRTC policy is controlled by another extension or policy. Disable conflicts first.'
+            : 'WebRTC 策略当前被其他浏览器扩展或企业策略抢占，请先停用冲突扩展'
+          : IS_EN
+            ? 'Unable to update WebRTC policy (may be locked by another extension or policy).'
+            : '无法修改浏览器 WebRTC 策略（可能被其他扩展或系统策略锁定）',
         true,
       )
       void refreshAll()
     } else {
-      showMsg(next ? '已锁定 WebRTC 防泄漏（禁止非代理 UDP 直连）' : '已恢复浏览器默认 WebRTC 策略')
+      showMsg(
+        next
+          ? IS_EN
+            ? 'WebRTC leak guard locked (non-proxied UDP disabled).'
+            : '已锁定 WebRTC 防泄漏（禁止非代理 UDP 直连）'
+          : IS_EN
+            ? 'Restored default WebRTC policy.'
+            : '已恢复浏览器默认 WebRTC 策略',
+      )
       void refreshAll()
     }
   })
@@ -1333,7 +1446,10 @@ function sendRuntimeMessageAsync(payload) {
 
 $('deep-sniff-btn')?.addEventListener('click', async () => {
   if (!chrome.permissions?.request || !chrome.permissions?.contains) {
-    showMsg('当前浏览器不支持可选权限申请', true)
+    showMsg(
+      IS_EN ? 'Optional permissions are not supported by this browser.' : '当前浏览器不支持可选权限申请',
+      true,
+    )
     return
   }
   const permSpec = {
@@ -1345,18 +1461,31 @@ $('deep-sniff-btn')?.addEventListener('click', async () => {
     if (hasPerm) {
       await chrome.permissions.remove(permSpec)
       await sendRuntimeMessageAsync({ type: 'DISABLE_DEEP_SNIFF' })
-      showMsg('已关闭深度实时监听权限，回到零权限瞬时扫描模式')
+      showMsg(
+        IS_EN
+          ? 'Deep live listener disabled — back to zero-permission instant scan.'
+          : '已关闭深度实时监听权限，回到零权限瞬时扫描模式',
+      )
       await refreshSubdomainSniffer()
       return
     }
     const granted = await chrome.permissions.request(permSpec)
     if (granted) {
       await sendRuntimeMessageAsync({ type: 'ENABLE_DEEP_SNIFF' })
-      showMsg('已开启深度实时监听（仅存会话内存，关闭浏览器即清零，绝不自动上传）')
+      showMsg(
+        IS_EN
+          ? 'Deep live listener enabled (session memory only, never uploaded).'
+          : '已开启深度实时监听（仅存会话内存，关闭浏览器即清零，绝不自动上传）',
+      )
       await refreshSubdomainSniffer()
     }
   } catch (err) {
-    showMsg(`切换深度监听权限失败：${err?.message || err}`, true)
+    showMsg(
+      IS_EN
+        ? `Failed to toggle deep listener: ${err?.message || err}`
+        : `切换深度监听权限失败：${err?.message || err}`,
+      true,
+    )
   }
 })
 
@@ -1374,7 +1503,11 @@ $('suggest-submit')?.addEventListener('click', async () => {
     })
     $('suggest-confirm-box').classList.add('hidden')
     pendingSuggestion = null
-    showMsg(res.message || '已提交公共规则建议，感谢贡献！')
+    showMsg(
+      IS_EN
+        ? 'Public rule suggestion submitted. Thank you!'
+        : res.message || '已提交公共规则建议，感谢贡献！',
+    )
   } catch (err) {
     showMsg(err.message, true)
   }

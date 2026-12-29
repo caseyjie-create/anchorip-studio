@@ -1,19 +1,32 @@
-import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { writePosixZip } from './lib/zip-writer.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, '..')
 const extDir = join(root, 'packages', 'browser-extension')
-const outDir = join(root, 'dist', 'chrome-web-store')
+const defaultOutDir = join(root, 'dist', 'chrome-web-store')
 
-const manifestPath = join(extDir, 'manifest.json')
-const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+const rootPkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+const manifest = JSON.parse(readFileSync(join(extDir, 'manifest.json'), 'utf8'))
 const version = manifest.version
 
 if (!/^\d+\.\d+\.\d+$/.test(version)) {
   throw new Error(`Invalid manifest version: ${version}`)
+}
+if (version !== rootPkg.version) {
+  throw new Error(
+    `Chrome/Edge manifest version (${version}) does not match root package.json (${rootPkg.version})`,
+  )
+}
+
+function parseOutArg(argv) {
+  const idx = argv.indexOf('--out')
+  if (idx >= 0 && idx + 1 < argv.length) {
+    return resolve(process.cwd(), argv[idx + 1])
+  }
+  return null
 }
 
 // Strict runtime whitelist — excludes README.md, tests, and OS clutter.
@@ -73,35 +86,20 @@ if (/\sstyle=|\son[a-z]+=/i.test(popupHtml)) {
   throw new Error('Store policy guard failed: inline style or event handler in popup.html')
 }
 
-// 4. Create clean POSIX-slash ZIP via Python zipfile (deterministic & Chrome Web Store compliant)
-mkdirSync(outDir, { recursive: true })
-const zipName = `AnchorIP-Studio-Chrome-Web-Store_v${version}.zip`
-const zipPath = join(outDir, zipName)
+// 4. Create clean POSIX-slash ZIP via pure Node.js (zero Python dependency)
+const customOut = parseOutArg(process.argv.slice(2))
+const zipPath = customOut || join(defaultOutDir, `AnchorIP-Studio-Chrome-Web-Store_v${version}.zip`)
+mkdirSync(dirname(zipPath), { recursive: true })
 
-const pyScript = `
-import os, sys, zipfile
-ext_dir = sys.argv[1]
-zip_path = sys.argv[2]
-files = sys.argv[3:]
-with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-    for rel in files:
-        full = os.path.join(ext_dir, rel.replace('/', os.sep))
-        info = zipfile.ZipInfo(rel)
-        info.date_time = (2026, 12, 28, 0, 0, 0)
-        info.compress_type = zipfile.ZIP_DEFLATED
-        info.external_attr = 0o644 << 16
-        with open(full, 'rb') as f:
-            zf.writestr(info, f.read())
-with zipfile.ZipFile(zip_path, 'r') as zf:
-    names = zf.namelist()
-    print(f'Verified {len(names)} entries in {zip_path}:')
-    for n in names:
-        print('  -', n)
-`
-
-execFileSync('python', ['-c', pyScript, extDir, zipPath, ...runtimeFiles], {
-  stdio: 'inherit',
+const stored = writePosixZip({
+  baseDir: extDir,
+  entries: runtimeFiles,
+  outPath: zipPath,
 })
+console.log(`Verified ${stored.length} POSIX-slash entries in ${zipPath}:`)
+for (const name of stored) {
+  console.log(`  - ${name}`)
+}
 
 const bytes = statSync(zipPath).size
 console.log(`Built Chrome Web Store package: ${zipPath} (${(bytes / 1024).toFixed(1)} KiB)`)

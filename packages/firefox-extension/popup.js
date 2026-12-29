@@ -36,14 +36,18 @@ function parsePair(raw) {
   if (idx < 0) return { port: 18199, token: s }
   const port = Number(s.slice(0, idx).trim())
   return {
-    port: Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : 18199,
+    port: Number.isInteger(port) && port > 0 && port <= 65535 ? port : 18199,
     token: s.slice(idx + 1).trim(),
   }
 }
 
+let renderSeq = 0
+
 async function render() {
+  const seq = ++renderSeq
   const saved = await browser.storage.local.get(['studioPort', 'studioToken', 'containerMap'])
-  const containerMap = saved.containerMap || {}
+  if (seq !== renderSeq) return
+  let containerMap = saved.containerMap || {}
   const root = $('containers')
   const statusEl = $('status')
   const connPill = $('conn-pill')
@@ -73,19 +77,35 @@ async function render() {
   }
 
   const res = await browser.runtime.sendMessage({ type: 'FETCH_STUDIO_LINES' })
+  if (seq !== renderSeq) return
   if (!res?.ok) {
+    const isAuthErr = res?.status === 401 || res?.status === 403
     stepsEl.classList.remove('hidden')
-    retryBtn.classList.remove('hidden')
-    connPill.textContent = IS_ZH ? '桌面端离线' : 'Offline'
+    if (isAuthErr) retryBtn.classList.add('hidden')
+    else retryBtn.classList.remove('hidden')
+    connPill.textContent = isAuthErr
+      ? IS_ZH
+        ? '配对失效'
+        : 'Auth Failed'
+      : IS_ZH
+        ? '桌面端离线'
+        : 'Offline'
     connPill.className = 'pill'
     statusEl.className = 'status warn'
-    statusEl.textContent = IS_ZH
-      ? `本机 127.0.0.1:${saved.studioPort || 18199} 暂未检测到 AnchorIP Studio（${res?.error || '未启动'}）。启动桌面端后点击「重试连接本机」。`
-      : `AnchorIP Studio is not reachable on 127.0.0.1:${saved.studioPort || 18199} (${res?.error || 'offline'}). Start the desktop app and click Retry.`
+    statusEl.textContent = isAuthErr
+      ? IS_ZH
+        ? '配对令牌校验未通过（HTTP ' + res.status + '），请在桌面端「设置 → 浏览器扩展」复制最新配对码重新配对。'
+        : 'Pairing token rejected (HTTP ' + res.status + '). Copy the latest code from Settings → Browser Extension and re-pair.'
+      : IS_ZH
+        ? `本机 127.0.0.1:${saved.studioPort || 18199} 暂未检测到 AnchorIP Studio（${res?.error || '未启动'}）。启动桌面端后点击「重试连接本机」。`
+        : `AnchorIP Studio is not reachable on 127.0.0.1:${saved.studioPort || 18199} (${res?.error || 'offline'}). Start the desktop app and click Retry.`
     root.replaceChildren()
     return
   }
 
+  if (res.containerMap && typeof res.containerMap === 'object') {
+    containerMap = res.containerMap
+  }
   const lines = res.lines || []
   const snapById = new Map((res.snapshots || []).map((s) => [s.lineId, s]))
   stepsEl.classList.add('hidden')
@@ -98,6 +118,7 @@ async function render() {
     : `Connected to AnchorIP Studio · ${lines.length} fixed-IP channels ready`
 
   const identities = await browser.contextualIdentities.query({})
+  if (seq !== renderSeq) return
   root.replaceChildren()
 
   if (!identities || identities.length === 0) {
@@ -171,11 +192,11 @@ async function render() {
         const snap = snapById.get(picked.id)
         const unready =
           picked.enabled === false ||
-          (snap &&
-            (snap.listening === false ||
-              snap.gateState === 'pausedByLock' ||
-              snap.gateState === 'pausedManual' ||
-              snap.gateState === 'stopped'))
+          picked.manualPaused ||
+          picked.quotaPaused ||
+          !snap ||
+          snap.listening === false ||
+          snap.gateState !== 'active'
         if (unready) {
           next[id.cookieStoreId] = {
             lineId: picked.id,
@@ -220,7 +241,14 @@ async function render() {
 
 $('pair-save').addEventListener('click', async () => {
   const { port, token } = parsePair($('pair-input').value)
-  if (!token) return
+  if (!token) {
+    const statusEl = $('status')
+    statusEl.className = 'status warn'
+    statusEl.textContent = IS_ZH
+      ? '请输入有效配对码（格式：18199:ast_...）'
+      : 'Please enter a valid pairing code (format: 18199:ast_...)'
+    return
+  }
   await browser.storage.local.set({ studioPort: port, studioToken: token })
   await render()
 })

@@ -656,7 +656,7 @@ export async function previewTelemetryPayload(): Promise<L2TelemetryPayload> {
       schemaVersion: 2,
       deviceHash: '9f84c2a17e0d5b31a6c8e412',
       installCohortDate: '2026-12-25',
-      appVersion: '1.3.2',
+      appVersion: '1.3.3',
       buildChannel: 'official',
       os: 'windows',
       arch: 'x86_64',
@@ -1769,7 +1769,7 @@ export async function generateDiagnosticReport(): Promise<string> {
     return JSON.stringify(
       {
         app: 'AnchorIP Studio',
-        version: '1.3.2',
+        version: '1.3.3',
         privacyNote: 'Redacted: zero passwords, tokens, webhook URLs, or full IPs included.',
         lines: previewState.config.lines.length,
         workspaces: previewState.config.workspaces.length,

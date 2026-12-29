@@ -3,9 +3,9 @@ import fs from 'node:fs'
 const PKG_VERSION = (() => {
   try {
     const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-    return String(pkg.version || '1.3.2')
+    return String(pkg.version || '1.3.3')
   } catch {
-    return '1.3.2'
+    return '1.3.3'
   }
 })()
 
@@ -144,40 +144,68 @@ export function normalizeObserveDomain(raw) {
   return cleanHost
 }
 
-export function createStudioMcpHandler({ baseUrl, token, fetchImpl = fetch }) {
+export function createStudioMcpHandler({
+  baseUrl,
+  token,
+  getConnectionConfig = null,
+  fetchImpl = fetch,
+}) {
+  function resolveConn() {
+    if (typeof getConnectionConfig === 'function') {
+      const next = getConnectionConfig()
+      if (next && typeof next === 'object') {
+        return {
+          baseUrl: next.baseUrl || baseUrl,
+          token: next.token ?? token,
+        }
+      }
+    }
+    return { baseUrl, token }
+  }
+
   async function apiGet(path) {
-    const res = await fetchImpl(`${baseUrl}${path}`, {
-      headers: { Authorization: `Bearer ${token}` },
-    })
+    const conn = resolveConn()
+    const init = {
+      headers: { Authorization: `Bearer ${conn.token}` },
+    }
+    if (fetchImpl === fetch && typeof AbortSignal?.timeout === 'function') {
+      init.signal = AbortSignal.timeout(8_000)
+    }
+    const res = await fetchImpl(`${conn.baseUrl}${path}`, init)
     const body = await res.json().catch(() => ({}))
     if (!res.ok) {
-      throw new Error(body?.error || `AnchorIP Studio local API HTTP ${res.status}`)
+      throw new Error(body?.message || body?.error || `AnchorIP Studio local API HTTP ${res.status}`)
     }
     return body
   }
 
   async function apiPost(path, payload) {
-    const res = await fetchImpl(`${baseUrl}${path}`, {
+    const conn = resolveConn()
+    const init = {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${conn.token}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(payload),
-    })
+    }
+    if (fetchImpl === fetch && typeof AbortSignal?.timeout === 'function') {
+      init.signal = AbortSignal.timeout(30_000)
+    }
+    const res = await fetchImpl(`${conn.baseUrl}${path}`, init)
     const body = await res.json().catch(() => ({}))
     if (!res.ok) {
-      throw new Error(body?.error || `AnchorIP Studio local API HTTP ${res.status}`)
+      throw new Error(body?.message || body?.error || `AnchorIP Studio local API HTTP ${res.status}`)
     }
     return body
   }
 
-  return async function handleJsonRpc(req) {
-    if (!req || typeof req !== 'object') {
-      return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } }
+  async function handleSingle(req) {
+    if (!req || typeof req !== 'object' || Array.isArray(req) || typeof req.method !== 'string') {
+      return { jsonrpc: '2.0', id: req?.id ?? null, error: { code: -32600, message: 'Invalid Request' } }
     }
     const { id, method, params } = req
-    if (id === undefined || id === null || String(method || '').startsWith('notifications/')) {
+    if (id === undefined || id === null || method.startsWith('notifications/')) {
       return null
     }
     if (method === 'ping') {
@@ -320,5 +348,20 @@ export function createStudioMcpHandler({ baseUrl, token, fetchImpl = fetch }) {
       }
     }
     return { jsonrpc: '2.0', id, error: { code: -32601, message: `Unsupported method: ${method}` } }
+  }
+
+  return async function handleJsonRpc(req) {
+    if (Array.isArray(req)) {
+      if (req.length === 0) {
+        return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } }
+      }
+      const results = []
+      for (const item of req) {
+        const resp = await handleSingle(item)
+        if (resp !== null) results.push(resp)
+      }
+      return results.length > 0 ? results : null
+    }
+    return await handleSingle(req)
   }
 }

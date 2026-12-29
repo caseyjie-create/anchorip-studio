@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 use std::net::IpAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -16,7 +16,8 @@ use tokio::time::timeout;
 /// (Chrome 131+ / Firefox 132+ / BoringSSL `X25519MLKEM768`, typically 1.6–2.8 KiB with randomized
 /// extension order) are never truncated before `server_name`.
 pub const MAX_SNI_PEEK_BYTES: usize = 16_389;
-pub const SNI_PEEK_TIMEOUT: Duration = Duration::from_millis(150);
+pub const SNI_PEEK_TIMEOUT: Duration = Duration::from_millis(500);
+pub const SNI_REASSEMBLE_DEADLINE: Duration = Duration::from_millis(1200);
 
 /// Reads up to `MAX_SNI_PEEK_BYTES` from `stream` with a short timeout so we can inspect a TLS
 /// ClientHello SNI without stalling server-speaks-first protocols.
@@ -24,12 +25,18 @@ pub const SNI_PEEK_TIMEOUT: Duration = Duration::from_millis(150);
 pub async fn read_tls_sni_prefix(stream: &mut TcpStream) -> (Vec<u8>, Option<String>) {
     let mut buf = vec![0u8; MAX_SNI_PEEK_BYTES];
     let mut filled = 0usize;
+    let mut reassemble_deadline: Option<Instant> = None;
 
     while filled < MAX_SNI_PEEK_BYTES {
         let wait = if filled == 0 {
             SNI_PEEK_TIMEOUT
         } else {
-            Duration::from_millis(45)
+            let dl = *reassemble_deadline.get_or_insert_with(|| Instant::now() + SNI_REASSEMBLE_DEADLINE);
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            rem
         };
         match timeout(wait, stream.read(&mut buf[filled..])).await {
             Ok(Ok(0)) | Err(_) => break,
@@ -38,6 +45,9 @@ pub async fn read_tls_sni_prefix(stream: &mut TcpStream) -> (Vec<u8>, Option<Str
                 if filled > 0 && buf[0] != 0x16 {
                     // Definitely not a TLS Handshake record; stop reading immediately.
                     break;
+                }
+                if reassemble_deadline.is_none() {
+                    reassemble_deadline = Some(Instant::now() + SNI_REASSEMBLE_DEADLINE);
                 }
                 if let Some(sni) = parse_client_hello_sni(&buf[..filled]) {
                     buf.truncate(filled);

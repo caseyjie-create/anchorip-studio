@@ -543,8 +543,22 @@ impl GatewayManager {
                 tokio::select! {
                     _ = l_cancel.cancelled() => break,
                     accepted = listener.accept() => {
-                        let Ok((socket, peer_addr)) = accepted else {
-                            continue;
+                        let (socket, peer_addr) = match accepted {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                if !matches!(
+                                    err.kind(),
+                                    std::io::ErrorKind::ConnectionReset
+                                        | std::io::ErrorKind::ConnectionAborted
+                                        | std::io::ErrorKind::Interrupted
+                                ) {
+                                    tokio::select! {
+                                        _ = l_cancel.cancelled() => break,
+                                        _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                                    }
+                                }
+                                continue;
+                            }
                         };
                         let line_rt = Arc::clone(&rt);
                         let line_spec = spec_clone.clone();
@@ -819,7 +833,7 @@ impl GatewayManager {
         count
     }
 
-    fn cleanup_stopped_line_tunnels(&self, line_id: &str) {
+    pub(crate) fn cleanup_stopped_line_tunnels(&self, line_id: &str) {
         let mut finalized: HashMap<String, (u64, u64)> = HashMap::new();
         {
             let active = self.active_tunnels.read();

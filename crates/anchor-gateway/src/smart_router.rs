@@ -21,6 +21,7 @@ use crate::manager::{LineRuntime, RunningLine};
 use crate::process::lookup_local_process;
 use crate::protocol::{
     parse_host_port, parse_http_url, read_request_header, relay_and_track_with_options,
+    relay_streams_bounded,
 };
 use crate::sni::read_tls_sni_prefix;
 use crate::types::{ConnectionRecord, LineGateState, LineSpec, UpstreamConfig};
@@ -32,7 +33,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
@@ -293,9 +294,20 @@ pub fn detect_wsl_docker_subnets() -> Vec<Ipv4Subnet> {
     if (first != ERROR_BUFFER_OVERFLOW && first != NO_ERROR) || size == 0 {
         return Vec::new();
     }
-    let mut buf = vec![0u8; size as usize];
-    let rc = unsafe { GetAdaptersInfo(buf.as_mut_ptr().cast::<IP_ADAPTER_INFO>(), &mut size) };
-    if rc != NO_ERROR {
+    let mut buf = Vec::<u64>::new();
+    let mut rc = ERROR_BUFFER_OVERFLOW;
+    for _ in 0..2 {
+        let cap_u64 = (size as usize).saturating_add(512).div_ceil(8);
+        buf = vec![0u64; cap_u64];
+        let mut buf_bytes = (buf.len() * 8) as u32;
+        rc = unsafe { GetAdaptersInfo(buf.as_mut_ptr().cast::<IP_ADAPTER_INFO>(), &mut buf_bytes) };
+        if rc == ERROR_BUFFER_OVERFLOW && buf_bytes > 0 {
+            size = buf_bytes;
+            continue;
+        }
+        break;
+    }
+    if rc != NO_ERROR || buf.is_empty() {
         return Vec::new();
     }
 
@@ -378,11 +390,15 @@ pub(crate) struct SmartRouterState {
     pub blocked_count: AtomicU64,
     pub last_error: RwLock<Option<String>>,
     pub wsl_subnets: RwLock<Vec<Ipv4Subnet>>,
+    pub last_wsl_refresh: RwLock<Option<Instant>>,
     pub fallback_runtime: Arc<LineRuntime>,
     pub bound_key: RwLock<Option<(String, u16)>>,
+    pub bound_access_cfg: RwLock<Option<BoundAccessConfig>>,
     pub listener_cancel: RwLock<Option<CancellationToken>>,
     pub task: RwLock<Option<JoinHandle<()>>>,
 }
+
+pub type BoundAccessConfig = (bool, bool, Option<String>, Option<String>);
 
 impl SmartRouterState {
     pub fn new(
@@ -425,8 +441,10 @@ impl SmartRouterState {
             blocked_count: AtomicU64::new(0),
             last_error: RwLock::new(None),
             wsl_subnets: RwLock::new(Vec::new()),
+            last_wsl_refresh: RwLock::new(None),
             fallback_runtime,
             bound_key: RwLock::new(None),
+            bound_access_cfg: RwLock::new(None),
             listener_cancel: RwLock::new(None),
             task: RwLock::new(None),
         }
@@ -436,6 +454,8 @@ impl SmartRouterState {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.listening.store(false, Ordering::Relaxed);
         *self.bound_key.write() = None;
+        *self.bound_access_cfg.write() = None;
+        self.rotate_fallback_cancel();
         if let Some(cancel) = self.listener_cancel.write().take() {
             cancel.cancel();
         }
@@ -444,10 +464,20 @@ impl SmartRouterState {
         }
     }
 
+    pub fn rotate_fallback_cancel(&self) {
+        let old = {
+            let mut guard = self.fallback_runtime.tunnel_cancel.write();
+            std::mem::replace(&mut *guard, CancellationToken::new())
+        };
+        old.cancel();
+    }
+
     pub async fn stop_and_await(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.listening.store(false, Ordering::Relaxed);
         *self.bound_key.write() = None;
+        *self.bound_access_cfg.write() = None;
+        self.rotate_fallback_cancel();
         if let Some(cancel) = self.listener_cancel.write().take() {
             cancel.cancel();
         }
@@ -507,8 +537,15 @@ pub(crate) async fn spawn_or_reconcile_smart_router(
 
     if policy.allow_wsl_docker_bridge {
         *state.wsl_subnets.write() = detect_wsl_docker_subnets();
+        *state.last_wsl_refresh.write() = Some(Instant::now());
     } else {
         state.wsl_subnets.write().clear();
+        *state.last_wsl_refresh.write() = None;
+    }
+
+    // Immediately terminate active fallback/DirectLoopback tunnels when switching to FailClosedBlock.
+    if policy.fallback_mode == SmartFallbackMode::FailClosedBlock {
+        state.rotate_fallback_cancel();
     }
 
     let bind_host = if policy.lan_share || policy.allow_wsl_docker_bridge {
@@ -517,8 +554,15 @@ pub(crate) async fn spawn_or_reconcile_smart_router(
         "127.0.0.1".to_owned()
     };
     let desired_key = (bind_host.clone(), policy.listen_port);
+    let desired_access = (
+        policy.allow_wsl_docker_bridge,
+        policy.lan_share,
+        policy.lan_username.clone(),
+        policy.lan_password.clone(),
+    );
     if state.listening.load(Ordering::Relaxed)
         && state.bound_key.read().as_ref() == Some(&desired_key)
+        && state.bound_access_cfg.read().as_ref() == Some(&desired_access)
     {
         return Ok(());
     }
@@ -541,6 +585,7 @@ pub(crate) async fn spawn_or_reconcile_smart_router(
     state.listening.store(true, Ordering::Relaxed);
     *state.last_error.write() = None;
     *state.bound_key.write() = Some(desired_key);
+    *state.bound_access_cfg.write() = Some(desired_access);
 
     let cancel = CancellationToken::new();
     let ctx = Arc::new(SmartRouterContext {
@@ -559,8 +604,22 @@ pub(crate) async fn spawn_or_reconcile_smart_router(
             tokio::select! {
                 _ = task_cancel.cancelled() => break,
                 accepted = listener.accept() => {
-                    let Ok((socket, peer_addr)) = accepted else {
-                        continue;
+                    let (socket, peer_addr) = match accepted {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            if !matches!(
+                                err.kind(),
+                                std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::ConnectionAborted
+                                    | std::io::ErrorKind::Interrupted
+                            ) {
+                                tokio::select! {
+                                    _ = task_cancel.cancelled() => break,
+                                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                                }
+                            }
+                            continue;
+                        }
                     };
                     let conn_ctx = Arc::clone(&ctx);
                     tokio::spawn(async move {
@@ -600,23 +659,34 @@ async fn handle_smart_inbound(
     ctx: Arc<SmartRouterContext>,
 ) {
     let _ = client.set_nodelay(true);
-    let (admission, client_pid, client_process) = {
+    let (allow_wsl, lan_share) = {
         let policy = ctx.policy.read();
+        (policy.allow_wsl_docker_bridge, policy.lan_share)
+    };
+    let mut admission = {
         let subnets = ctx.state.wsl_subnets.read();
-        let adm = classify_peer_admission(
-            peer_addr.ip(),
-            policy.allow_wsl_docker_bridge,
-            policy.lan_share,
-            &subnets,
-        );
-        let (pid, proc_name) = if peer_addr.ip().is_loopback() {
-            lookup_local_process(peer_addr, listen_port)
-        } else if adm == PeerAdmission::AllowNoAuth {
-            (None, Some(format!("WSL/Bridge:{}", peer_addr.ip())))
-        } else {
-            (None, Some(format!("LAN:{}", peer_addr.ip())))
-        };
-        (adm, pid, proc_name)
+        classify_peer_admission(peer_addr.ip(), allow_wsl, lan_share, &subnets)
+    };
+    // Self-heal boot-time empty WSL/Docker subnet list when WSL2 / Docker Desktop starts later.
+    if allow_wsl && admission != PeerAdmission::AllowNoAuth && !peer_addr.ip().is_loopback() {
+        let should_refresh = ctx
+            .state
+            .last_wsl_refresh
+            .read()
+            .is_none_or(|ts| ts.elapsed() >= Duration::from_secs(10));
+        if should_refresh {
+            *ctx.state.last_wsl_refresh.write() = Some(Instant::now());
+            let fresh = detect_wsl_docker_subnets();
+            admission = classify_peer_admission(peer_addr.ip(), allow_wsl, lan_share, &fresh);
+            *ctx.state.wsl_subnets.write() = fresh;
+        }
+    }
+    let (client_pid, client_process) = if peer_addr.ip().is_loopback() {
+        lookup_local_process(peer_addr, listen_port)
+    } else if admission == PeerAdmission::AllowNoAuth {
+        (None, Some(format!("WSL/Bridge:{}", peer_addr.ip())))
+    } else {
+        (None, Some(format!("LAN:{}", peer_addr.ip())))
     };
 
     if admission == PeerAdmission::Reject {
@@ -1031,9 +1101,10 @@ async fn dispatch_smart_route(
             if !prefix_buf.is_empty() {
                 remote.write_all(&prefix_buf).await?;
             }
+            let fb_cancel = ctx.state.fallback_runtime.tunnel_cancel.read().clone();
             tokio::select! {
                 _ = ctx.router_cancel.cancelled() => {}
-                _ = tokio::io::copy_bidirectional(&mut client, &mut remote) => {}
+                _ = relay_streams_bounded(client, remote, fb_cancel) => {}
             }
             Ok(())
         }
@@ -1338,6 +1409,7 @@ async fn dispatch_smart_route(
                 outcome.stream.write_all(&prefix_buf).await?;
             }
 
+            let fb_cancel = ctx.state.fallback_runtime.tunnel_cancel.read().clone();
             relay_and_track_with_options(
                 client,
                 outcome.stream,
@@ -1351,7 +1423,7 @@ async fn dispatch_smart_route(
                 client_process,
                 outcome.via_upstream,
                 started_at,
-                CancellationToken::new(),
+                fb_cancel,
                 Some(ctx.router_cancel.clone()),
                 initial_up,
                 None,

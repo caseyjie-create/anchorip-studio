@@ -27,9 +27,13 @@ async function applyReconciledPorts(lines, snapshots = []) {
     if (!mapping?.lineId) continue
     const live = byId.get(mapping.lineId)
     const snap = snapById.get(mapping.lineId)
-    const snapHealthy = !Array.isArray(snapshots) || snapshots.length === 0
-      ? true
-      : Boolean(snap && snap.listening !== false && snap.gateState !== 'pausedByLock' && snap.gateState !== 'pausedManual' && snap.gateState !== 'stopped')
+    const snapHealthy = Boolean(
+      snap &&
+        snap.listening !== false &&
+        snap.gateState === 'active' &&
+        !live?.manualPaused &&
+        !live?.quotaPaused,
+    )
     if (live && live.enabled !== false && !live.standby && Number(live.localPort) > 0 && snapHealthy) {
       if (
         Number(mapping.localPort) !== Number(live.localPort) ||
@@ -95,18 +99,24 @@ browser.proxy.onRequest.addListener(
     if (!storeId || storeId === 'firefox-default') {
       return { type: 'direct' }
     }
-    // Never proxy loopback requests to AnchorIP Studio itself
-    try {
-      const u = new URL(details.url)
-      if (u.hostname === '127.0.0.1' || u.hostname === 'localhost') {
-        return { type: 'direct' }
-      }
-    } catch {
-      return { type: 'direct' }
-    }
     const mapping = containerMap[storeId]
     if (!mapping || !mapping.lineId) {
       return { type: 'direct' }
+    }
+    // Exempt local loopback requests to AnchorIP Studio / local dev servers, but Fail-Closed :9 on malformed URLs
+    try {
+      const u = new URL(details.url)
+      const h = u.hostname.toLowerCase()
+      if (h === '127.0.0.1' || h === 'localhost' || h.endsWith('.localhost') || h === '::1' || h === '[::1]') {
+        return { type: 'direct' }
+      }
+    } catch {
+      return {
+        type: 'socks',
+        host: '127.0.0.1',
+        port: 9,
+        proxyDNS: true,
+      }
     }
     const targetPort =
       mapping.failClosed || !(Number(mapping.localPort) > 0) ? 9 : Number(mapping.localPort)
@@ -128,12 +138,12 @@ browser.runtime.onMessage.addListener(async (msg) => {
       const res = await fetch(`http://127.0.0.1:${studioPort}/api/v1/status`, {
         headers: { Authorization: `Bearer ${studioToken}` },
       })
-      if (!res.ok) return { ok: false, error: `HTTP ${res.status}` }
+      if (!res.ok) return { ok: false, status: res.status, error: `HTTP ${res.status}` }
       const data = await res.json()
       const liveLines = (data.lines || []).filter((l) => l.localPort > 0)
       const snapshots = data.snapshots || []
       await applyReconciledPorts(liveLines, snapshots)
-      return { ok: true, lines: liveLines, snapshots }
+      return { ok: true, lines: liveLines, snapshots, containerMap }
     } catch (e) {
       return { ok: false, error: String(e?.message || e) }
     }

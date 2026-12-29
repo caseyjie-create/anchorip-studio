@@ -320,4 +320,38 @@ test('JSON-RPC 2.0 compliance: ping returns empty object and all notifications r
     null,
   )
   assert.equal(await handle({ jsonrpc: '2.0', id: null, method: 'unknown/notification' }), null)
+
+  // Batch array handling
+  const emptyBatch = await handle([])
+  assert.equal(emptyBatch.error.code, -32600)
+
+  const batchRes = await handle([
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 10, method: 'ping' },
+    { jsonrpc: '2.0', id: 11, method: 123 },
+  ])
+  assert.equal(Array.isArray(batchRes), true)
+  assert.equal(batchRes.length, 2)
+  assert.deepEqual(batchRes[0], { jsonrpc: '2.0', id: 10, result: {} })
+  assert.equal(batchRes[1].error.code, -32600)
+
+  // Dynamic connection config refresh (token/port rotation without restarting MCP)
+  let currentToken = 'ast_old'
+  const seenTokens = []
+  const dynHandle = createStudioMcpHandler({
+    baseUrl: 'http://127.0.0.1:18199',
+    token: currentToken,
+    getConnectionConfig: () => ({ baseUrl: 'http://127.0.0.1:18200', token: currentToken }),
+    fetchImpl: async (url, init) => {
+      seenTokens.push(`${url}|${init.headers.Authorization}`)
+      return { ok: true, status: 200, json: async () => ({ lines: [], workspaces: [], snapshots: [], probes: {} }) }
+    },
+  })
+  await dynHandle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_lines', arguments: {} } })
+  currentToken = 'ast_rotated'
+  await dynHandle({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'list_lines', arguments: {} } })
+  assert.deepEqual(seenTokens, [
+    'http://127.0.0.1:18200/api/v1/status|Bearer ast_old',
+    'http://127.0.0.1:18200/api/v1/status|Bearer ast_rotated',
+  ])
 })

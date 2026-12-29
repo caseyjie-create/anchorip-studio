@@ -914,7 +914,8 @@ export function mergeSiteRoutingPresets(
   }
 
   for (const layer of layers) {
-    for (const patch of layer?.sitePresets ?? []) {
+    const sitePatches = Array.isArray(layer?.sitePresets) ? layer.sitePresets : []
+    for (const patch of sitePatches) {
       const id = patch.id?.trim()
       if (!id) continue
       if (patch.hidden) {
@@ -923,7 +924,11 @@ export function mergeSiteRoutingPresets(
       }
       const existing = byId.get(id)
       const cleanedDomains = Array.from(
-        new Set((patch.domains ?? []).map((d) => d.trim().toLowerCase()).filter(Boolean)),
+        new Set(
+          (Array.isArray(patch.domains) ? patch.domains : [])
+            .map((d) => String(d).trim().toLowerCase())
+            .filter(Boolean),
+        ),
       )
       if (existing) {
         byId.set(id, {
@@ -943,7 +948,7 @@ export function mergeSiteRoutingPresets(
           domains: cleanedDomains.length > 0 ? cleanedDomains : existing.domains,
         })
       } else if (cleanedDomains.length > 0) {
-        order.push(id)
+        if (!order.includes(id)) order.push(id)
         byId.set(id, {
           id,
           category:
@@ -980,7 +985,8 @@ export function mergeAppRoutingPresets(
   }
 
   for (const layer of layers) {
-    for (const patch of layer?.appPresets ?? []) {
+    const appPatches = Array.isArray(layer?.appPresets) ? layer.appPresets : []
+    for (const patch of appPatches) {
       const id = patch.id?.trim()
       if (!id) continue
       if (patch.hidden) {
@@ -1006,7 +1012,7 @@ export function mergeAppRoutingPresets(
           shortCode: patch.shortCode?.trim() || existing.shortCode,
         })
       } else if (patch.executableName?.trim()) {
-        order.push(id)
+        if (!order.includes(id)) order.push(id)
         byId.set(id, {
           id,
           category:

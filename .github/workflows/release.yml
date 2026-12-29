@@ -32,14 +32,21 @@ jobs:
       - run: cargo test --workspace
       - run: node --check packages/browser-extension/popup.js
       - run: node --check packages/browser-extension/background.js
+      - run: node --check packages/browser-extension/pac-builder.js
       - run: node --check packages/firefox-extension/popup.js
       - run: node --check packages/firefox-extension/background.js
       - run: node --check scripts/audit-routing-presets.mjs
       - run: node --check scripts/generate-homebrew-cask.mjs
+      - run: node --check scripts/extract-release-notes.mjs
+      - run: node scripts/extract-release-notes.mjs --verify
       - run: node --test packages/anchorip-studio-mcp/test/mcp.test.mjs
       - run: node --test packages/anchorip-cli/test/cli.test.mjs
       - run: node --test scripts/audit-routing-presets.test.mjs
       - run: node --test scripts/generate-homebrew-cask.test.mjs
+      - run: node --test scripts/pac-builder.test.mjs
+      - run: node --test scripts/extract-release-notes.test.mjs
+      - run: node scripts/pack-chrome-store.mjs
+      - run: node scripts/pack-firefox-amo.mjs
 
   build:
     name: Build ${{ matrix.label }}
@@ -168,7 +175,8 @@ jobs:
           done < <(find target src-tauri/target -type f \( -name "*-setup.exe" -o -name "*.dmg" \) -print0 2>/dev/null)
           if [ "$MATRIX_OS" = "windows-latest" ]; then
             VER="$(node -p "require('./package.json').version")"
-            powershell.exe -NoProfile -Command "Compress-Archive -Path 'packages/browser-extension/*' -DestinationPath 'release-artifacts/AnchorIP-Chrome-Extension_v${VER}.zip' -Force; Compress-Archive -Path 'packages/firefox-extension/*' -DestinationPath 'release-artifacts/AnchorIP-Firefox-Extension_v${VER}.zip' -Force"
+            node scripts/pack-chrome-store.mjs --out "release-artifacts/AnchorIP-Chrome-Extension_v${VER}.zip"
+            node scripts/pack-firefox-amo.mjs --out "release-artifacts/AnchorIP-Firefox-Extension_v${VER}.zip"
           fi
           cd release-artifacts
           if [ -z "$(ls -A)" ]; then
@@ -221,11 +229,23 @@ jobs:
           else
             echo "::warning::macOS SHA-256 files missing; skipped Homebrew Cask generation."
           fi
+      - name: Generate Bilingual Release Notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="$(node -p "require('./package.json').version")"
+          echo "RELEASE_VER=$VER" >> "$GITHUB_ENV"
+          node scripts/extract-release-notes.mjs \
+            --version "$VER" \
+            --artifacts-dir all-artifacts \
+            --out release-notes.md
       - name: Publish Release
         uses: softprops/action-gh-release@v2
         with:
+          name: AnchorIP Studio v${{ env.RELEASE_VER }}
           draft: false
-          generate_release_notes: true
+          body_path: release-notes.md
+          generate_release_notes: false
           files: all-artifacts/*
       - name: Sync Homebrew Tap (Optional)
         shell: bash

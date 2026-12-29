@@ -380,19 +380,21 @@ export function SmartRouterBar({
                 <div style={{ display: 'flex', gap: 6 }}>
                   <input
                     className="input mono"
-                    type={showLanPass ? 'text' : 'password'}
+                    type={showLanPass && !masked ? 'text' : 'password'}
                     value={lanPass}
                     onChange={(e) => setLanPass(e.target.value)}
                     placeholder={bi('至少 4 位密码（留空自动生成）', 'Password (min 4 chars)')}
                   />
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    title={showLanPass ? bi('隐藏密码', 'Hide password') : bi('查看密码', 'Show password')}
-                    onClick={() => setShowLanPass((v) => !v)}
-                  >
-                    {showLanPass ? <EyeOff size={12} /> : <Eye size={12} />}
-                  </button>
+                  {!masked && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      title={showLanPass ? bi('隐藏密码', 'Hide password') : bi('查看密码', 'Show password')}
+                      onClick={() => setShowLanPass((v) => !v)}
+                    >
+                      {showLanPass ? <EyeOff size={12} /> : <Eye size={12} />}
+                    </button>
+                  )}
                 </div>
               </div>
             )}

@@ -1,4 +1,6 @@
-use crate::domain_guard::{is_loopback_host, normalize_target_host, validate_socks_domain};
+use crate::domain_guard::{
+    is_loopback_host, is_non_canonical_numeric_ipv4, normalize_target_host, validate_socks_domain,
+};
 use crate::types::{ChainMode, LineSpec, ProxyEndpoint, ProxyProtocol, UpstreamConfig};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
@@ -36,6 +38,17 @@ pub struct TimedDialOutcome {
 /// own local listening ports (preventing infinite recursion / FD exhaustion deadlocks),
 /// including `localhost.`, `*.localhost`, `[::ffff:127.0.0.1]`, `0.0.0.0`, and `::`.
 pub fn ensure_no_self_loop(endpoint: &ProxyEndpoint, reserved_local_ports: &[u16]) -> Result<()> {
+    let raw_trimmed = endpoint
+        .host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if is_non_canonical_numeric_ipv4(raw_trimmed) {
+        bail!(
+            "检测到非规范数字 IPv4 代理地址 ({})：请使用标准点分十进制 IP 或域名",
+            endpoint.redacted_label()
+        );
+    }
     let norm = normalize_target_host(&endpoint.host);
     if is_loopback_host(&norm) && reserved_local_ports.contains(&endpoint.port) {
         bail!(
@@ -44,6 +57,34 @@ pub fn ensure_no_self_loop(endpoint: &ProxyEndpoint, reserved_local_ports: &[u16
         );
     }
     Ok(())
+}
+
+fn is_fake_ip_tun_range(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 198 && (o[1] == 18 || o[1] == 19)
+        }
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .is_some_and(|v4| is_fake_ip_tun_range(IpAddr::V4(v4))),
+    }
+}
+
+fn is_known_dns_rebinding_domain(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    const SUFFIXES: &[&str] = &[
+        "lvh.me",
+        "localtest.me",
+        "vcap.me",
+        "nip.io",
+        "sslip.io",
+        "xip.io",
+        "traefik.me",
+    ];
+    SUFFIXES
+        .iter()
+        .any(|s| h == *s || h.ends_with(&format!(".{s}")))
 }
 
 fn is_non_public_ip(ip: IpAddr) -> bool {
@@ -84,37 +125,6 @@ fn is_loopback_or_unspecified_ip(ip: IpAddr) -> bool {
             }
         }
     }
-}
-
-/// Dials a non-residential fallback destination via user's local upstream proxy (if configured)
-fn is_non_canonical_numeric_ipv4(host: &str) -> bool {
-    let h = host.trim().trim_end_matches('.');
-    if h.is_empty() {
-        return false;
-    }
-    let parts: Vec<&str> = h.split('.').collect();
-    if parts.len() > 4 || parts.iter().any(|p| p.is_empty()) {
-        return false;
-    }
-    let all_numeric_parts = parts.iter().all(|p| {
-        if let Some(hex) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
-            !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
-        } else {
-            p.bytes().all(|b| b.is_ascii_digit())
-        }
-    });
-    if !all_numeric_parts {
-        return false;
-    }
-    // Canonical dotted-quad IPv4 has 4 decimal parts with no leading-zero octal ambiguity.
-    if parts.len() != 4 {
-        return true;
-    }
-    parts.iter().any(|p| {
-        p.starts_with("0x")
-            || p.starts_with("0X")
-            || (p.len() > 1 && p.starts_with('0'))
-    }) || h.parse::<std::net::Ipv4Addr>().is_err()
 }
 
 /// Dials a target via the local upstream proxy (primary -> backup failover) when configured,
@@ -165,6 +175,46 @@ pub async fn dial_upstream_or_direct(
     .collect();
 
     if !candidates.is_empty() {
+        let is_protected_port = reserved_local_ports.contains(&target_port)
+            || (19222..=19299).contains(&target_port);
+        if clean_host.parse::<IpAddr>().is_err() && (!allow_private_lan || is_protected_port) {
+            if is_known_dns_rebinding_domain(clean_host) {
+                bail!(
+                    "安全拦截：拒绝已知回环解析域 ({target_host}:{target_port}) 以防 SSRF 绕过"
+                );
+            }
+            if !allow_private_lan && is_protected_port {
+                bail!(
+                    "安全拦截：外部局域网 / SNI 嗅探请求禁止访问宿主机受保护端口 ({target_host}:{target_port})"
+                );
+            }
+            if let Ok(Ok(addrs)) = timeout(
+                Duration::from_millis(1500),
+                lookup_host((clean_host, target_port)),
+            )
+            .await
+            {
+                for sa in addrs {
+                    let ip = sa.ip();
+                    if is_fake_ip_tun_range(ip) {
+                        continue;
+                    }
+                    if is_loopback_or_unspecified_ip(ip)
+                        && (is_protected_port
+                            || (!allow_private_lan && target_port != 80 && target_port != 443))
+                    {
+                        bail!(
+                            "安全拦截：域名 ({target_host}:{target_port} -> {ip}) 解析至本机回环地址，已拒绝经上游穿透"
+                        );
+                    }
+                    if !allow_private_lan && is_non_public_ip(ip) && !is_loopback_or_unspecified_ip(ip) {
+                        bail!(
+                            "安全拦截：外部局域网 / SNI 嗅探请求禁止穿透内网或保留地址 ({target_host} -> {ip})"
+                        );
+                    }
+                }
+            }
+        }
         let mut last_err = None;
         for (slot, up) in candidates {
             ensure_no_self_loop(up, reserved_local_ports)?;

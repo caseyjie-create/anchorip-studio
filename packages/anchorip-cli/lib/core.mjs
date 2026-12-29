@@ -24,6 +24,14 @@ export function parseAnchorYaml(text) {
     let val = line.slice(idx + 1).trim()
     if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
       val = val.slice(1, -1)
+    } else {
+      const commentIdx = val.search(/\s+#/)
+      if (commentIdx >= 0) {
+        val = val.slice(0, commentIdx).trim()
+      }
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1)
+      }
     }
     if (key === 'line') out.line = val || null
     else if (key === 'line_id' || key === 'lineId') out.lineId = val || null
@@ -420,14 +428,18 @@ export async function launchWorkspaceViaApi({
     throw err
   }
 
-  const res = await fetchImpl(`http://127.0.0.1:${port}/api/v1/workspaces/launch`, {
+  const launchInit = {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({ workspaceId: ws.id }),
-  })
+  }
+  if (fetchImpl === fetch && typeof AbortSignal?.timeout === 'function') {
+    launchInit.signal = AbortSignal.timeout(30_000)
+  }
+  const res = await fetchImpl(`http://127.0.0.1:${port}/api/v1/workspaces/launch`, launchInit)
   const data = await res.json().catch(() => ({}))
   if (!res.ok) {
     const err = new Error(data.error || `启动工作空间失败（HTTP ${res.status}）`)
@@ -441,22 +453,69 @@ export async function launchWorkspaceViaApi({
   }
 }
 
+function resolveWindowsExecutable(cmd, env = process.env) {
+  const raw = String(cmd || '').trim()
+  if (!raw) return null
+  const hasSep = raw.includes('\\') || raw.includes('/') || /^[a-zA-Z]:/.test(raw)
+  const pathextRaw = env.PATHEXT || env.pathext || '.COM;.EXE;.BAT;.CMD'
+  const pathext = pathextRaw
+    .split(';')
+    .map((e) => e.trim())
+    .filter(Boolean)
+  const ext = path.extname(raw)
+  const candidates = (dir) => {
+    const base = path.join(dir, raw)
+    const out = []
+    if (ext) out.push(base)
+    for (const pe of pathext) {
+      if (!ext || ext.toLowerCase() !== pe.toLowerCase()) {
+        out.push(base + pe)
+        out.push(base + pe.toLowerCase())
+      }
+    }
+    return out
+  }
+  if (hasSep) {
+    const full = path.resolve(raw)
+    if (fs.existsSync(full) && fs.statSync(full).isFile()) return full
+    for (const pe of pathext) {
+      const c = full + pe
+      if (fs.existsSync(c) && fs.statSync(c).isFile()) return c
+    }
+    return full
+  }
+  const pathEnv = env.PATH || env.Path || env.path || ''
+  for (const dir of pathEnv.split(path.delimiter).filter(Boolean)) {
+    for (const c of candidates(dir)) {
+      try {
+        if (fs.existsSync(c) && fs.statSync(c).isFile()) return c
+      } catch {
+        // Skip unreadable PATH entry
+      }
+    }
+  }
+  return null
+}
+
+function escapeWindowsCmdMeta(str) {
+  return String(str ?? '').replace(/[()%!^"<>&|]/g, '^$&')
+}
+
 function quoteWindowsCmdToken(arg) {
   const s = String(arg ?? '')
-  if (s.length > 0 && !/[\s"&|<>^()%!]/.test(s)) {
-    return s
-  }
-  // Escape embedded double quotes and trailing backslashes for Windows CommandLineToArgvW + cmd.exe
-  const escaped = s
-    .replace(/(\\*)"/g, '$1$1\\"')
-    .replace(/(\\+)$/, '$1$1')
-  return `"${escaped}"`
+  // CommandLineToArgvW quoting followed by cmd.exe metacharacter `^`-escaping prevents
+  // embedded `&`, `|`, `>`, `<`, `%`, `!`, `(`, `)`, `"` from breaking out of cmd.exe quotes.
+  const needsQuotes = s.length === 0 || /[\s"&|<>^()%!]/.test(s)
+  if (!needsQuotes) return s
+  const argvEscaped = `"${s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`
+  return escapeWindowsCmdMeta(argvEscaped)
 }
 
 /**
- * Builds a platform-safe `child_process.spawn` invocation that supports Windows `.cmd` shims
- * (like `claude`, `codex`, `pnpm`) while preserving spaces & special characters inside arguments
- * and avoiding Node's `DEP0190` (`shell: true` with args array) pitfall.
+ * Builds a platform-safe `child_process.spawn` invocation.
+ * On Windows, resolves executables directly via PATH+PATHEXT and spawns `.exe`/`.com`
+ * with `shell: false` (zero cmd.exe interpretation and exact exit codes). Only `.cmd`/`.bat`
+ * shims are wrapped with `cmd.exe /d /s /c` + metacharacter escaping.
  */
 export function buildSpawnSpec(argv, platform = process.platform, env = process.env) {
   if (!Array.isArray(argv) || argv.length === 0) {
@@ -469,16 +528,24 @@ export function buildSpawnSpec(argv, platform = process.platform, env = process.
       options: { shell: false },
     }
   }
-  // Direct `.exe` binaries on Windows do not need cmd.exe wrapping at all
-  if (/\.exe$/i.test(argv[0])) {
+  const resolved = resolveWindowsExecutable(argv[0], env)
+  if (resolved && !/\.(?:cmd|bat)$/i.test(resolved)) {
+    return {
+      command: resolved,
+      args: argv.slice(1),
+      options: { shell: false },
+    }
+  }
+  if (!resolved && /\.exe$/i.test(argv[0])) {
     return {
       command: argv[0],
       args: argv.slice(1),
       options: { shell: false },
     }
   }
+  const target = resolved || argv[0]
   const comspec = env.ComSpec || env.COMSPEC || 'cmd.exe'
-  const cmdLine = `"${argv.map(quoteWindowsCmdToken).join(' ')}"`
+  const cmdLine = `"${[target, ...argv.slice(1)].map(quoteWindowsCmdToken).join(' ')}"`
   return {
     command: comspec,
     args: ['/d', '/s', '/c', cmdLine],

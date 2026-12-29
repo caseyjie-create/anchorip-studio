@@ -196,8 +196,22 @@ impl SshJumpSupervisor {
                 tokio::select! {
                     _ = task_cancel.cancelled() => break,
                     accepted = listener.accept() => {
-                        let Ok((socket, peer)) = accepted else {
-                            continue;
+                        let (socket, peer) = match accepted {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                if !matches!(
+                                    err.kind(),
+                                    std::io::ErrorKind::ConnectionReset
+                                        | std::io::ErrorKind::ConnectionAborted
+                                        | std::io::ErrorKind::Interrupted
+                                ) {
+                                    tokio::select! {
+                                        _ = task_cancel.cancelled() => break,
+                                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                                    }
+                                }
+                                continue;
+                            }
                         };
                         if !peer.ip().is_loopback() {
                             continue;
@@ -291,6 +305,15 @@ impl SshJumpSupervisor {
         for (_, old) in guard.drain() {
             old.cancel.cancel();
             old.task.abort();
+            if let Ok(sess_guard) = old.session.try_write()
+                && let Some(handle) = sess_guard.clone()
+            {
+                tokio::spawn(async move {
+                    let _ = handle
+                        .disconnect(russh::Disconnect::ByApplication, "bridge shutdown", "en")
+                        .await;
+                });
+            }
         }
     }
 }
@@ -574,11 +597,8 @@ async fn handle_bridge_socks5(
         .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         .await?;
 
-    let mut ssh_stream = channel.into_stream();
-    tokio::select! {
-        _ = cancel.cancelled() => {}
-        _ = tokio::io::copy_bidirectional(&mut client, &mut ssh_stream) => {}
-    }
+    let ssh_stream = channel.into_stream();
+    anchor_gateway::protocol::relay_streams_bounded(client, ssh_stream, cancel).await;
     Ok(())
 }
 
@@ -597,12 +617,35 @@ async fn open_direct_tcpip_with_retry(
         {
             Ok(Ok(ch)) => return Ok(ch),
             Ok(Err(err)) => {
+                // Keep healthy SSH session alive when remote sshd cleanly refuses a single target port.
+                if !handle.is_closed()
+                    && matches!(
+                        err,
+                        russh::Error::ChannelOpenFailure(
+                            russh::ChannelOpenFailure::ConnectFailed
+                                | russh::ChannelOpenFailure::UnknownChannelType
+                        )
+                    )
+                {
+                    return Err(anyhow!("SSH direct-tcpip 转发失败 ({dest_host}:{dest_port}): {err}"));
+                }
                 if attempt == 0 {
                     // Drop ONLY if the session slot still points to this exact stale handle (prevents ABA clobber).
-                    let mut guard = ctx.session.write().await;
-                    if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &handle)) {
-                        *guard = None;
-                        ctx.connected.store(false, Ordering::Relaxed);
+                    let evicted = {
+                        let mut guard = ctx.session.write().await;
+                        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &handle)) {
+                            ctx.connected.store(false, Ordering::Relaxed);
+                            guard.take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(old) = evicted {
+                        tokio::spawn(async move {
+                            let _ = old
+                                .disconnect(russh::Disconnect::ByApplication, "stale handle", "en")
+                                .await;
+                        });
                     }
                     continue;
                 }
@@ -610,10 +653,21 @@ async fn open_direct_tcpip_with_retry(
             }
             Err(_) => {
                 if attempt == 0 {
-                    let mut guard = ctx.session.write().await;
-                    if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &handle)) {
-                        *guard = None;
-                        ctx.connected.store(false, Ordering::Relaxed);
+                    let evicted = {
+                        let mut guard = ctx.session.write().await;
+                        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &handle)) {
+                            ctx.connected.store(false, Ordering::Relaxed);
+                            guard.take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(old) = evicted {
+                        tokio::spawn(async move {
+                            let _ = old
+                                .disconnect(russh::Disconnect::ByApplication, "channel open timeout", "en")
+                                .await;
+                        });
                     }
                     continue;
                 }

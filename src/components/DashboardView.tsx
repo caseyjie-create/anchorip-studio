@@ -159,13 +159,16 @@ export function DashboardView({
     const now = Date.now()
     const prev = prevTrafficRef.current
     if (prev && now > prev.ts) {
+      if (totalBytesUp === prev.up && totalBytesDown === prev.down && now - prev.ts < 800) {
+        return
+      }
       const dtSecs = Math.max(0.5, (now - prev.ts) / 1000)
       const upBps = Math.max(0, Math.round((totalBytesUp - prev.up) / dtSecs))
       const downBps = Math.max(0, Math.round((totalBytesDown - prev.down) / dtSecs))
       setRates({ upBps, downBps })
     }
     prevTrafficRef.current = { ts: now, up: totalBytesUp, down: totalBytesDown }
-  }, [totalBytesUp, totalBytesDown])
+  }, [snapshots, totalBytesUp, totalBytesDown])
 
   const activeLine =
     activePoolLines.find((l) => l.id === selectedLineId) ?? activePoolLines[0]
@@ -415,9 +418,12 @@ export function DashboardView({
                 }}
               >
                 <div>
-                  <strong>{snap.lineName}</strong>{' '}
+                  <strong>{maskTextIps(snap.lineName, masked)}</strong>{' '}
                   <span className="mono">:{masked ? '••••' : snap.localPort}</span> —{' '}
-                  {maskTextIps(snap.pauseReason, masked)}
+                  {bi(
+                    maskTextIps(snap.pauseReason, masked),
+                    `Drift lock active — ${maskTextIps(snap.pauseReason, masked) || 'exit verification required'}`,
+                  )}
                 </div>
                 <button
                   type="button"
@@ -1260,10 +1266,19 @@ export function DashboardView({
                       />
                       <div style={{ flex: 1, minWidth: 0 }}>
                         <div style={{ fontWeight: 600, color: 'var(--gh-fg)', fontSize: 12 }}>
-                          {ev.lineName}
+                          {maskTextIps(ev.lineName, masked)}
                         </div>
                         <div className="muted" style={{ fontSize: 11.5 }}>
-                          {maskTextIps(ev.message, masked)}
+                          {bi(
+                            maskTextIps(ev.message, masked),
+                            ev.kind === 'lock_paused'
+                              ? `Drift lock triggered (Fail-Closed): ${maskTextIps(ev.message, masked)}`
+                              : ev.kind === 'agent_budget_exceeded'
+                                ? 'AI Agent lease hit byte budget — tunnel cut off.'
+                                : ev.kind === 'agent_lease_expired'
+                                  ? 'AI Agent lease expired — sandbox closed.'
+                                  : maskTextIps(ev.message, masked),
+                          )}
                         </div>
                       </div>
                       <span className="muted mono" style={{ fontSize: 11, flexShrink: 0 }}>

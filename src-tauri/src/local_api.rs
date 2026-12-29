@@ -175,6 +175,9 @@ fn pac_condition_for_rule(target: &str) -> String {
         return cidr_expr;
     }
     if safe.parse::<IpAddr>().is_ok() {
+        if safe.contains(':') {
+            return format!("(host === '{safe}' || host === '[{safe}]')");
+        }
         return format!("host === '{safe}'");
     }
     format!("host === '{safe}' || dnsDomainIs(host, '.{safe}')")
@@ -363,8 +366,19 @@ pub fn spawn_local_api(state: Arc<AppState>) {
             }
         };
         loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                continue;
+            let (mut socket, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if !matches!(
+                        err.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::Interrupted
+                    ) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    continue;
+                }
             };
             let st = Arc::clone(&state);
             tokio::spawn(async move {
@@ -602,6 +616,8 @@ async fn handle_http_request(
                         "regionTag": l.region_tag,
                         "localPort": l.local_port,
                         "enabled": l.enabled,
+                        "manualPaused": l.manual_paused,
+                        "quotaPaused": l.quota_paused,
                         "chainMode": l.chain_mode,
                         "protectionMode": l.protection_mode,
                         "lockedIp": l.locked_ip,
@@ -1153,13 +1169,14 @@ async fn handle_http_request(
                 && snap
                     .as_ref()
                     .is_some_and(|s| s.listening && s.gate_state == anchor_gateway::LineGateState::Active);
-            let ledger_snap = state.traffic_ledger.read().snapshot();
-            let daily_used_bytes = ledger_snap
-                .daily
-                .by_line
-                .iter()
-                .find(|e| e.key == line.id)
-                .map(|e| e.total_bytes)
+            let today_utc = Utc::now().format("%Y-%m-%d").to_string();
+            let daily_used_bytes = state
+                .telemetry
+                .read()
+                .daily_traffic_by_line
+                .get(&line.id)
+                .filter(|d| d.day == today_utc)
+                .map(|d| d.accumulated_bytes)
                 .unwrap_or(0);
             let daily_limit_bytes = line
                 .daily_traffic_limit_mb

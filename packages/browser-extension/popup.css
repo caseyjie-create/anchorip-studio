@@ -238,4 +238,5 @@ button.link:hover { background: transparent; text-decoration: underline; }
   font-size: 11px;
   overflow-x: auto;
 }
+.gap-4 { gap: 4px; }
 .hidden { display: none; }

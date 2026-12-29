@@ -332,16 +332,24 @@ export function LinesPoolView({
     if (activePortLines.length === 0) return
     setHubBusy('reassign')
     try {
-      await reassignPoolPorts(p)
+      const nextCfg = await reassignPoolPorts(p)
+      await onRefreshState?.()
+      const assigned = (nextCfg?.lines ?? [])
+        .filter((l) => !l.standby && l.localPort > 0)
+        .map((l) => l.localPort)
+        .sort((a, b) => a - b)
+      const minP = assigned[0] ?? p
+      const maxP = assigned[assigned.length - 1] ?? p + Math.max(0, activePortLines.length - 1)
+      const count = assigned.length || activePortLines.length
       onNotify(
         'ok',
         bi(
-          `端口池已按 :${p} ~ :${p + Math.max(0, activePortLines.length - 1)} 连续重排并无缝生效${
-            config.lines.length > activePortLines.length
-              ? `（${config.lines.length - activePortLines.length} 条热备池保持不占端口）`
+          `端口池已按 :${minP} ~ :${maxP} 连续重排并无缝生效${
+            config.lines.length > count
+              ? `（${config.lines.length - count} 条热备池保持不占端口）`
               : ''
           }`,
-          `Reassigned ${activePortLines.length} sequential port(s) starting from :${p}`,
+          `Reassigned ${count} sequential port(s): :${minP} ~ :${maxP}`,
         ),
       )
     } catch (err) {
@@ -742,7 +750,7 @@ export function LinesPoolView({
       name:
         parsed.label ||
         [adhocReport.countryCode, adhocReport.city].filter(Boolean).join(' ') ||
-        `${parsed.host}:${parsed.port}`,
+        bi(`固定专线 #${config.lines.length + 1}`, `Fixed Line #${config.lines.length + 1}`),
       regionTag: adhocReport.countryCode ?? '',
       localPort: 0,
       enabled: true,
@@ -997,7 +1005,7 @@ export function LinesPoolView({
     const parsedLocal = standby ? 0 : Number(localPort)
     const payload: FixedLineConfig = {
       id: editingLine?.id ?? '',
-      name: name.trim() || `${host.trim()}:${parsedPort}`,
+      name: name.trim() || bi(`固定专线 #${config.lines.length + 1}`, `Fixed Line #${config.lines.length + 1}`),
       regionTag: editingLine?.regionTag ?? '',
       localPort: standby
         ? 0
@@ -1113,14 +1121,18 @@ export function LinesPoolView({
 
   const handleConfirmSmoothSwap = async () => {
     if (!swapTarget || !swapRawProxy.trim()) return
-    await onReplaceLineExit({
-      lineId: swapTarget.id,
-      rawProxy: swapRawProxy.trim(),
-      providerName: swapProvider.trim() || null,
-      expiresAt: swapExpires.trim() || null,
-      monthlyCostUsd: swapCost.trim() ? Number(swapCost) || null : null,
-    })
-    setSwapTarget(null)
+    try {
+      await onReplaceLineExit({
+        lineId: swapTarget.id,
+        rawProxy: swapRawProxy.trim(),
+        providerName: swapProvider.trim() || null,
+        expiresAt: swapExpires.trim() || null,
+        monthlyCostUsd: swapCost.trim() ? Number(swapCost) || null : null,
+      })
+      setSwapTarget(null)
+    } catch {
+      // Keep modal open when swap fails so user retains input
+    }
   }
 
   const handleBatchSubmit = async () => {
@@ -1682,7 +1694,9 @@ export function LinesPoolView({
                                     : 'dot-blue'
                           }`}
                         />
-                        <strong style={{ fontSize: 13.5, color: 'var(--gh-fg)' }}>{line.name}</strong>
+                        <strong style={{ fontSize: 13.5, color: 'var(--gh-fg)' }}>
+                          {maskFreeTextIpsAndPorts(line.name, masked)}
+                        </strong>
                         {line.standby || line.localPort <= 0 ? (
                           <span className="pill pill-info">{bi('热备池', 'Standby')}</span>
                         ) : (
@@ -1958,7 +1972,7 @@ export function LinesPoolView({
                   <h3 className="gh-box-title" style={{ minWidth: 0 }}>
                     <ShieldCheck size={14} color="var(--gh-accent)" />
                     <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {expandedLine.name}
+                      {maskFreeTextIpsAndPorts(expandedLine.name, masked)}
                     </span>
                   </h3>
                   {isExpandedStandby ? (
@@ -4002,17 +4016,19 @@ export function LinesPoolView({
                       <input
                         className="input mono"
                         readOnly
-                        type={showLanPass ? 'text' : 'password'}
+                        type={showLanPass && !masked ? 'text' : 'password'}
                         value={lanTarget.lanPassword ?? ''}
                       />
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => setShowLanPass((v) => !v)}
-                        title={showLanPass ? bi('隐藏密码', 'Hide') : bi('显示密码', 'Show')}
-                      >
-                        {showLanPass ? <EyeOff size={12} /> : <Eye size={12} />}
-                      </button>
+                      {!masked && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => setShowLanPass((v) => !v)}
+                          title={showLanPass ? bi('隐藏密码', 'Hide') : bi('显示密码', 'Show')}
+                        >
+                          {showLanPass ? <EyeOff size={12} /> : <Eye size={12} />}
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -4146,6 +4162,7 @@ export function LinesPoolView({
                   <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto auto', gap: 8 }}>
                     <input
                       className="input mono"
+                      type={masked ? 'password' : 'text'}
                       value={adsApiKey}
                       onChange={(e) => setAdsApiKey(e.target.value)}
                       placeholder={bi('可选：粘贴 AdsPower / 比特浏览器 Local API Key（未设密钥可留空）', 'Optional: Local API Key')}

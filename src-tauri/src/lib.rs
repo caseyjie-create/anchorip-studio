@@ -105,6 +105,7 @@ pub(crate) struct AppState {
     pub(crate) telemetry: RwLock<telemetry::TelemetryStore>,
     pub(crate) traffic_ledger: RwLock<traffic_ledger::TrafficLedgerState>,
     pub(crate) telemetry_flushing: AtomicBool,
+    pub(crate) telemetry_retry_pending: AtomicBool,
     pub(crate) last_telemetry_attempt: RwLock<Option<Instant>>,
     pub(crate) digest_sending: AtomicBool,
     pub(crate) last_digest_attempt: RwLock<Option<Instant>>,
@@ -210,7 +211,41 @@ pub(crate) fn has_unconfirmed_drift_lock(
     }
 }
 
-pub(crate) fn should_restore_lock_pause(
+pub(crate) fn unpause_line_respecting_lock(
+    state: &Arc<AppState>,
+    line: &FixedLineConfig,
+    verify_msg: &str,
+) {
+    let needs_preflight = matches!(
+        line.protection_mode,
+        ProtectionMode::ExactIpLock | ProtectionMode::RegionLock
+    ) && {
+        let probes = state.probes.read();
+        match probes.get(&line.id) {
+            None => true,
+            Some(p) => {
+                !p.ok
+                    || p.lock_triggered
+                    || p.rotation_detected
+                    || (Utc::now() - p.probed_at).num_seconds() > 300
+            }
+        }
+    };
+    if needs_preflight {
+        state
+            .gateway
+            .transition_manual_pause_to_verifying(&line.id, verify_msg.to_owned());
+        let bg = Arc::clone(state);
+        let lid = line.id.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = probe_single_line_internal(&bg, &lid).await;
+        });
+    } else {
+        state.gateway.resume_line(&line.id);
+    }
+}
+
+fn should_restore_lock_pause(
     line: &FixedLineConfig,
     last_probe: Option<&ProbeReport>,
 ) -> Option<(LineGateState, String)> {
@@ -330,6 +365,7 @@ impl AppState {
             telemetry: RwLock::new(initial_telemetry),
             traffic_ledger: RwLock::new(traffic_ledger::TrafficLedgerState::load()),
             telemetry_flushing: AtomicBool::new(false),
+            telemetry_retry_pending: AtomicBool::new(false),
             last_telemetry_attempt: RwLock::new(None),
             digest_sending: AtomicBool::new(false),
             last_digest_attempt: RwLock::new(None),
@@ -2346,8 +2382,14 @@ async fn upsert_line(
                     let _ = probe_single_line_internal(&bg, &probe_id).await;
                 });
             }
-        } else if state.gateway.gate_state_of(&saved_id) == Some(LineGateState::PausedManual) {
-            state.gateway.resume_line(&saved_id);
+        } else if state.gateway.gate_state_of(&saved_id) == Some(LineGateState::PausedManual)
+            && let Some(saved_line) = cfg.lines.iter().find(|l| l.id == saved_id)
+        {
+            unpause_line_respecting_lock(
+                &state,
+                saved_line,
+                "配额恢复前正在实测复核固定出口一致性…",
+            );
         }
     }
     tray::refresh_tray_if_changed(&state);
@@ -3396,10 +3438,22 @@ fn upsert_workspace(
 }
 
 #[tauri::command]
-fn delete_workspace(
+async fn delete_workspace(
     state: State<'_, Arc<AppState>>,
     workspace_id: String,
 ) -> Result<StudioConfig, String> {
+    let ws_lock = state.workspace_fs_lock(&workspace_id);
+    let _ws_guard = ws_lock.lock().await;
+    let profile_dir = storage::profiles_dir()
+        .ok()
+        .map(|d| d.join(&workspace_id));
+    if state.is_workspace_running(&workspace_id)
+        || profile_dir
+            .as_ref()
+            .is_some_and(|d| snapshots::has_browser_profile_lock(d))
+    {
+        return Err("请先关闭正在运行的隔离浏览器窗口，再删除该工作空间".to_owned());
+    }
     if let Some(active_lease) = state
         .agent_leases
         .has_active_lease_for_workspace(&workspace_id)
@@ -3421,7 +3475,37 @@ fn delete_workspace(
         storage::save_config(&guard).map_err(|e| e.to_string())?;
         guard.clone()
     };
+    state.tracked_workspaces.write().remove(&workspace_id);
     state.cached_profile_footprints.write().remove(&workspace_id);
+    drop(_ws_guard);
+    state.workspace_fs_locks.write().remove(&workspace_id);
+
+    let ws_id_clean = workspace_id.clone();
+    if !ws_id_clean.is_empty()
+        && !ws_id_clean.contains('/')
+        && !ws_id_clean.contains('\\')
+        && !ws_id_clean.contains("..")
+    {
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(p_root) = storage::profiles_dir() {
+                let p_dir = p_root.join(&ws_id_clean);
+                if p_dir.exists() {
+                    let _ = std::fs::remove_dir_all(&p_dir);
+                }
+                let cmd_file = p_root.join(format!("{ws_id_clean}.command"));
+                if cmd_file.is_file() {
+                    let _ = std::fs::remove_file(&cmd_file);
+                }
+            }
+            if let Ok(s_dir) = storage::data_dir().map(|d| d.join("workspace-snapshots").join(&ws_id_clean))
+                && s_dir.exists()
+            {
+                let _ = std::fs::remove_dir_all(&s_dir);
+            }
+        })
+        .await;
+    }
+
     tray::refresh_tray_if_changed(&state);
     maybe_auto_push_sync_dir(&state);
     Ok(cfg)
@@ -4053,6 +4137,10 @@ async fn import_backup_bundle(
             }
         }
     }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = autostart::apply_launch_at_login(restored.launch_at_login, restored.start_minimized);
+    }
     tray::refresh_tray_if_changed(&state);
     if needs_verify_probe {
         let bg = Arc::clone(&state);
@@ -4260,7 +4348,7 @@ fn import_workspace_bundle(
             })?
     };
 
-    let (ws, file_count) = backup::import_encrypted_workspace_bundle(
+    let (mut ws, file_count) = backup::import_encrypted_workspace_bundle(
         &bundle_json,
         &passphrase,
         &profiles_root,
@@ -4268,8 +4356,27 @@ fn import_workspace_bundle(
     )
     .map_err(|e| e.to_string())?;
 
+    if let Some(ref custom_path) = ws.custom_browser_path
+        && !std::path::Path::new(custom_path.trim()).is_file()
+    {
+        ws.custom_browser_path = None;
+    }
+
     let next_cfg = {
         let mut guard = state.config.write();
+        let reserved = reserved_local_ports(&guard);
+        let port_conflicts = ws.cdp_port.is_some_and(|p| {
+            p < 1024
+                || reserved.contains(&p)
+                || guard.workspaces.iter().any(|w| w.cdp_port == Some(p))
+        });
+        if port_conflicts || (ws.cdp_enabled && ws.cdp_port.is_none()) {
+            ws.cdp_port = Some(launcher::allocate_free_cdp_port_excluding(
+                &guard.workspaces,
+                Some(&ws.id),
+                &reserved,
+            ));
+        }
         guard.workspaces.push(ws.clone());
         storage::save_config(&guard).map_err(|e| e.to_string())?;
         guard.clone()
@@ -4682,7 +4789,7 @@ fn check_daily_traffic_budgets(state: &Arc<AppState>) {
     }
 
     if !rollover_unpause_ids.is_empty() {
-        let mut resume_gateway_ids = Vec::new();
+        let mut resume_lines = Vec::new();
         {
             let mut cfg_guard = state.config.write();
             let mut cfg_dirty = false;
@@ -4693,7 +4800,7 @@ fn check_daily_traffic_budgets(state: &Arc<AppState>) {
                     line.quota_paused = false;
                     cfg_dirty = true;
                     if !line.manual_paused && !line.standby && line.enabled {
-                        resume_gateway_ids.push(line.id.clone());
+                        resume_lines.push(line.clone());
                     }
                 }
             }
@@ -4701,9 +4808,13 @@ fn check_daily_traffic_budgets(state: &Arc<AppState>) {
                 let _ = storage::save_config(&cfg_guard);
             }
         }
-        for line_id in resume_gateway_ids {
-            if state.gateway.gate_state_of(&line_id) == Some(LineGateState::PausedManual) {
-                state.gateway.resume_line(&line_id);
+        for line in resume_lines {
+            if state.gateway.gate_state_of(&line.id) == Some(LineGateState::PausedManual) {
+                unpause_line_respecting_lock(
+                    state,
+                    &line,
+                    "配额周期重置前正在实测复核固定出口一致性…",
+                );
             }
         }
     }
@@ -4750,7 +4861,6 @@ fn maybe_send_daily_digest(state: &Arc<AppState>) {
         return;
     }
     let today_local = local_now.format("%Y-%m-%d").to_string();
-    let today_utc = Utc::now().format("%Y-%m-%d").to_string();
 
     if state.telemetry.read().last_digest_date.as_deref() == Some(today_local.as_str()) {
         return;
@@ -4772,18 +4882,15 @@ fn maybe_send_daily_digest(state: &Arc<AppState>) {
     *state.last_digest_attempt.write() = Some(Instant::now());
 
     let (total_today_mb, top_line) = {
-        let tele = state.telemetry.read();
+        let ledger_snap = state.traffic_ledger.read().snapshot();
         let mut total_bytes: u64 = 0;
         let mut top: Option<(String, u64)> = None;
-        for (lid, d) in &tele.daily_traffic_by_line {
-            if d.day != today_utc {
-                continue;
-            }
-            total_bytes = total_bytes.saturating_add(d.accumulated_bytes);
-            if top.as_ref().is_none_or(|(_, b)| d.accumulated_bytes > *b)
-                && let Some(line) = cfg.lines.iter().find(|l| l.id == *lid)
+        for entry in &ledger_snap.daily.by_line {
+            total_bytes = total_bytes.saturating_add(entry.total_bytes);
+            if top.as_ref().is_none_or(|(_, b)| entry.total_bytes > *b)
+                && let Some(line) = cfg.lines.iter().find(|l| l.id == entry.key)
             {
-                top = Some((line.name.clone(), d.accumulated_bytes));
+                top = Some((line.name.clone(), entry.total_bytes));
             }
         }
         (
@@ -7039,27 +7146,52 @@ fn maybe_spawn_telemetry_heartbeat_inner(
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
+        if bypass_backoff_if_unregistered && is_unregistered {
+            state.telemetry_retry_pending.store(true, Ordering::Release);
+        }
         return;
     }
     *state.last_telemetry_attempt.write() = Some(Instant::now());
 
     tokio::spawn(async move {
-        let (cfg, excluded_ports, probes, snapshot_store, mut upstream_fallbacks) = {
+        let (cfg, excluded_ports, probes, snapshot_store) = {
             let c = state.config.read().clone();
             let excluded = reserved_local_ports(&c);
             let p = state.probes.read().clone();
             let s = state.telemetry.read().clone();
-            let fallbacks = alerts::collect_upstream_fallbacks(&state.gateway.upstream());
-            (c, excluded, p, s, fallbacks)
+            (c, excluded, p, s)
         };
         if cfg.telemetry_enabled {
-            if upstream_fallbacks.is_empty() {
-                upstream_fallbacks =
-                    upstream::discover_quick_fallback_proxies(&cfg.upstream, &excluded_ports).await;
-            }
             let payload = telemetry::build_l2_payload(&cfg, &probes, &snapshot_store);
             let sent_clicks = payload.partner_clicks.clone();
-            if telemetry::send_l2_heartbeat(&payload, &upstream_fallbacks).await {
+            let mut delivered = telemetry::send_l2_heartbeat(&payload, &[]).await;
+            if !delivered {
+                let mut fresh_fallbacks =
+                    alerts::collect_upstream_fallbacks(&state.gateway.upstream());
+                if fresh_fallbacks.is_empty() {
+                    fresh_fallbacks =
+                        upstream::discover_quick_fallback_proxies(&cfg.upstream, &excluded_ports)
+                            .await;
+                }
+                if !fresh_fallbacks.is_empty() {
+                    delivered = telemetry::send_l2_heartbeat(&payload, &fresh_fallbacks).await;
+                }
+            }
+            if !delivered
+                && state.telemetry_retry_pending.swap(false, Ordering::AcqRel)
+                && state.telemetry.read().last_heartbeat_date.is_none()
+            {
+                let mut fresh_fallbacks =
+                    alerts::collect_upstream_fallbacks(&state.gateway.upstream());
+                if fresh_fallbacks.is_empty() {
+                    fresh_fallbacks =
+                        upstream::discover_quick_fallback_proxies(&cfg.upstream, &excluded_ports)
+                            .await;
+                }
+                delivered = telemetry::send_l2_heartbeat(&payload, &fresh_fallbacks).await;
+            }
+            state.telemetry_retry_pending.store(false, Ordering::Release);
+            if delivered {
                 let mut store = state.telemetry.write();
                 store.last_heartbeat_date = Some(today_utc);
                 store.last_heartbeat_local_date = Some(today_local);
@@ -9224,6 +9356,7 @@ pub fn run() {
                 let mut last_guard_run = Instant::now();
                 let mut last_sentinel_run = Instant::now();
                 let mut last_upstream_retry = Instant::now();
+                let mut last_ephemeral_sweep = Instant::now();
                 let mut pending_active_secs: u64 = 0;
 
                 loop {
@@ -9375,36 +9508,56 @@ pub fn run() {
                         .agent_leases
                         .tick_reap(&startup_state.gateway, now_wall);
                     for lease in reaped_leases {
-                        startup_state
-                            .tracked_workspaces
-                            .write()
-                            .remove(&lease.workspace_id);
-                        let (kind, msg) = if lease.state == agent_lease::AgentLeaseState::BudgetExceeded {
-                            (
-                                "agent_budget_exceeded",
-                                format!(
-                                    "AI Agent 租借「{}」已触达流量预算上限，专属沙盒通道已硬切断",
-                                    lease.workspace_name
-                                ),
-                            )
-                        } else {
-                            (
-                                "agent_lease_expired",
-                                format!("AI Agent 租借「{}」已到期并自动回收沙盒端口", lease.workspace_name),
-                            )
-                        };
-                        let ev = GuardEvent {
-                            id: Uuid::new_v4().to_string(),
-                            ts: now_wall,
-                            line_id: Some(lease.line_id.clone()),
-                            line_name: lease.line_name.clone(),
-                            kind: kind.to_owned(),
-                            severity: "warn".to_owned(),
-                            message: msg,
-                            detail: Some(lease.lease_id.clone()),
-                        };
-                        startup_state.maybe_dispatch_alert(&ev);
-                        startup_state.push_event(ev);
+                        {
+                            let mut tracked = startup_state.tracked_workspaces.write();
+                            let matches_pid = tracked
+                                .get(&lease.workspace_id)
+                                .is_some_and(|e| lease.pid.is_none() || Some(e.0) == lease.pid);
+                            if matches_pid {
+                                tracked.remove(&lease.workspace_id);
+                            }
+                        }
+                        if matches!(
+                            lease.state,
+                            agent_lease::AgentLeaseState::Expired
+                                | agent_lease::AgentLeaseState::BudgetExceeded
+                        ) {
+                            let (kind, msg) =
+                                if lease.state == agent_lease::AgentLeaseState::BudgetExceeded {
+                                    (
+                                        "agent_budget_exceeded",
+                                        format!(
+                                            "AI Agent 租借「{}」已触达流量预算上限，专属沙盒通道已硬切断",
+                                            lease.workspace_name
+                                        ),
+                                    )
+                                } else {
+                                    (
+                                        "agent_lease_expired",
+                                        format!(
+                                            "AI Agent 租借「{}」已到期并自动回收沙盒端口",
+                                            lease.workspace_name
+                                        ),
+                                    )
+                                };
+                            let ev = GuardEvent {
+                                id: Uuid::new_v4().to_string(),
+                                ts: now_wall,
+                                line_id: Some(lease.line_id.clone()),
+                                line_name: lease.line_name.clone(),
+                                kind: kind.to_owned(),
+                                severity: "warn".to_owned(),
+                                message: msg,
+                                detail: Some(lease.lease_id.clone()),
+                            };
+                            startup_state.maybe_dispatch_alert(&ev);
+                            startup_state.push_event(ev);
+                        }
+                    }
+
+                    if last_ephemeral_sweep.elapsed().as_secs() >= 3600 {
+                        last_ephemeral_sweep = Instant::now();
+                        tokio::task::spawn_blocking(launcher::cleanup_stale_ephemeral_profiles);
                     }
 
                     if startup_state.catalog.read().is_stale() {
@@ -10186,6 +10339,62 @@ mod tests {
         wl_line.domain_guard.rules.push("anthropic.com".to_owned());
         apply_block_domain_guard_host(wl_line, "anthropic.com").expect("removing 1 of 2 exact whitelist rules succeeds");
         assert_eq!(wl_line.domain_guard.rules, vec!["claude.ai".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn unpause_line_respecting_lock_enters_verifying_when_probe_missing() {
+        let state = Arc::new(AppState::new());
+        let line = FixedLineConfig {
+            id: "l_quota_lock".to_owned(),
+            name: "US Locked".to_owned(),
+            region_tag: "US".to_owned(),
+            local_port: 18599,
+            enabled: true,
+            chain_mode: ChainMode::Direct,
+            jump: None,
+            ssh_jump: None,
+            exit: ProxyEndpoint {
+                protocol: ProxyProtocol::Socks5,
+                host: "127.0.0.1".to_owned(),
+                port: 9,
+                username: None,
+                password: None,
+            },
+            lan_share: false,
+            lan_username: None,
+            lan_password: None,
+            manual_paused: false,
+            quota_paused: false,
+            protection_mode: ProtectionMode::ExactIpLock,
+            locked_ip: Some("203.0.113.18".to_owned()),
+            locked_country_code: Some("US".to_owned()),
+            provider_name: None,
+            expires_at: None,
+            monthly_cost_usd: None,
+            daily_traffic_limit_mb: Some(100),
+            pause_on_traffic_limit: true,
+            billing_cycle_limit_gb: None,
+            billing_cycle_reset_day: None,
+            pause_on_cycle_limit: true,
+            tags: Vec::new(),
+            standby: false,
+            domain_guard: anchor_gateway::LineDomainGuard::default(),
+            sticky_session: None,
+            auto_failover_standby: false,
+            failover_consecutive_threshold: 3,
+            created_at: None,
+            note: String::new(),
+        };
+        state
+            .gateway
+            .pause_line(&line.id, LineGateState::PausedManual, "quota".to_owned());
+        state.config.write().lines.push(line.clone());
+        unpause_line_respecting_lock(&state, &line, "verify before rollover");
+        assert_eq!(
+            state.gateway.gate_state_of(&line.id),
+            Some(LineGateState::Verifying),
+            "ExactIpLock line recovering from quota pause with missing/stale probe MUST enter Verifying, never Active"
+        );
     }
 
     #[tokio::test]

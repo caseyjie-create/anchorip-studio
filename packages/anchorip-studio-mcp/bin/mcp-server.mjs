@@ -6,8 +6,10 @@ import readline from 'node:readline'
 import { createStudioMcpHandler } from '../lib/server.mjs'
 
 function loadPairingFallback() {
-  let port = process.env.ANCHORIP_STUDIO_PORT || ''
-  let token = (process.env.ANCHORIP_STUDIO_TOKEN || '').trim()
+  const envPort = process.env.ANCHORIP_STUDIO_PORT || ''
+  const envToken = (process.env.ANCHORIP_STUDIO_TOKEN || '').trim()
+  let port = envPort
+  let token = envToken
   if (!token) {
     const filePath = path.join(os.homedir(), '.anchorip-cli.json')
     if (fs.existsSync(filePath)) {
@@ -20,11 +22,15 @@ function loadPairingFallback() {
       }
     }
   }
-  return { port: port || '18199', token }
+  return { baseUrl: `http://127.0.0.1:${port || '18199'}`, token }
 }
 
-const { port, token } = loadPairingFallback()
-const handle = createStudioMcpHandler({ baseUrl: `http://127.0.0.1:${port}`, token })
+const initial = loadPairingFallback()
+const handle = createStudioMcpHandler({
+  baseUrl: initial.baseUrl,
+  token: initial.token,
+  getConnectionConfig: loadPairingFallback,
+})
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
 let queue = Promise.resolve()

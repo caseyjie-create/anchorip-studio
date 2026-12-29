@@ -250,7 +250,7 @@ fn read_os_active_tcp_sockets() -> Vec<OsTcpSocket> {
 
     let mut out = Vec::new();
 
-    // 1. IPv4 TCP table (read-only)
+    // 1. IPv4 TCP table (read-only, 8-byte aligned buffer with burst slack + 1 retry)
     let mut size4: u32 = 0;
     let first4 = unsafe {
         GetExtendedTcpTable(
@@ -263,40 +263,55 @@ fn read_os_active_tcp_sockets() -> Vec<OsTcpSocket> {
         )
     };
     if first4 == ERROR_INSUFFICIENT_BUFFER && size4 > 0 {
-        let mut buf = vec![0u8; size4 as usize];
-        let rc = unsafe {
-            GetExtendedTcpTable(
-                buf.as_mut_ptr().cast(),
-                &mut size4,
-                0,
-                AF_INET as u32,
-                TCP_TABLE_OWNER_PID_ALL,
-                0,
-            )
-        };
-        if rc == NO_ERROR {
-            let table = unsafe { &*(buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>()) };
-            let count = table.dwNumEntries as usize;
-            let rows_ptr = std::ptr::addr_of!(table.table) as *const MIB_TCPROW_OWNER_PID;
-            let rows = unsafe { std::slice::from_raw_parts(rows_ptr, count) };
-            for row in rows {
-                let st = row.dwState as i32;
-                if st != MIB_TCP_STATE_ESTAB && st != MIB_TCP_STATE_SYN_SENT {
-                    continue;
-                }
-                let remote_port = u16::from_be((row.dwRemotePort & 0xFFFF) as u16);
-                let remote_ip = IpAddr::V4(Ipv4Addr::from(row.dwRemoteAddr.to_ne_bytes()));
-                out.push(OsTcpSocket {
-                    pid: row.dwOwningPid,
-                    protocol: "tcp4",
-                    remote_ip,
-                    remote_port,
-                });
+        for _ in 0..2 {
+            let cap_u64 = (size4 as usize).saturating_add(512).div_ceil(8);
+            let mut buf = vec![0u64; cap_u64];
+            let mut buf_bytes = (buf.len() * 8) as u32;
+            let rc = unsafe {
+                GetExtendedTcpTable(
+                    buf.as_mut_ptr().cast(),
+                    &mut buf_bytes,
+                    0,
+                    AF_INET as u32,
+                    TCP_TABLE_OWNER_PID_ALL,
+                    0,
+                )
+            };
+            if rc == ERROR_INSUFFICIENT_BUFFER && buf_bytes > 0 {
+                size4 = buf_bytes;
+                continue;
             }
+            if rc == NO_ERROR {
+                let raw = buf.as_ptr().cast::<u8>();
+                let raw_len = buf.len() * 8;
+                let table_offset = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+                let row_size = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+                if raw_len >= table_offset && row_size > 0 {
+                    let count = unsafe { raw.cast::<u32>().read_unaligned() } as usize;
+                    let max_rows = (raw_len - table_offset) / row_size;
+                    let rows_ptr = unsafe { raw.add(table_offset).cast::<MIB_TCPROW_OWNER_PID>() };
+                    let rows = unsafe { std::slice::from_raw_parts(rows_ptr, count.min(max_rows)) };
+                    for row in rows {
+                        let st = row.dwState as i32;
+                        if st != MIB_TCP_STATE_ESTAB && st != MIB_TCP_STATE_SYN_SENT {
+                            continue;
+                        }
+                        let remote_port = u16::from_be((row.dwRemotePort & 0xFFFF) as u16);
+                        let remote_ip = IpAddr::V4(Ipv4Addr::from(row.dwRemoteAddr.to_ne_bytes()));
+                        out.push(OsTcpSocket {
+                            pid: row.dwOwningPid,
+                            protocol: "tcp4",
+                            remote_ip,
+                            remote_port,
+                        });
+                    }
+                }
+            }
+            break;
         }
     }
 
-    // 2. IPv6 TCP table (read-only) — catches dual-stack IPv6 direct bypasses!
+    // 2. IPv6 TCP table (read-only, 8-byte aligned buffer with burst slack + 1 retry)
     let mut size6: u32 = 0;
     let first6 = unsafe {
         GetExtendedTcpTable(
@@ -309,36 +324,51 @@ fn read_os_active_tcp_sockets() -> Vec<OsTcpSocket> {
         )
     };
     if first6 == ERROR_INSUFFICIENT_BUFFER && size6 > 0 {
-        let mut buf = vec![0u8; size6 as usize];
-        let rc = unsafe {
-            GetExtendedTcpTable(
-                buf.as_mut_ptr().cast(),
-                &mut size6,
-                0,
-                AF_INET6 as u32,
-                TCP_TABLE_OWNER_PID_ALL,
-                0,
-            )
-        };
-        if rc == NO_ERROR {
-            let table = unsafe { &*(buf.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>()) };
-            let count = table.dwNumEntries as usize;
-            let rows_ptr = std::ptr::addr_of!(table.table) as *const MIB_TCP6ROW_OWNER_PID;
-            let rows = unsafe { std::slice::from_raw_parts(rows_ptr, count) };
-            for row in rows {
-                let st = row.dwState as i32;
-                if st != MIB_TCP_STATE_ESTAB && st != MIB_TCP_STATE_SYN_SENT {
-                    continue;
-                }
-                let remote_port = u16::from_be((row.dwRemotePort & 0xFFFF) as u16);
-                let remote_ip = IpAddr::V6(Ipv6Addr::from(row.ucRemoteAddr));
-                out.push(OsTcpSocket {
-                    pid: row.dwOwningPid,
-                    protocol: "tcp6",
-                    remote_ip,
-                    remote_port,
-                });
+        for _ in 0..2 {
+            let cap_u64 = (size6 as usize).saturating_add(512).div_ceil(8);
+            let mut buf = vec![0u64; cap_u64];
+            let mut buf_bytes = (buf.len() * 8) as u32;
+            let rc = unsafe {
+                GetExtendedTcpTable(
+                    buf.as_mut_ptr().cast(),
+                    &mut buf_bytes,
+                    0,
+                    AF_INET6 as u32,
+                    TCP_TABLE_OWNER_PID_ALL,
+                    0,
+                )
+            };
+            if rc == ERROR_INSUFFICIENT_BUFFER && buf_bytes > 0 {
+                size6 = buf_bytes;
+                continue;
             }
+            if rc == NO_ERROR {
+                let raw = buf.as_ptr().cast::<u8>();
+                let raw_len = buf.len() * 8;
+                let table_offset = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
+                let row_size = std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
+                if raw_len >= table_offset && row_size > 0 {
+                    let count = unsafe { raw.cast::<u32>().read_unaligned() } as usize;
+                    let max_rows = (raw_len - table_offset) / row_size;
+                    let rows_ptr = unsafe { raw.add(table_offset).cast::<MIB_TCP6ROW_OWNER_PID>() };
+                    let rows = unsafe { std::slice::from_raw_parts(rows_ptr, count.min(max_rows)) };
+                    for row in rows {
+                        let st = row.dwState as i32;
+                        if st != MIB_TCP_STATE_ESTAB && st != MIB_TCP_STATE_SYN_SENT {
+                            continue;
+                        }
+                        let remote_port = u16::from_be((row.dwRemotePort & 0xFFFF) as u16);
+                        let remote_ip = IpAddr::V6(Ipv6Addr::from(row.ucRemoteAddr));
+                        out.push(OsTcpSocket {
+                            pid: row.dwOwningPid,
+                            protocol: "tcp6",
+                            remote_ip,
+                            remote_port,
+                        });
+                    }
+                }
+            }
+            break;
         }
     }
 
@@ -423,20 +453,26 @@ pub fn audit_processes_for_bypasses(
         .into_iter()
         .map(|(pid, (_, name))| (pid, name))
         .collect();
-    for s in &sockets {
-        if !pid_names.contains_key(&s.pid)
-            && let Some(name) = resolve_pid_image_name(s.pid)
-        {
-            pid_names.insert(s.pid, name);
-        }
-    }
+    let mut negative_pid_cache: HashSet<u32> = HashSet::new();
 
     let mut results = Vec::new();
     for t in targets {
         let mut seed_pids: Vec<u32> = Vec::new();
         if let Some(pid) = t.pid {
-            if pid_names.contains_key(&pid) || resolve_pid_image_name(pid).is_some() {
-                seed_pids.push(pid);
+            match pid_names.entry(pid) {
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    seed_pids.push(pid);
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    if !negative_pid_cache.contains(&pid) {
+                        if let Some(name) = resolve_pid_image_name(pid) {
+                            e.insert(name);
+                            seed_pids.push(pid);
+                        } else {
+                            negative_pid_cache.insert(pid);
+                        }
+                    }
+                }
             }
         } else if let Some(want_name) = t
             .process_name
@@ -592,25 +628,43 @@ pub fn lookup_local_process(peer_addr: SocketAddr, local_port: u16) -> (Option<u
         return (None, None);
     }
 
-    let mut buffer = vec![0u8; size as usize];
-    let rc = unsafe {
-        GetExtendedTcpTable(
-            buffer.as_mut_ptr().cast(),
-            &mut size,
-            0,
-            AF_INET as u32,
-            TCP_TABLE_OWNER_PID_ALL,
-            0,
-        )
-    };
-    if rc != NO_ERROR {
+    let mut buffer = Vec::<u64>::new();
+    let mut rc = ERROR_INSUFFICIENT_BUFFER;
+    for _ in 0..2 {
+        let cap_u64 = (size as usize).saturating_add(512).div_ceil(8);
+        buffer = vec![0u64; cap_u64];
+        let mut buf_bytes = (buffer.len() * 8) as u32;
+        rc = unsafe {
+            GetExtendedTcpTable(
+                buffer.as_mut_ptr().cast(),
+                &mut buf_bytes,
+                0,
+                AF_INET as u32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        };
+        if rc == ERROR_INSUFFICIENT_BUFFER && buf_bytes > 0 {
+            size = buf_bytes;
+            continue;
+        }
+        break;
+    }
+    if rc != NO_ERROR || buffer.is_empty() {
         return (None, None);
     }
 
-    let table = unsafe { &*(buffer.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>()) };
-    let count = table.dwNumEntries as usize;
-    let rows_ptr = std::ptr::addr_of!(table.table) as *const MIB_TCPROW_OWNER_PID;
-    let rows = unsafe { std::slice::from_raw_parts(rows_ptr, count) };
+    let raw = buffer.as_ptr().cast::<u8>();
+    let raw_len = buffer.len() * 8;
+    let table_offset = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+    let row_size = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+    if raw_len < table_offset || row_size == 0 {
+        return (None, None);
+    }
+    let count = unsafe { raw.cast::<u32>().read_unaligned() } as usize;
+    let max_rows = (raw_len - table_offset) / row_size;
+    let rows_ptr = unsafe { raw.add(table_offset).cast::<MIB_TCPROW_OWNER_PID>() };
+    let rows = unsafe { std::slice::from_raw_parts(rows_ptr, count.min(max_rows)) };
 
     let want_remote_ip = u32::from_ne_bytes([127, 0, 0, 1]);
     let pid = rows
@@ -684,47 +738,58 @@ pub fn lookup_local_process(peer_addr: SocketAddr, local_port: u16) -> (Option<u
     let cache = CACHE.get_or_init(|| Mutex::new(None));
 
     let key = (peer_addr.port(), local_port);
-    {
+    static REFRESH_LOCK: OnceLock<parking_lot::Mutex<()>> = OnceLock::new();
+    let refresh_lock = REFRESH_LOCK.get_or_init(|| parking_lot::Mutex::new(()));
+
+    let check_cache = || -> Option<(Option<(u32, String)>, bool)> {
         let guard = cache.lock();
-        if let Some((at, ref map)) = *guard {
-            if at.elapsed() < Duration::from_millis(500)
-                && let Some((pid, name)) = map.get(&key)
-            {
-                return (Some(*pid), Some(name.clone()));
+        if let Some((at, ref map)) = *guard
+            && at.elapsed() < Duration::from_millis(500)
+        {
+            if let Some(hit) = map.get(&key) {
+                return Some((Some(hit.clone()), true));
             }
-            // Short 20ms debounce on misses prevents `lsof` process-spawn storms under extreme bursts
-            // while still re-scanning when a new ephemeral port opened >20ms after the last snapshot.
-            if at.elapsed() < Duration::from_millis(20) {
-                return (None, None);
+            if at.elapsed() < Duration::from_millis(250) {
+                return Some((None, true));
             }
         }
+        None
+    };
+
+    if let Some((hit, _)) = check_cache() {
+        return match hit {
+            Some((pid, name)) => (Some(pid), Some(name)),
+            None => (None, None),
+        };
     }
 
+    // Serialize refreshes so concurrent connection bursts coalesce into a single `lsof` scan.
+    let _refresh_guard = refresh_lock.lock();
+    if let Some((hit, _)) = check_cache() {
+        return match hit {
+            Some((pid, name)) => (Some(pid), Some(name)),
+            None => (None, None),
+        };
+    }
+
+    let target = if peer_addr.is_ipv4() {
+        "TCP@127.0.0.1"
+    } else {
+        "TCP@[::1]"
+    };
     let mut combined = HashMap::new();
-    for target in ["TCP@127.0.0.1", "TCP@[::1]"] {
-        if let Ok(output) = std::process::Command::new("lsof")
-            .args(["-nP", "-i", target, "-sTCP:ESTABLISHED", "-F", "pcn"])
-            .output()
-            && output.status.success()
-        {
-            let text = String::from_utf8_lossy(&output.stdout);
-            combined.extend(parse_lsof_loopback_owners(&text));
-        }
+    if let Ok(output) = std::process::Command::new("lsof")
+        .args(["-nP", "-i", target, "-sTCP:ESTABLISHED", "-F", "pcn"])
+        .output()
+        && output.status.success()
+    {
+        let text = String::from_utf8_lossy(&output.stdout);
+        combined.extend(parse_lsof_loopback_owners(&text));
     }
 
     let found = combined.get(&key).cloned();
-    {
-        let mut guard = cache.lock();
-        if let Some((prev_at, ref mut prev_map)) = *guard
-            && prev_at.elapsed() < Duration::from_millis(500)
-        {
-            prev_map.extend(combined);
-            let merged = prev_map.clone();
-            *guard = Some((Instant::now(), merged));
-        } else {
-            *guard = Some((Instant::now(), combined));
-        }
-    }
+    // Fixed 500ms replacement window: never reset `prev_at` across merges (prevents stale PID leaks).
+    *cache.lock() = Some((Instant::now(), combined));
     match found {
         Some((pid, name)) => (Some(pid), Some(name)),
         None => (None, None),

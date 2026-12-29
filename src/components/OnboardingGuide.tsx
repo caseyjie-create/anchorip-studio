@@ -100,9 +100,7 @@ export function OnboardingGuide({
   const [jumpPort, setJumpPort] = useState('1080')
   const [jumpUser, setJumpUser] = useState('')
   const [jumpPass, setJumpPass] = useState('')
-  const [createdLineId, setCreatedLineId] = useState<string | null>(
-    () => config.lines.find((l) => !l.standby && l.localPort > 0)?.id ?? null,
-  )
+  const [createdLineId, setCreatedLineId] = useState<string | null>(null)
   const [createdWsId, setCreatedWsId] = useState<string | null>(config.workspaces[0]?.id ?? null)
   const [step2Issue, setStep2Issue] = useState<string | null>(null)
 
@@ -229,8 +227,13 @@ export function OnboardingGuide({
     const existingDraft =
       createdLineId ? config.lines.find((l) => l.id === createdLineId) : undefined
     const res = await onCreateAndProbeLine({
+      ...(existingDraft ?? {}),
       id: existingDraft?.id ?? '',
-      name: lineName.trim() || parsed.label || bi('主力固定 IP 01', 'Primary Fixed IP 01'),
+      name:
+        lineName.trim() ||
+        existingDraft?.name ||
+        parsed.label ||
+        bi('主力固定 IP 01', 'Primary Fixed IP 01'),
       regionTag: existingDraft?.regionTag ?? '',
       localPort: existingDraft?.localPort ?? 0,
       enabled: true,
@@ -252,16 +255,16 @@ export function OnboardingGuide({
         username: parsed.username || null,
         password: parsed.password || null,
       },
-      lanShare: false,
-      lanUsername: null,
-      lanPassword: null,
+      lanShare: existingDraft?.lanShare ?? false,
+      lanUsername: existingDraft?.lanUsername ?? null,
+      lanPassword: existingDraft?.lanPassword ?? null,
       protectionMode: autoLock ? 'exactIpLock' : 'alertOnly',
-      lockedIp: null,
-      lockedCountryCode: null,
-      providerName: null,
-      expiresAt: null,
-      monthlyCostUsd: null,
-      note: '',
+      lockedIp: existingDraft?.lockedIp ?? null,
+      lockedCountryCode: existingDraft?.lockedCountryCode ?? null,
+      providerName: existingDraft?.providerName ?? null,
+      expiresAt: existingDraft?.expiresAt ?? null,
+      monthlyCostUsd: existingDraft?.monthlyCostUsd ?? null,
+      note: existingDraft?.note ?? '',
     })
     if (res?.line) {
       setCreatedLineId(res.line.id)
@@ -750,20 +753,22 @@ export function OnboardingGuide({
                         <input
                           className="input mono"
                           style={{ paddingRight: 32 }}
-                          type={showMPass ? 'text' : 'password'}
+                          type={showMPass && !masked ? 'text' : 'password'}
                           value={mPass}
                           onChange={(e) => setMPass(e.target.value)}
                           placeholder={bi('商家提供的密码', 'Proxy password')}
                         />
-                        <button
-                          type="button"
-                          className="star-close-btn"
-                          style={{ position: 'absolute', right: 6 }}
-                          onClick={() => setShowMPass((v) => !v)}
-                          title={showMPass ? bi('隐藏密码', 'Hide password') : bi('查看明文核对是否填错', 'Show password')}
-                        >
-                          {showMPass ? <EyeOff size={13} /> : <Eye size={13} />}
-                        </button>
+                        {!masked && (
+                          <button
+                            type="button"
+                            className="star-close-btn"
+                            style={{ position: 'absolute', right: 6 }}
+                            onClick={() => setShowMPass((v) => !v)}
+                            title={showMPass ? bi('隐藏密码', 'Hide password') : bi('查看明文核对是否填错', 'Show password')}
+                          >
+                            {showMPass ? <EyeOff size={13} /> : <Eye size={13} />}
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -850,7 +855,7 @@ export function OnboardingGuide({
                     <button
                       type="button"
                       className="btn btn-sm"
-                      onClick={() => setStep(2)}
+                      onClick={() => (createdLineId ? setStep(2) : onGoLines())}
                     >
                       {bi('返回上一步排查修改', 'Back to Fix Line')}
                     </button>

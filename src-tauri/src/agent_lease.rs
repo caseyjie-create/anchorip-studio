@@ -199,10 +199,11 @@ impl AgentLeaseManager {
                     } else {
                         AgentLeaseState::Released
                     };
+                    rec.pid = None;
                 }
             }
             if budget_exceeded {
-                terminate_leased_browser(candidate.pid);
+                terminate_leased_browser(candidate.pid, candidate.created_at);
             }
             return None;
         }
@@ -247,6 +248,30 @@ impl AgentLeaseManager {
             .map(|l| l.lease_proxy_port)
     }
 
+    fn prune_terminal_leases(guard: &mut HashMap<String, AgentLeaseRecord>) {
+        const MAX_TERMINAL_LEASES: usize = 50;
+        let mut terminal: Vec<(String, DateTime<Utc>)> = guard
+            .iter()
+            .filter(|(_, r)| {
+                !matches!(
+                    r.state,
+                    AgentLeaseState::Active
+                        | AgentLeaseState::WaitingHuman
+                        | AgentLeaseState::Resumed
+                )
+            })
+            .map(|(k, r)| (k.clone(), r.created_at))
+            .collect();
+        if terminal.len() <= MAX_TERMINAL_LEASES {
+            return;
+        }
+        terminal.sort_by_key(|(_, ts)| *ts);
+        let remove_count = terminal.len() - MAX_TERMINAL_LEASES;
+        for (id, _) in terminal.into_iter().take(remove_count) {
+            guard.remove(&id);
+        }
+    }
+
     pub fn release(&self, lease_id: &str, gateway: &GatewayManager) -> Option<AgentLeaseRecord> {
         let rec = {
             let mut guard = self.leases.write();
@@ -262,15 +287,18 @@ impl AgentLeaseManager {
                 rec.used_bytes = s.used_bytes;
             }
             rec.state = AgentLeaseState::Released;
-            rec.clone()
+            let cloned = rec.clone();
+            rec.pid = None;
+            Self::prune_terminal_leases(&mut guard);
+            cloned
         };
-        terminate_leased_browser(rec.pid);
+        terminate_leased_browser(rec.pid, rec.created_at);
         Some(rec)
     }
 
     pub fn release_all(&self, gateway: &GatewayManager) -> usize {
         gateway.close_all_lease_proxies();
-        let pids_to_kill: Vec<Option<u32>> = {
+        let to_kill: Vec<(Option<u32>, DateTime<Utc>)> = {
             let mut guard = self.leases.write();
             let mut pids = Vec::new();
             for rec in guard.values_mut() {
@@ -279,19 +307,21 @@ impl AgentLeaseManager {
                     AgentLeaseState::Active | AgentLeaseState::WaitingHuman | AgentLeaseState::Resumed
                 ) {
                     rec.state = AgentLeaseState::Released;
-                    pids.push(rec.pid);
+                    pids.push((rec.pid, rec.created_at));
+                    rec.pid = None;
                 }
             }
+            Self::prune_terminal_leases(&mut guard);
             pids
         };
-        for pid in &pids_to_kill {
-            terminate_leased_browser(*pid);
+        for (pid, created_at) in &to_kill {
+            terminate_leased_browser(*pid, *created_at);
         }
-        pids_to_kill.len()
+        to_kill.len()
     }
 
-    /// Refreshes live byte usage & auto-reaps expired or budget-exceeded leases.
-    /// Returns list of lease IDs that just transitioned to `BudgetExceeded` or `Expired`.
+    /// Refreshes live byte usage & auto-reaps expired, budget-exceeded, or dead-PID leases.
+    /// Returns list of lease records that just transitioned to a terminal state.
     pub fn tick_reap(&self, gateway: &GatewayManager, now: DateTime<Utc>) -> Vec<AgentLeaseRecord> {
         let snaps = gateway.all_lease_proxy_snapshots();
         let snap_map: HashMap<String, anchor_gateway::LeaseProxySnapshot> = snaps
@@ -318,6 +348,7 @@ impl AgentLeaseManager {
                         rec.state = AgentLeaseState::BudgetExceeded;
                         to_close.push(rec.lease_id.clone());
                         transitioned.push(rec.clone());
+                        rec.pid = None;
                         continue;
                     }
                 }
@@ -325,14 +356,30 @@ impl AgentLeaseManager {
                     rec.state = AgentLeaseState::Expired;
                     to_close.push(rec.lease_id.clone());
                     transitioned.push(rec.clone());
+                    rec.pid = None;
+                    continue;
+                }
+                if (now - rec.created_at).num_seconds() >= 5
+                    && rec
+                        .pid
+                        .filter(|&p| p > 0)
+                        .is_some_and(|p| !anchor_gateway::is_pid_alive(p))
+                {
+                    rec.state = AgentLeaseState::Released;
+                    to_close.push(rec.lease_id.clone());
+                    transitioned.push(rec.clone());
+                    rec.pid = None;
                 }
             }
+            Self::prune_terminal_leases(&mut guard);
         }
         for id in to_close {
             let _ = gateway.close_lease_proxy(&id);
         }
         for rec in &transitioned {
-            terminate_leased_browser(rec.pid);
+            if rec.state != AgentLeaseState::Released {
+                terminate_leased_browser(rec.pid, rec.created_at);
+            }
         }
         transitioned
     }
@@ -398,16 +445,45 @@ impl AgentLeaseManager {
 
 /// Best-effort termination of a leased AI Agent browser process tree so releasing, expiring,
 /// or cutting off a lease never leaves an orphaned Chromium holding `SingletonLock`.
+/// Verifies Windows process creation time against `lease_created_at` so a recycled PID is never killed.
 #[cfg(not(test))]
-fn terminate_leased_browser(pid: Option<u32>) {
+fn terminate_leased_browser(pid: Option<u32>, lease_created_at: DateTime<Utc>) {
     let Some(p) = pid.filter(|&v| v > 0) else {
         return;
     };
+    if !anchor_gateway::is_pid_alive(p) {
+        return;
+    }
     std::thread::spawn(move || {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+            use windows_sys::Win32::System::Threading::{
+                GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            };
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            // Verify PID was not recycled after this lease started (+60s clock skew buffer)
+            unsafe {
+                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, p);
+                if h.is_null() {
+                    return;
+                }
+                let mut creation = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+                let mut exit = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+                let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+                let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+                let ok = GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user);
+                CloseHandle(h);
+                if ok != 0 {
+                    let ft_u64 = ((creation.dwHighDateTime as u64) << 32)
+                        | (creation.dwLowDateTime as u64);
+                    let unix_secs = (ft_u64 / 10_000_000).saturating_sub(11_644_473_600);
+                    if unix_secs > (lease_created_at.timestamp().max(0) as u64).saturating_add(60) {
+                        return;
+                    }
+                }
+            }
             let _ = std::process::Command::new("taskkill")
                 .creation_flags(CREATE_NO_WINDOW)
                 .args(["/F", "/T", "/PID", &p.to_string()])
@@ -415,6 +491,7 @@ fn terminate_leased_browser(pid: Option<u32>) {
         }
         #[cfg(not(windows))]
         {
+            let _ = lease_created_at;
             let _ = std::process::Command::new("kill")
                 .args(["-TERM", &p.to_string()])
                 .output();
@@ -423,7 +500,7 @@ fn terminate_leased_browser(pid: Option<u32>) {
 }
 
 #[cfg(test)]
-fn terminate_leased_browser(_pid: Option<u32>) {}
+fn terminate_leased_browser(_pid: Option<u32>, _lease_created_at: DateTime<Utc>) {}
 
 #[cfg(test)]
 mod tests {
@@ -470,5 +547,48 @@ mod tests {
         // so stale lease IDs never wipe active tracked_workspaces or fire false alerts!
         assert!(mgr.release("lease_test", &gw).is_none());
         assert!(mgr.request_handoff("lease_test", "stale".to_owned()).is_none());
+
+        // Dead-PID lease is reaped as `Released` (never left open until TTL) & terminal history is bounded.
+        mgr.register_lease(
+            Some("lease_dead_pid".to_owned()),
+            "ws_claude".to_owned(),
+            "Claude Store".to_owned(),
+            "line_us".to_owned(),
+            "US-01".to_owned(),
+            54322,
+            19223,
+            Some(999_999_999),
+            "dead pid".to_owned(),
+            10 * 1024 * 1024,
+            vec![],
+            None,
+            None,
+            60,
+        );
+        let dead_reaped = mgr.tick_reap(&gw, Utc::now() + Duration::seconds(10));
+        assert_eq!(dead_reaped.len(), 1);
+        assert_eq!(dead_reaped[0].lease_id, "lease_dead_pid");
+        assert_eq!(dead_reaped[0].state, AgentLeaseState::Released);
+        for i in 0..65 {
+            let id = format!("lease_hist_{i}");
+            mgr.register_lease(
+                Some(id.clone()),
+                "ws_claude".to_owned(),
+                "Claude".to_owned(),
+                "line_us".to_owned(),
+                "US-01".to_owned(),
+                54400 + (i as u16),
+                19224,
+                None,
+                "hist".to_owned(),
+                1024,
+                vec![],
+                None,
+                None,
+                10,
+            );
+            mgr.release(&id, &gw);
+        }
+        assert!(mgr.leases.read().len() <= 50, "terminal leases must be bounded");
     }
 }

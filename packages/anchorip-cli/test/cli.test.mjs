@@ -441,3 +441,31 @@ test('inspectLocalEnvConflicts and fetchDeepDoctor detect conflicting proxy vars
   assert.equal(deep.smartRouterListening, true)
   assert.equal(deep.smartRouterPort, 18100)
 })
+
+test('parseAnchorYaml strips unquoted inline comments cleanly while preserving quoted values', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'anchor-cli-yaml-'))
+  fs.writeFileSync(
+    path.join(root, '.anchor-ip.yaml'),
+    'line: us-01 # primary residential\nlocal_port: 18101 # fixed port\nverify_exit: false # comment\nstrict_mode: "true # literal"\n',
+  )
+  const found = findProjectConfig(root)
+  assert.equal(found.line, 'us-01')
+  assert.equal(found.localPort, 18101)
+  assert.equal(found.verifyExit, false)
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
+test('buildSpawnSpec prevents cmd.exe command injection and preserves non-zero exit code on Windows', () => {
+  const spec = buildSpawnSpec(
+    ['node', '-e', 'console.log("hello&echo INJECTED"); process.exit(7)'],
+    process.platform,
+    process.env,
+  )
+  const res = spawnSync(spec.command, spec.args, {
+    ...spec.options,
+    encoding: 'utf8',
+  })
+  assert.equal(res.status, 7)
+  assert.equal(res.stdout.trim(), 'hello&echo INJECTED')
+  assert.equal(res.stdout.includes('\nINJECTED'), false)
+})

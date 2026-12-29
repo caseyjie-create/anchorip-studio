@@ -118,7 +118,7 @@ import type {
 
 type NavTab = 'dashboard' | 'monitor' | 'workspaces' | 'pool' | 'providers' | 'settings'
 
-const FALLBACK_APP_VERSION = '1.3.2'
+const FALLBACK_APP_VERSION = '1.3.3'
 const UPDATE_SKIP_STORAGE_KEY = 'anchorip_skipped_release_ver'
 const UPDATE_SNOOZE_STORAGE_KEY = 'anchorip_snoozed_release_until'
 
@@ -175,6 +175,8 @@ export function App() {
   const [updateModalOpen, setUpdateModalOpen] = useState(false)
   const [autoPromptedVersion, setAutoPromptedVersion] = useState<string | null>(null)
   const privacyMaskedRef = useRef(privacyMasked)
+  const reloadSeqRef = useRef(0)
+  const pollInFlightRef = useRef(false)
   useEffect(() => {
     privacyMaskedRef.current = privacyMasked
   }, [privacyMasked])
@@ -188,11 +190,21 @@ export function App() {
   }, [])
 
   const reload = useCallback(async () => {
+    const seq = ++reloadSeqRef.current
+    pollInFlightRef.current = true
     try {
       const next = await getDashboardState()
-      setState(next)
+      if (seq === reloadSeqRef.current) {
+        setState(next)
+      }
     } catch (err) {
-      notify('error', String(err))
+      if (seq === reloadSeqRef.current) {
+        notify('error', String(err))
+      }
+    } finally {
+      if (reloadSeqRef.current === seq) {
+        pollInFlightRef.current = false
+      }
     }
   }, [notify])
 
@@ -246,12 +258,14 @@ export function App() {
     })
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
+        void reload()
         void reloadCatalog(false)
         void reloadLocalPresets()
       }
     }
     document.addEventListener('visibilitychange', onVisible)
     const timer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden' || pollInFlightRef.current) return
       void reload()
     }, 3000)
     return () => {
@@ -589,14 +603,18 @@ export function App() {
   }
 
   const handleSaveLocalPresets = async (presets: RemoteRoutingPresets) => {
-    await runAction('saveLocalPresets', async () => {
-      const resp = await saveLocalRoutingPresets(presets)
-      setLocalPresets(resp)
-      return bi(
-        `已保存本地实时规则并立即生效（共 ${resp.presets?.sitePresets?.length ?? 0} 条自定义网站覆盖）`,
-        `Saved local presets (${resp.presets?.sitePresets?.length ?? 0} site overrides active)`,
-      )
-    })
+    await runAction(
+      'saveLocalPresets',
+      async () => {
+        const resp = await saveLocalRoutingPresets(presets)
+        setLocalPresets(resp)
+        return bi(
+          `已保存本地实时规则并立即生效（共 ${resp.presets?.sitePresets?.length ?? 0} 条自定义网站覆盖）`,
+          `Saved local presets (${resp.presets?.sitePresets?.length ?? 0} site overrides active)`,
+        )
+      },
+      true,
+    )
   }
 
   const copyTextWithToast = (text: string, label: string) => {
@@ -1317,60 +1335,76 @@ export function App() {
               }}
               onLaunch={(id) => void handleSafeLaunchWorkspace(id)}
               onExportWorkspaceBundle={async (wsId, passphrase, wsName) => {
-                await runAction(`expWs:${wsId}`, async () => {
-                  const json = await exportWorkspaceBundle(wsId, passphrase)
-                  const blob = new Blob([json], { type: 'application/json' })
-                  const url = URL.createObjectURL(blob)
-                  const a = document.createElement('a')
-                  const safeName = wsName.replace(/[^\w\u4e00-\u9fa5-]+/g, '-').slice(0, 32) || wsId
-                  a.href = url
-                  a.download = `AnchorIP-Workspace-${safeName}.anchorws.json`
-                  a.click()
-                  URL.revokeObjectURL(url)
-                  return bi(
-                    '已导出 AES-256-GCM 加密环境包（含 Cookie 与登录会话，已自动剥离缓存）',
-                    'Exported encrypted workspace bundle (Cookies preserved, caches stripped)',
-                  )
-                })
+                await runAction(
+                  `expWs:${wsId}`,
+                  async () => {
+                    const json = await exportWorkspaceBundle(wsId, passphrase)
+                    const blob = new Blob([json], { type: 'application/json' })
+                    const url = URL.createObjectURL(blob)
+                    const a = document.createElement('a')
+                    const safeName = wsName.replace(/[^\w\u4e00-\u9fa5-]+/g, '-').slice(0, 32) || wsId
+                    a.href = url
+                    a.download = `AnchorIP-Workspace-${safeName}.anchorws.json`
+                    a.click()
+                    URL.revokeObjectURL(url)
+                    return bi(
+                      '已导出 AES-256-GCM 加密环境包（含 Cookie 与登录会话，已自动剥离缓存）',
+                      'Exported encrypted workspace bundle (Cookies preserved, caches stripped)',
+                    )
+                  },
+                  true,
+                )
               }}
               onImportWorkspaceBundle={async (bundleJson, passphrase, targetLineId) => {
-                await runAction('impWs', async () => {
-                  const [ws, count] = await importWorkspaceBundle(
-                    bundleJson,
-                    passphrase,
-                    targetLineId,
-                  )
-                  return bi(
-                    `已解密并导入隔离环境「${ws.name}」（恢复 ${count} 个会话/Cookie 文件）`,
-                    `Imported workspace "${ws.name}" (${count} session/cookie files restored)`,
-                  )
-                })
+                await runAction(
+                  'impWs',
+                  async () => {
+                    const [ws, count] = await importWorkspaceBundle(
+                      bundleJson,
+                      passphrase,
+                      targetLineId,
+                    )
+                    return bi(
+                      `已解密并导入隔离环境「${ws.name}」（恢复 ${count} 个会话/Cookie 文件）`,
+                      `Imported workspace "${ws.name}" (${count} session/cookie files restored)`,
+                    )
+                  },
+                  true,
+                )
               }}
               onExportRulePack={async (name, description) => {
-                await runAction('expRulePack', async () => {
-                  const json = await exportRulePack(name, description)
-                  const blob = new Blob([json], { type: 'application/json' })
-                  const url = URL.createObjectURL(blob)
-                  const a = document.createElement('a')
-                  const safeName = name.replace(/[^\w\u4e00-\u9fa5-]+/g, '-').slice(0, 32) || 'rules'
-                  a.href = url
-                  a.download = `${safeName}.anchor-rules.json`
-                  a.click()
-                  URL.revokeObjectURL(url)
-                  return bi(
-                    '已导出可分享分流规则包（不含任何 IP、密码或个人凭据）',
-                    'Exported shareable rule pack (zero IPs or secrets included)',
-                  )
-                })
+                await runAction(
+                  'expRulePack',
+                  async () => {
+                    const json = await exportRulePack(name, description)
+                    const blob = new Blob([json], { type: 'application/json' })
+                    const url = URL.createObjectURL(blob)
+                    const a = document.createElement('a')
+                    const safeName = name.replace(/[^\w\u4e00-\u9fa5-]+/g, '-').slice(0, 32) || 'rules'
+                    a.href = url
+                    a.download = `${safeName}.anchor-rules.json`
+                    a.click()
+                    URL.revokeObjectURL(url)
+                    return bi(
+                      '已导出可分享分流规则包（不含任何 IP、密码或个人凭据）',
+                      'Exported shareable rule pack (zero IPs or secrets included)',
+                    )
+                  },
+                  true,
+                )
               }}
               onImportRulePack={async (packJson, targetLineId) => {
-                await runAction('impRulePack', async () => {
-                  const [domCount, appCount] = await importRulePack(packJson, targetLineId)
-                  return bi(
-                    `已导入分流规则包：新增/更新 ${domCount} 条域名规则与 ${appCount} 条桌面应用规则`,
-                    `Imported rule pack: ${domCount} domain rule(s), ${appCount} app rule(s)`,
-                  )
-                })
+                await runAction(
+                  'impRulePack',
+                  async () => {
+                    const [domCount, appCount] = await importRulePack(packJson, targetLineId)
+                    return bi(
+                      `已导入分流规则包：新增/更新 ${domCount} 条域名规则与 ${appCount} 条桌面应用规则`,
+                      `Imported rule pack: ${domCount} domain rule(s), ${appCount} app rule(s)`,
+                    )
+                  },
+                  true,
+                )
               }}
               onToggleBypassHeavy={async (enabled) => {
                 await runAction('bypassHeavy', async () => {
@@ -1381,10 +1415,14 @@ export function App() {
                 })
               }}
               onAddBypassDomain={async (domain) => {
-                await runAction('addBypass', async () => {
-                  await addBypassDomain(domain)
-                  return bi(`已将 ${domain} 加入省流排除列表（直连不走住宅 IP）`, `Added ${domain} to data-saver bypass`)
-                })
+                await runAction(
+                  'addBypass',
+                  async () => {
+                    await addBypassDomain(domain)
+                    return bi(`已将 ${domain} 加入省流排除列表（直连不走住宅 IP）`, `Added ${domain} to data-saver bypass`)
+                  },
+                  true,
+                )
               }}
               onBatchAddBypassDomains={handleBatchAddBypassDomains}
               onSyncLineWhitelist={handleSyncLineWhitelist}
@@ -1417,10 +1455,14 @@ export function App() {
                 })
               }
               onUpsertPacRule={async (domain, lineId, note) => {
-                await runAction('pacAdd', async () => {
-                  await upsertPacRule(domain, lineId, note)
-                  return bi(`已将 ${domain} 加入固定 IP 分流规则`, `Added ${domain} to fixed-IP routing`)
-                })
+                await runAction(
+                  'pacAdd',
+                  async () => {
+                    await upsertPacRule(domain, lineId, note)
+                    return bi(`已将 ${domain} 加入固定 IP 分流规则`, `Added ${domain} to fixed-IP routing`)
+                  },
+                  true,
+                )
               }}
               onBatchUpsertPacRules={handleBatchUpsertPac}
               onBatchDeletePacRules={handleBatchDeletePac}
@@ -1437,10 +1479,14 @@ export function App() {
                 })
               }}
               onUpsertAppRoute={async (route: AppRouteBinding) => {
-                await runAction('appRouteAdd', async () => {
-                  await upsertAppRoute(route)
-                  return bi(`已绑定 ${route.executableName} 并同步进程路由配置`, `Bound ${route.executableName}`)
-                })
+                await runAction(
+                  'appRouteAdd',
+                  async () => {
+                    await upsertAppRoute(route)
+                    return bi(`已绑定 ${route.executableName} 并同步进程路由配置`, `Bound ${route.executableName}`)
+                  },
+                  true,
+                )
               }}
               onDeleteAppRoute={async (routeId: string) => {
                 await runAction('appRouteDel', async () => {
@@ -1572,14 +1618,18 @@ export function App() {
               }}
               onCreateAndProbeLine={handleCreateAndProbeLine}
               onReplaceLineExit={async (params) => {
-                await runAction(`replace:${params.lineId}`, async () => {
-                  const [, report] = await replaceLineExit(params)
-                  const ipStr = maskIpDisplay(report.exitIp, privacyMasked)
-                  return bi(
-                    `保端口平滑换 IP 成功！新出口 ${ipStr} (${report.grade} · ${report.score}分)，所有绑定关系未受影响`,
-                    `Swapped exit cleanly to ${ipStr} (${report.grade}), local port & bindings kept`,
-                  )
-                })
+                await runAction(
+                  `replace:${params.lineId}`,
+                  async () => {
+                    const [, report] = await replaceLineExit(params)
+                    const ipStr = maskIpDisplay(report.exitIp, privacyMasked)
+                    return bi(
+                      `保端口平滑换 IP 成功！新出口 ${ipStr} (${report.grade} · ${report.score}分)，所有绑定关系未受影响`,
+                      `Swapped exit cleanly to ${ipStr} (${report.grade}), local port & bindings kept`,
+                    )
+                  },
+                  true,
+                )
               }}
               onPromoteStandby={async (targetLineId, standbyLineId) => {
                 await runAction(`promote:${targetLineId}`, async () => {
@@ -1779,33 +1829,48 @@ export function App() {
                 upstream?: UpstreamSettings
                 alerts?: AlertSettings
               }) => {
-                await runAction('settings', async () => {
-                  await saveStudioSettings(patch)
-                  const nextLang = patch.language ?? lang
-                  return nextLang === 'en' ? 'Settings saved' : '设置已保存并立即生效'
-                })
+                await runAction(
+                  'settings',
+                  async () => {
+                    await saveStudioSettings(patch)
+                    const nextLang = patch.language ?? lang
+                    return nextLang === 'en' ? 'Settings saved' : '设置已保存并立即生效'
+                  },
+                  true,
+                )
               }}
               onTestWebhook={(alertsCfg) =>
-                void runAction('testWebhook', () => testAlertWebhook(alertsCfg))
+                void runAction('testWebhook', async () => {
+                  const msg = await testAlertWebhook(alertsCfg)
+                  return bi(msg, 'Test alert webhook sent successfully.')
+                })
               }
               onExportBackup={async (passphrase) => {
-                await runAction('exportBackup', async () => {
-                  const json = await exportBackupBundle(passphrase)
-                  const blob = new Blob([json], { type: 'application/json' })
-                  const url = URL.createObjectURL(blob)
-                  const a = document.createElement('a')
-                  a.href = url
-                  a.download = `AnchorIP-Studio-Backup-${new Date().toISOString().slice(0, 10)}.anchorstudio.json`
-                  a.click()
-                  URL.revokeObjectURL(url)
-                  return bi('已导出 AES-256-GCM 加密备份文件', 'Exported AES-256-GCM encrypted backup')
-                })
+                await runAction(
+                  'exportBackup',
+                  async () => {
+                    const json = await exportBackupBundle(passphrase)
+                    const blob = new Blob([json], { type: 'application/json' })
+                    const url = URL.createObjectURL(blob)
+                    const a = document.createElement('a')
+                    a.href = url
+                    a.download = `AnchorIP-Studio-Backup-${new Date().toISOString().slice(0, 10)}.anchorstudio.json`
+                    a.click()
+                    URL.revokeObjectURL(url)
+                    return bi('已导出 AES-256-GCM 加密备份文件', 'Exported AES-256-GCM encrypted backup')
+                  },
+                  true,
+                )
               }}
               onImportBackup={async (bundleJson, passphrase) => {
-                await runAction('importBackup', async () => {
-                  await importBackupBundle(bundleJson, passphrase)
-                  return bi('已解密恢复全部专线、工作空间与 PAC 规则', 'Decrypted and restored backup')
-                })
+                await runAction(
+                  'importBackup',
+                  async () => {
+                    await importBackupBundle(bundleJson, passphrase)
+                    return bi('已解密恢复全部专线、工作空间与 PAC 规则', 'Decrypted and restored backup')
+                  },
+                  true,
+                )
               }}
               onConfigSynced={(nextCfg) => {
                 if (nextCfg) {
@@ -1856,7 +1921,12 @@ export function App() {
                   pendingAssocRisk.risk.riskLevel === 'high' ? 'var(--red)' : 'var(--amber)',
               }}
             >
-              {maskFreeTextIpsAndPorts(pendingAssocRisk.risk.message, privacyMasked)}
+              {bi(
+                maskFreeTextIpsAndPorts(pendingAssocRisk.risk.message, privacyMasked),
+                pendingAssocRisk.risk.riskLevel === 'high'
+                  ? `Workspace "${pendingAssocRisk.risk.conflictWorkspaceName ?? 'another workspace'}" used the same exit IP${pendingAssocRisk.risk.conflictExitIp ? ` (${maskIpDisplay(pendingAssocRisk.risk.conflictExitIp, privacyMasked)})` : ''}${pendingAssocRisk.risk.conflictMinutesAgo != null ? ` ${pendingAssocRisk.risk.conflictMinutesAgo} min(s) ago` : ''}.`
+                  : `Workspace "${pendingAssocRisk.risk.conflictWorkspaceName ?? 'another workspace'}" used the same /24 subnet${pendingAssocRisk.risk.conflictMinutesAgo != null ? ` ${pendingAssocRisk.risk.conflictMinutesAgo} min(s) ago` : ''}.`,
+              )}
             </div>
             <div className="muted" style={{ fontSize: 12, lineHeight: 1.5 }}>
               {bi(

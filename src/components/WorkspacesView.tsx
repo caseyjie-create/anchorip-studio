@@ -236,7 +236,7 @@ export function WorkspacesView({
   const [disableQuic, setDisableQuic] = useState(true)
   const [alignTimezoneLang, setAlignTimezoneLang] = useState(true)
   const [cdpEnabled, setCdpEnabled] = useState(false)
-  const [cdpPort, setCdpPort] = useState(19222)
+  const [cdpPort, setCdpPort] = useState<string>('19222')
   const [customBrowserPath, setCustomBrowserPath] = useState('')
   const [snapshotTarget, setSnapshotTarget] = useState<WorkspaceConfig | null>(null)
   const [cookieTarget, setCookieTarget] = useState<WorkspaceConfig | null>(null)
@@ -561,7 +561,7 @@ export function WorkspacesView({
       setDisableQuic(true)
       setAlignTimezoneLang(true)
       setCdpEnabled(false)
-      setCdpPort(pickNextFreeCdpPort(null))
+      setCdpPort(String(pickNextFreeCdpPort(null)))
       setCustomBrowserPath('')
       setOpen(true)
       return
@@ -602,7 +602,7 @@ export function WorkspacesView({
     setDisableQuic(true)
     setAlignTimezoneLang(true)
     setCdpEnabled(false)
-    setCdpPort(pickNextFreeCdpPort(null))
+    setCdpPort(String(pickNextFreeCdpPort(null)))
     setCustomBrowserPath('')
     setOpen(true)
   }
@@ -623,7 +623,7 @@ export function WorkspacesView({
     setDisableQuic(ws.disableQuic ?? true)
     setAlignTimezoneLang(ws.alignTimezoneLang ?? true)
     setCdpEnabled(Boolean(ws.cdpEnabled))
-    setCdpPort(ws.cdpPort ?? pickNextFreeCdpPort(ws.id))
+    setCdpPort(String(ws.cdpPort ?? pickNextFreeCdpPort(ws.id)))
     setCustomBrowserPath(ws.customBrowserPath ?? '')
     setOpen(true)
   }
@@ -632,9 +632,13 @@ export function WorkspacesView({
     if (!name.trim() || !lineId || !activeLines.some((l) => l.id === lineId)) return
     if (kind === 'browser' && browser === 'custom' && !customBrowserPath.trim()) return
     const supportsCdp = kind === 'browser' && !isGeckoBrowser(browser, customBrowserPath)
+    const parsedCdpPort = Number(cdpPort.trim())
     const normalizedCdpPort =
       supportsCdp && cdpEnabled
-        ? Math.max(1024, Math.min(65535, Number(cdpPort) || 19222))
+        ? Math.max(
+            1024,
+            Math.min(65535, Number.isInteger(parsedCdpPort) && parsedCdpPort > 0 ? parsedCdpPort : 19222),
+          )
         : null
     if (normalizedCdpPort !== null) {
       const conflict = config.workspaces.find(
@@ -649,6 +653,21 @@ export function WorkspacesView({
           bi(
             `CDP 端口 :${normalizedCdpPort} 已被工作空间「${conflict.name}」占用，请改用其他端口（如 :${pickNextFreeCdpPort(editingWs?.id)}）以防多账号 Cookie 串号`,
             `CDP port :${normalizedCdpPort} is already used by workspace "${conflict.name}". Pick a free port (e.g. :${pickNextFreeCdpPort(editingWs?.id)}).`,
+          ),
+        )
+        return
+      }
+      const reservedBySystem =
+        normalizedCdpPort === (config.localApiPort || 18199) ||
+        normalizedCdpPort === config.smartRouter?.listenPort ||
+        normalizedCdpPort === config.remotePanel?.listenPort ||
+        config.lines.some((l) => !l.standby && l.localPort === normalizedCdpPort)
+      if (reservedBySystem) {
+        onNotify?.(
+          'error',
+          bi(
+            `CDP 端口 :${normalizedCdpPort} 与 AnchorIP Studio 监听端口冲突，请改用 :${pickNextFreeCdpPort(editingWs?.id)}`,
+            `CDP port :${normalizedCdpPort} conflicts with an AnchorIP Studio listening port. Use :${pickNextFreeCdpPort(editingWs?.id)}.`,
           ),
         )
         return
@@ -1208,10 +1227,12 @@ export function WorkspacesView({
                                 effectivePacLine,
                                 pacNote.trim() || bi('自定义规则', 'Custom Rules'),
                               )
-                        void req.then(() => {
-                          setPacDomain('')
-                          setPacNote('')
-                        })
+                        void req
+                          .then(() => {
+                            setPacDomain('')
+                            setPacNote('')
+                          })
+                          .catch(() => {})
                       }}
                     >
                       <Plus size={12} />
@@ -1304,7 +1325,9 @@ export function WorkspacesView({
                     onClick={() => {
                       const dom = bypassInput.trim()
                       if (!dom) return
-                      void onAddBypassDomain(dom).then(() => setBypassInput(''))
+                      void onAddBypassDomain(dom)
+                        .then(() => setBypassInput(''))
+                        .catch(() => {})
                     }}
                   >
                     <Plus size={12} />
@@ -1804,17 +1827,20 @@ export function WorkspacesView({
                   className="btn btn-primary btn-sm"
                   disabled={!appExe.trim() || !effectiveAppLine}
                   onClick={() => {
+                    const existing = appByExe.get(appExe.trim().toLowerCase())
                     void onUpsertAppRoute({
-                      id: '',
-                      appName: appName.trim() || appExe.trim(),
+                      id: existing?.id ?? '',
+                      appName: appName.trim() || existing?.appName || appExe.trim(),
                       executableName: appExe.trim(),
                       lineId: effectiveAppLine,
                       includeChildren,
                       enabled: true,
-                    }).then(() => {
-                      setAppName('')
-                      setAppExe('')
                     })
+                      .then(() => {
+                        setAppName('')
+                        setAppExe('')
+                      })
+                      .catch(() => {})
                   }}
                 >
                   <Plus size={12} />
@@ -2262,14 +2288,15 @@ export function WorkspacesView({
                             const next = e.target.checked
                             setCdpEnabled(next)
                             if (next) {
+                              const currentPort = Number(cdpPort.trim())
                               const hasConflict = config.workspaces.some(
                                 (w) =>
                                   w.id !== (editingWs?.id ?? '') &&
                                   w.cdpEnabled &&
-                                  w.cdpPort === cdpPort,
+                                  w.cdpPort === currentPort,
                               )
-                              if (hasConflict || !cdpPort) {
-                                setCdpPort(pickNextFreeCdpPort(editingWs?.id))
+                              if (hasConflict || !currentPort) {
+                                setCdpPort(String(pickNextFreeCdpPort(editingWs?.id)))
                               }
                             }
                           }}
@@ -2284,7 +2311,13 @@ export function WorkspacesView({
                           value={cdpPort}
                           min={1024}
                           max={65535}
-                          onChange={(e) => setCdpPort(Number(e.target.value) || 19222)}
+                          onChange={(e) => setCdpPort(e.target.value)}
+                          onBlur={() => {
+                            const n = Number(cdpPort.trim())
+                            if (!Number.isInteger(n) || n < 1024 || n > 65535) {
+                              setCdpPort(String(pickNextFreeCdpPort(editingWs?.id)))
+                            }
+                          }}
                         />
                       )}
                     </div>
@@ -2378,7 +2411,9 @@ export function WorkspacesView({
                     type="button"
                     className="btn btn-primary btn-sm"
                     onClick={() => {
-                      void onExportRulePack(packName, packDesc).then(() => setRulePackModal(null))
+                      void onExportRulePack(packName, packDesc)
+                        .then(() => setRulePackModal(null))
+                        .catch(() => {})
                     }}
                   >
                     <Download size={12} />
@@ -2419,10 +2454,12 @@ export function WorkspacesView({
                     className="btn btn-primary btn-sm"
                     disabled={!packImportJson.trim() || !effectivePacLine}
                     onClick={() => {
-                      void onImportRulePack(packImportJson, effectivePacLine).then(() => {
-                        setPackImportJson('')
-                        setRulePackModal(null)
-                      })
+                      void onImportRulePack(packImportJson, effectivePacLine)
+                        .then(() => {
+                          setPackImportJson('')
+                          setRulePackModal(null)
+                        })
+                        .catch(() => {})
                     }}
                   >
                     <Upload size={12} />
@@ -2469,10 +2506,12 @@ export function WorkspacesView({
                 onClick={() => {
                   const target = wsExportTarget
                   const pass = wsBundlePass
-                  void onExportWorkspaceBundle(target.id, pass, target.name).then(() => {
-                    setWsBundlePass('')
-                    setWsExportTarget(null)
-                  })
+                  void onExportWorkspaceBundle(target.id, pass, target.name)
+                    .then(() => {
+                      setWsBundlePass('')
+                      setWsExportTarget(null)
+                    })
+                    .catch(() => {})
                 }}
               >
                 <Lock size={12} />
@@ -2546,11 +2585,13 @@ export function WorkspacesView({
                     wsImportJson,
                     wsImportPass,
                     effectiveWsImportLine,
-                  ).then(() => {
-                    setWsImportJson('')
-                    setWsImportPass('')
-                    setWsImportOpen(false)
-                  })
+                  )
+                    .then(() => {
+                      setWsImportJson('')
+                      setWsImportPass('')
+                      setWsImportOpen(false)
+                    })
+                    .catch(() => {})
                 }}
               >
                 <Upload size={12} />

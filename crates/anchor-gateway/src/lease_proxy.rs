@@ -175,8 +175,22 @@ pub(crate) async fn spawn_lease_proxy(
             tokio::select! {
                 _ = task_cancel.cancelled() => break,
                 accepted = listener.accept() => {
-                    let Ok((socket, peer_addr)) = accepted else {
-                        continue;
+                    let (socket, peer_addr) = match accepted {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            if !matches!(
+                                err.kind(),
+                                std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::ConnectionAborted
+                                    | std::io::ErrorKind::Interrupted
+                            ) {
+                                tokio::select! {
+                                    _ = task_cancel.cancelled() => break,
+                                    _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                                }
+                            }
+                            continue;
+                        }
                     };
                     if !peer_addr.ip().is_loopback() {
                         continue;
