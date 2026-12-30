@@ -187,7 +187,7 @@ flowchart LR
 2. **Add a Static Residential IP**: Paste any proxy string (`socks5://...`, `http://...`, `ip:port:user:pass`) → pick **2-Hop via Local Proxy** (no VPS needed) or **Direct Mode** → automatic 5-point verification & Exact IP Lock.
 3. **Pick Your Workflow**:
    - **Track A (IDE / Safari / CLI / WSL2 / Docker)**: Enable the **`:18100` Smart Router**, tick Claude / ChatGPT / Stripe, and point your tools to `http://127.0.0.1:18100` (or run `anchor run -- claude`);
-   - **Track B (Daily Browsers)**: Install our pre-packaged [Chrome/Edge MV3](./packages/browser-extension) or [Firefox Multi-Account Containers](./packages/firefox-extension) extension and pair once via local token;
+   - **Track B (Daily Browsers)**: Edge users can install in one click from the **[Microsoft Edge Add-ons Store](https://microsoftedge.microsoft.com/addons/detail/lhnegbihpbapcfdmopedepihpfmchapl)**; Chrome & Firefox users can grab pre-packaged offline ZIPs from [Releases](https://github.com/caseyjie-create/anchorip-studio/releases/latest) ([Chrome/Edge MV3](./packages/browser-extension) / [Firefox Multi-Account Containers](./packages/firefox-extension); Chrome Web Store & Firefox AMO reviews in progress) and pair once via local token;
    - **Track C (Multi-Store & AI Agents)**: Launch isolated browser workspaces, register the local MCP server for Claude Code / Playwright, or push sequential `:18101+` ports to AdsPower / BitBrowser.
 
 ---
@@ -196,7 +196,7 @@ flowchart LR
 
 | Dimension | Generic Proxy Clients / YAML | Antidetect Browser Only | AnchorIP Studio v1.3 |
 | --- | --- | --- | --- |
-| **Core Engine & Size** | Heavy VPN/TUN cores (80–140 MiB) | Custom Chromium + cloud sync (200+ MiB) | **Pure Rust standard forwarder (8.05 MiB w/ WebView2, zero VPN core)** |
+| **Core Engine & Size** | Heavy VPN/TUN cores (80–140 MiB) | Custom Chromium + cloud sync (200+ MiB) | **Pure Rust standard forwarder (8.14 MiB w/ WebView2, zero VPN core)** |
 | **OS Network Impact** | Hijacks OS proxy, DNS, or TUN drivers | Isolated per profile only; no CLI/IDE | **Strictly read-only detection; zero OS proxy hijack** |
 | **Single-Port Routing** | Fragile YAML overwritten on reload | Not supported outside browser | **`:18100` Smart Router for Cursor, Safari, WSL2 & Docker** |
 | **Exit Drift Protection** | No exact-IP lock; silent IP leaks | Startup geo check only; no live cut | **`<1ms` Fail-Closed Kill-Switch + Panic Hotkey + Standby Swap** |

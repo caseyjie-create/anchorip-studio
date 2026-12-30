@@ -105,7 +105,7 @@ export function buildReleaseNotesMarkdown({
     `- **macOS (Homebrew — Apple Silicon & Intel)**: \`brew install --cask caseyjie-create/tap/anchorip-studio\``,
     `- **macOS Apple Silicon (M1–M4)**: [AnchorIP-Studio_${cleanVer}_aarch64.dmg](${REPO_URL}/releases/download/v${cleanVer}/AnchorIP-Studio_${cleanVer}_aarch64.dmg)`,
     `- **macOS Intel (x64)**: [AnchorIP-Studio_${cleanVer}_x64.dmg](${REPO_URL}/releases/download/v${cleanVer}/AnchorIP-Studio_${cleanVer}_x64.dmg)`,
-    `- **Browser Extensions (Offline ZIP)**: [Chrome / Edge MV3](${REPO_URL}/releases/download/v${cleanVer}/AnchorIP-Chrome-Extension_v${cleanVer}.zip) · [Firefox Multi-Account Containers](${REPO_URL}/releases/download/v${cleanVer}/AnchorIP-Firefox-Extension_v${cleanVer}.zip)`,
+    `- **Browser Extensions**: [Microsoft Edge Add-ons Store (1-Click)](https://microsoftedge.microsoft.com/addons/detail/lhnegbihpbapcfdmopedepihpfmchapl) · [Chrome Offline ZIP](${REPO_URL}/releases/download/v${cleanVer}/AnchorIP-Chrome-Extension_v${cleanVer}.zip) · [Firefox Multi-Account Containers ZIP](${REPO_URL}/releases/download/v${cleanVer}/AnchorIP-Firefox-Extension_v${cleanVer}.zip)`,
     '- **Docs & Online IP Check**: [anchor-ip.cc](https://anchor-ip.cc) · [Download Mirrors](https://anchor-ip.cc/download/) · [IP Check](https://anchor-ip.cc/check/)',
   ]
 
