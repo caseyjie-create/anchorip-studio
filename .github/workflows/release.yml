@@ -45,6 +45,7 @@ jobs:
       - run: node --test scripts/generate-homebrew-cask.test.mjs
       - run: node --test scripts/pac-builder.test.mjs
       - run: node --test scripts/ui-regressions.test.mjs
+      - run: node --test scripts/route-map.test.mjs scripts/workspace-layout.test.mjs
       - run: node --test scripts/dashboard-delta.test.mjs scripts/recorder-session.test.mjs scripts/tray-idle.test.mjs
       - run: node --test scripts/extract-release-notes.test.mjs
       - run: node scripts/pack-chrome-store.mjs
@@ -208,6 +209,19 @@ jobs:
         with:
           path: all-artifacts
           merge-multiple: true
+      - name: Verify release version, installers and extensions
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="$(node -p "require('./package.json').version")"
+          [[ "$GITHUB_REF_NAME" == "v$VER" ]]
+          cd all-artifacts
+          for file in "AnchorIP-Studio_${VER}_x64-setup.exe" \
+                      "AnchorIP-Studio_${VER}_aarch64.dmg" "AnchorIP-Studio_${VER}_x64.dmg" \
+                      "AnchorIP-Chrome-Extension_v${VER}.zip" "AnchorIP-Firefox-Extension_v${VER}.zip"; do
+            test -s "$file"
+            sha256sum --check --strict "$file.sha256"
+          done
       - name: Generate Homebrew Cask Formula
         shell: bash
         env:

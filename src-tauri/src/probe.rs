@@ -672,12 +672,12 @@ pub async fn enrich_report_with_secondary_intel(
     }
 }
 
-pub(crate) fn failed_report(
+pub(crate) fn pending_report(
     line: &FixedLineConfig,
-    error: String,
     probed_at: chrono::DateTime<Utc>,
-) -> (ProbeReport, Option<GuardEvent>) {
-    let report = ProbeReport {
+    verdict: &str,
+) -> ProbeReport {
+    ProbeReport {
         line_id: line.id.clone(),
         ok: false,
         exit_ip: None,
@@ -704,16 +704,26 @@ pub(crate) fn failed_report(
         is_abuser: None,
         degraded_risk_signals: true,
         score: 0,
-        grade: "F".to_owned(),
-        verdict: "出口探测失败".to_owned(),
+        grade: "-".to_owned(),
+        verdict: verdict.to_owned(),
         intel_provider: None,
         fraud_score: None,
         secondary_intel_source: None,
         lock_triggered: false,
         lock_message: None,
         probed_at,
-        error: Some(error.clone()),
-    };
+        error: None,
+    }
+}
+
+pub(crate) fn failed_report(
+    line: &FixedLineConfig,
+    error: String,
+    probed_at: chrono::DateTime<Utc>,
+) -> (ProbeReport, Option<GuardEvent>) {
+    let mut report = pending_report(line, probed_at, "出口探测失败");
+    report.grade = "F".to_owned();
+    report.error = Some(error.clone());
     let ev = GuardEvent {
         id: Uuid::new_v4().to_string(),
         ts: probed_at,

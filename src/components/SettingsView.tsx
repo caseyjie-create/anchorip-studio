@@ -725,10 +725,10 @@ export function SettingsView({
             />
 
             <div className="gh-box-body" style={{ borderBottom: '1px solid var(--gh-border-muted)' }}>
-              <div className="field-row">
+              <div className="field-row settings-gateway-fields">
                 <div className="field">
                   <label>{bi('主上网通道（兜底或手动指定）', 'Primary Local Proxy')}</label>
-                  <div style={{ display: 'grid', gridTemplateColumns: '92px 1fr 84px', gap: 6 }}>
+                  <div className="settings-endpoint">
                     <select
                       className="select"
                       value={pProto}
@@ -756,7 +756,7 @@ export function SettingsView({
 
                 <div className="field">
                   <label>{bi('备用上网通道（主通道断开自动无缝接管）', 'Backup Local Proxy (Auto-Failover)')}</label>
-                  <div style={{ display: 'grid', gridTemplateColumns: '92px 1fr 84px', gap: 6 }}>
+                  <div className="settings-endpoint">
                     <select
                       className="select"
                       value={bProto}

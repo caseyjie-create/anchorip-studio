@@ -408,11 +408,11 @@ button {
 }
 
 .topbar {
-  height: 54px;
+  min-height: 54px;
   flex-shrink: 0;
   background: var(--app-bg);
   border-bottom: 1px solid var(--gh-border);
-  padding: 0 24px;
+  padding: 9px 24px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -421,6 +421,7 @@ button {
 
 .gh-breadcrumb {
   display: flex;
+  flex: 1 0 auto;
   align-items: baseline;
   gap: 10px;
   font-size: 12px;
@@ -437,6 +438,9 @@ button {
 }
 
 .gh-breadcrumb-sub {
+  /* Let the title reserve its full width before sharing spare room with the subtitle. */
+  width: 0;
+  flex-grow: 1;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -445,9 +449,10 @@ button {
 .topbar-actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 8px;
-  flex-wrap: nowrap;
-  flex-shrink: 0;
+  flex-wrap: wrap;
+  min-width: 0;
 }
 
 .cmd-search-trigger {
@@ -642,8 +647,33 @@ button {
 
 .monitor-table-scroll {
   max-height: 440px;
-  overflow-y: auto;
-  overflow-x: hidden;
+  overflow: auto;
+}
+
+.monitor-table-scroll > .table {
+  min-width: 864px;
+  overflow-wrap: anywhere;
+}
+
+.monitor-connections {
+  scroll-padding-inline-end: 112px;
+}
+
+.monitor-connections > .table {
+  /* Reserve 160px for the destination in addition to the six fixed columns. */
+  min-width: 948px;
+}
+
+.monitor-connections thead th:last-child {
+  right: 0;
+  z-index: 3;
+}
+
+.monitor-connections td:last-child:not([colspan]) {
+  position: sticky;
+  right: 0;
+  background: var(--gh-canvas);
+  box-shadow: -1px 0 var(--gh-border-muted);
 }
 
 .table-sticky thead th {
@@ -800,9 +830,9 @@ button {
   background: var(--gh-canvas);
 }
 
-@media (max-width: 960px) {
+@media (max-width: 1120px) {
   .radar-split {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .telemetry-pane {
     border-left: none !important;
@@ -812,7 +842,7 @@ button {
 
 .radar-stage {
   position: relative;
-  min-height: 288px;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -822,16 +852,11 @@ button {
 }
 
 .radar-overlay-top {
-  position: absolute;
-  top: 12px;
-  left: 14px;
-  right: 14px;
-  z-index: 3;
+  padding: 12px 14px 0;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
-  pointer-events: none;
 }
 
 .radar-overlay-pills {
@@ -839,12 +864,26 @@ button {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
-  pointer-events: auto;
   min-width: 0;
+  max-height: 62px;
+  overflow: auto;
+  overscroll-behavior: contain;
 }
 
-.radar-overlay-top > * {
-  pointer-events: auto;
+.radar-overlay-pills .route-pill {
+  max-width: min(100%, 260px);
+}
+
+.route-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.route-pill .dot,
+.route-pill .mono {
+  flex: none;
 }
 
 .route-pill {
@@ -879,7 +918,15 @@ button {
 .radar-svg {
   display: block;
   width: 100%;
-  height: 252px;
+  height: auto;
+  flex: 1 0 auto;
+  aspect-ratio: 880 / 310;
+}
+
+.radar-location-hint {
+  padding: 6px 14px;
+  color: #fde68a;
+  font-size: 12px;
 }
 
 .radar-footer {
@@ -897,6 +944,15 @@ button {
 
 .radar-footer strong {
   color: #f8fafc;
+  display: inline-block;
+  max-width: min(42%, 260px);
+  vertical-align: bottom;
+}
+
+.radar-footer > span,
+.telemetry-pane {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .telemetry-pane {
@@ -1708,18 +1764,34 @@ button.gh-label:disabled {
   align-items: start;
 }
 
-@media (max-width: 860px) {
-  .settings-grid {
-    grid-template-columns: 1fr;
-  }
-}
-
 .settings-nav {
   position: sticky;
   top: 0;
   display: flex;
   flex-direction: column;
   gap: 3px;
+}
+
+@media (max-width: 1024px) {
+  .settings-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .settings-nav {
+    position: static;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(164px, 1fr));
+  }
+}
+
+.settings-gateway-fields {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr));
+}
+
+.settings-endpoint {
+  display: grid;
+  grid-template-columns: 92px minmax(0, 1fr) 84px;
+  gap: 6px;
 }
 
 .settings-nav-btn {

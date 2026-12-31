@@ -6,7 +6,6 @@ import type { GeoPlace } from '../data/geo-places'
 export interface MapArcItem {
   id: string
   label: string
-  shortLabel: string
   port: number
   from?: GeoPlace
   to?: GeoPlace
@@ -16,9 +15,9 @@ export interface MapArcItem {
 
 const VIEW_W = 880
 const VIEW_H = 310
-const SCALE = 2.02
-const ORIGIN_X = 280.3
-const ORIGIN_Y = 176
+const SCALE = 2.32
+const ORIGIN_X = VIEW_W / 2 - 75 * SCALE
+const ORIGIN_Y = 186
 
 function projectPoint(place: GeoPlace): { x: number; y: number } {
   // Wrap Americas longitudes (+360) so Asia-Pacific -> US trans-Pacific routes flow cleanly left-to-right
@@ -35,8 +34,41 @@ function buildArcPath(a: { x: number; y: number }, b: { x: number; y: number }):
   const dist = Math.hypot(b.x - a.x, b.y - a.y)
   const lift = Math.min(104, Math.max(28, dist * 0.27))
   const cx = (a.x + b.x) / 2
-  const cy = Math.min(a.y, b.y) - lift
+  const cy = Math.max(6, Math.min(a.y, b.y) - lift)
   return `M ${a.x.toFixed(1)} ${a.y.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${b.x.toFixed(1)} ${b.y.toFixed(1)}`
+}
+
+type Point = { x: number; y: number }
+type Label = Point & { width: number; text: string }
+
+function overlaps(a: Label, b: Label) {
+  return Math.abs(a.x - b.x) < (a.width + b.width) / 2 + 6 && Math.abs(a.y - b.y) < 36
+}
+
+function coversPoint(label: Label, point?: Point) {
+  return point && Math.abs(point.x - label.x) < label.width / 2 + 10 && Math.abs(point.y - label.y) < 25
+}
+
+function labelAt(point: Point, text: string, above: boolean): Label {
+  const width = 24 + [...text].reduce((n, char) => n + (char.charCodeAt(0) > 127 ? 17 : 10), 0)
+  const edge = width / 2 + 6
+  return {
+    x: Math.max(edge, Math.min(VIEW_W - edge, point.x)),
+    y: point.y + (point.y > VIEW_H - 50 || (above && point.y >= 50) ? -32 : 32),
+    width,
+    text,
+  }
+}
+
+function mapLabel(box: Label, stroke: string, active: boolean) {
+  return (
+    <g transform={`translate(${box.x} ${box.y})`}>
+      <rect x={-box.width / 2} y="-15" width={box.width} height="30" rx="7"
+        fill="var(--map-pill-bg)" stroke={stroke} strokeWidth={active ? 1.5 : 1} />
+      <text y="5.5" textAnchor="middle" fontSize={active ? 17 : 15} fontWeight={active ? 700 : 600}
+        fill="var(--map-pill-fg)">{box.text}</text>
+    </g>
+  )
 }
 
 function statusStrokeColor(status: MapArcItem['status']): string {
@@ -71,19 +103,54 @@ export const GlobalRouteMap = memo(function GlobalRouteMap({
   // Render non-selected routes underneath so the active route always sits cleanly on top
   const ordered = [...routes].sort((a, b) => Number(a.selected) - Number(b.selected))
   const activeRoute = routes.find((r) => r.selected)
-  const activeStartPt = activeRoute?.from ? projectPoint(activeRoute.from) : undefined
+  const city = (p: GeoPlace) => isEn ? p.nameEn : p.nameZh
+  const destination = (p: GeoPlace, port: number) => city(p) + (masked ? '' : ` :${port}`)
+  // Reserve both selected labels first. Omit overlapping passive labels, keeping their clickable beacons.
+  const labels: Label[] = []
+  const startPoint = activeRoute?.from && projectPoint(activeRoute.from)
+  const endPoint = activeRoute?.to && projectPoint(activeRoute.to)
+  const sameEndpoints = startPoint && endPoint && Math.hypot(startPoint.x - endPoint.x, startPoint.y - endPoint.y) < 16
+  const close = startPoint && endPoint && Math.abs(startPoint.x - endPoint.x) < 210
+  const endAbove = !!(close && startPoint.y > endPoint.y)
+  function placeSelected(point: Point, text: string, above: boolean) {
+    const preferred = labelAt(point, text, above)
+    const opposite = labelAt(point, text, !above)
+    const offset = preferred.width / 2 + 16
+    const candidates = [
+      preferred, opposite,
+      { ...preferred, x: point.x + offset, y: point.y },
+      { ...preferred, x: point.x - offset, y: point.y },
+      { ...preferred, x: point.x + offset },
+      { ...preferred, x: point.x - offset },
+      { ...opposite, x: point.x + offset },
+      { ...opposite, x: point.x - offset },
+    ].filter(candidate =>
+      candidate.x >= candidate.width / 2 + 6 && candidate.x <= VIEW_W - candidate.width / 2 - 6 &&
+      !coversPoint(candidate, startPoint) && !coversPoint(candidate, endPoint) &&
+      !labels.some(label => overlaps(candidate, label)),
+    )
+    const box = candidates.find(candidate =>
+      !routes.some(({ to }) => to && coversPoint(candidate, projectPoint(to))),
+    ) ?? candidates[0] ?? preferred
+    labels.push(box)
+    return box
+  }
+  const toLabel = activeRoute?.to && endPoint &&
+    placeSelected(endPoint, destination(activeRoute.to, activeRoute.port), endAbove)
+  const fromLabel = !sameEndpoints && startPoint && activeRoute?.from && endPoint &&
+    placeSelected(startPoint, city(activeRoute.from) + (activeRoute.from.countryCode === 'CN' ? '' : isEn ? ' Hop' : '中转'), !!close && !endAbove)
 
   return (
     <svg
       viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
-      preserveAspectRatio="xMidYMid slice"
+      preserveAspectRatio="xMidYMid meet"
       className="radar-svg"
       role="img"
       aria-label={isEn ? 'Global Fixed IP Route Map' : '全球固定 IP 航线图'}
     >
       <defs>
         <pattern id={`${mapId}-dots`} width="5.4" height="5.4" patternUnits="userSpaceOnUse">
-          <circle cx="2.7" cy="2.7" r="1.35" fill="var(--map-dot)" />
+          <circle cx="2.7" cy="2.7" r="1.65" fill="var(--map-dot)" />
         </pattern>
         <path id={`${mapId}-land`} d={WORLD_LAND_PATH} fillRule="evenodd" />
         <clipPath id={`${mapId}-clip`}>
@@ -129,20 +196,14 @@ export const GlobalRouteMap = memo(function GlobalRouteMap({
         const end = item.to ? projectPoint(item.to) : undefined
         const dist = start && end ? Math.hypot(end.x - start.x, end.y - start.y) : 999
         const samePlace = dist < 16
-        const tightPair = dist >= 16 && dist < 130
         const arcPath = start && end && !samePlace ? buildArcPath(start, end) : undefined
         const endColor = statusStrokeColor(item.status)
         const active = item.selected
-        const fromBase = item.from ? (isEn ? item.from.nameEn : item.from.nameZh) : ''
-        const fromLabel = item.from
-          ? item.from.countryCode === 'CN'
-            ? fromBase
-            : `${fromBase}${isEn ? ' Hop' : '中转'}`
-          : ''
-        const toCity = item.to ? (isEn ? item.to.nameEn : item.to.nameZh) : item.shortLabel
-        const portSuffix = masked ? '' : ` :${item.port}`
-        const fromOffset = tightPair ? 'translate(-22 -18)' : 'translate(0 20)'
-        const toOffset = tightPair ? 'translate(22 22)' : `translate(0 ${active ? 22 : 19})`
+        if (!end || !item.to) return null
+        const label = active && toLabel ? toLabel : labelAt(end, destination(item.to, item.port), false)
+        const hidesBeacon = coversPoint(label, startPoint) || coversPoint(label, endPoint)
+        const visible = active || (!hidesBeacon && !labels.some(other => overlaps(label, other)))
+        if (visible && !active) labels.push(label)
 
         return (
           <g
@@ -150,6 +211,7 @@ export const GlobalRouteMap = memo(function GlobalRouteMap({
             style={{ cursor: onSelect ? 'pointer' : 'default' }}
             onClick={() => onSelect?.(item.id)}
           >
+            <title>{label.text}</title>
             {arcPath && (
               <>
                 <path
@@ -157,9 +219,7 @@ export const GlobalRouteMap = memo(function GlobalRouteMap({
                   fill="none"
                   stroke={
                     active
-                      ? item.status === 'bad'
-                        ? 'var(--gh-danger-fg)'
-                        : `url(#${mapId}-active-arc)`
+                      ? item.status === 'ok' ? `url(#${mapId}-active-arc)` : endColor
                       : 'var(--map-arc-idle)'
                   }
                   strokeWidth={active ? 2.8 : 1.4}
@@ -168,7 +228,7 @@ export const GlobalRouteMap = memo(function GlobalRouteMap({
                   opacity={active ? 0.96 : 0.44}
                   filter={active ? `url(#${mapId}-glow)` : undefined}
                 />
-                {active && item.status !== 'bad' && (
+                {active && item.status === 'ok' && (
                   <circle r="4" fill={endColor} filter={`url(#${mapId}-glow)`}>
                     <animateMotion dur="2.8s" repeatCount="indefinite" path={arcPath} />
                   </circle>
@@ -190,94 +250,28 @@ export const GlobalRouteMap = memo(function GlobalRouteMap({
                   stroke="var(--map-beacon-ring)"
                   strokeWidth={1.8}
                 />
-                {active && (
-                  <g transform={fromOffset}>
-                    <rect
-                      x="-44"
-                      y="-10"
-                      width="88"
-                      height="19"
-                      rx="5"
-                      fill="var(--map-pill-bg)"
-                      stroke="var(--map-pill-border)"
-                      strokeWidth="1"
-                    />
-                    <text
-                      y="3"
-                      textAnchor="middle"
-                      fontSize="10.5"
-                      fontWeight="600"
-                      fill="var(--map-pill-fg)"
-                    >
-                      {fromLabel.slice(0, 12)}
-                    </text>
-                  </g>
-                )}
               </g>
             )}
+            {active && fromLabel && !samePlace && mapLabel(fromLabel, 'var(--map-pill-border)', true)}
 
             {/* Residential Fixed Exit Beacon */}
-            {end && (
-              <g transform={`translate(${end.x.toFixed(1)} ${end.y.toFixed(1)})`}>
-                {active && (
-                  <circle r="16" fill={endColor} opacity="0.22">
-                    <animate attributeName="r" values="9;19;9" dur="2.4s" repeatCount="indefinite" />
-                    <animate attributeName="opacity" values="0.34;0.06;0.34" dur="2.4s" repeatCount="indefinite" />
-                  </circle>
-                )}
-                <circle
-                  r={active ? 5.6 : 4.2}
-                  fill={endColor}
-                  stroke="#ffffff"
-                  strokeWidth={1.8}
-                />
-                {active ||
-                !activeStartPt ||
-                Math.hypot(end.x - activeStartPt.x, end.y - activeStartPt.y) >= 32 ? (
-                  <g transform={toOffset}>
-                    <rect
-                      x={active ? -58 : -46}
-                      y="-10"
-                      width={active ? 116 : 92}
-                      height="20"
-                      rx="5"
-                      fill="var(--map-pill-bg)"
-                      stroke={active ? endColor : 'var(--map-pill-border)'}
-                      strokeWidth={active ? 1.25 : 1}
-                    />
-                    <text
-                      y="3.5"
-                      textAnchor="middle"
-                      fontSize={active ? '11' : '10'}
-                      fontWeight={active ? '700' : '600'}
-                      fill="var(--map-pill-fg)"
-                    >
-                      {`${toCity.slice(0, 8)}${portSuffix}`}
-                    </text>
-                  </g>
-                ) : null}
-              </g>
-            )}
+            <g transform={`translate(${end.x.toFixed(1)} ${end.y.toFixed(1)})`}>
+              {active && item.status === 'ok' && (
+                <circle r="16" fill={endColor} opacity="0.22">
+                  <animate attributeName="r" values="9;19;9" dur="2.4s" repeatCount="indefinite" />
+                  <animate attributeName="opacity" values="0.34;0.06;0.34" dur="2.4s" repeatCount="indefinite" />
+                </circle>
+              )}
+              <circle r={active ? 6.5 : 4.5} fill={endColor} stroke="#ffffff" strokeWidth="1.8" />
+            </g>
+            {visible && mapLabel(label, active ? endColor : 'var(--map-pill-border)', active)}
           </g>
         )
       })}
 
       {ordered.length === 0 && emptyHint && (
-        <g transform={`translate(${VIEW_W / 2} ${VIEW_H / 2})`}>
-          <rect
-            x="-180"
-            y="-18"
-            width="360"
-            height="36"
-            rx="8"
-            fill="var(--map-pill-bg)"
-            stroke="var(--map-pill-border)"
-            strokeWidth="1"
-          />
-          <text y="4" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--map-pill-fg)">
-            {emptyHint}
-          </text>
-        </g>
+        <text x={VIEW_W / 2} y={VIEW_H / 2} textAnchor="middle" fontSize="18" fontWeight="600"
+          fill="var(--map-pill-fg)">{emptyHint}</text>
       )}
     </svg>
   )

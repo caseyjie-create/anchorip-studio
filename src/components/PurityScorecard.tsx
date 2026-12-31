@@ -297,7 +297,7 @@ async function renderAcceptancePng(
   ctx.font = '13.5px "Segoe UI", sans-serif'
   const masked = report.exitIp ? maskIpAddress(report.exitIp) : '—'
   ctx.fillText(
-    `${lineName}  |  ${bi('脱敏出口', 'Masked Exit')}: ${masked}  |  ${[report.country, report.city, report.asn].filter(Boolean).join(' · ') || '—'}  |  ${report.latencyMs ?? 0}ms`,
+    `${maskFreeTextIpsAndPorts(lineName, true)}  |  ${bi('脱敏出口', 'Masked Exit')}: ${masked}  |  ${[report.country, report.city, report.asn].filter(Boolean).join(' · ') || '—'}  |  ${report.latencyMs ?? 0}ms`,
     128,
     92,
   )
@@ -454,8 +454,8 @@ async function renderRefundEvidencePng(
   ctx.font = '12.5px "Segoe UI", sans-serif'
   const maskedIp = report.exitIp ? maskIpAddress(report.exitIp) : '—'
   const metaParts = [
-    `${bi('线路', 'Line')}: ${lineName}`,
-    providerName ? `${bi('服务商', 'Vendor')}: ${providerName}` : null,
+    `${bi('线路', 'Line')}: ${maskFreeTextIpsAndPorts(lineName, true)}`,
+    providerName ? `${bi('服务商', 'Vendor')}: ${maskFreeTextIpsAndPorts(providerName, true)}` : null,
     `${bi('脱敏出口', 'Exit IP')}: ${maskedIp}`,
     report.asn ? `${report.asn} ${report.org ?? ''}`.trim() : null,
   ].filter(Boolean)
@@ -652,6 +652,15 @@ export function PurityScorecard({
   const dualStackSeqRef = useRef(0)
   const checks = buildFiveChecks(report, bi, masked)
   const isEn = bi('zh', 'en') === 'en'
+  const suiteLabels: Record<string, string> = {
+    core: bi('核心 6 站（AI + 电商 + 金融）', 'Core 6 Sites'),
+    ai: bi('AI 套件（Claude / ChatGPT / Gemini）', 'AI Suite'),
+    social: bi('社媒矩阵（X / TikTok / IG / Reddit）', 'Social Matrix'),
+    streaming: bi('流媒体与地区解锁（Netflix / YouTube / Disney+）', 'Streaming & Geo Unlock'),
+    ecommerce: bi('跨境电商（Amazon / TikTok / Shopify）', 'E-Commerce'),
+    finance: bi('金融收款（Stripe / PayPal / Wise）', 'Finance & Pay'),
+    all_deep: bi('全量 22 站深度体检', 'Full 22-Site Deep Check'),
+  }
 
   useEffect(() => {
     dualStackSeqRef.current += 1
@@ -862,6 +871,7 @@ export function PurityScorecard({
                     : bi('不可达', 'Unreachable')}
                 </span>
                 <span
+                  style={{ maxWidth: '100%', whiteSpace: 'normal', overflowWrap: 'anywhere' }}
                   className={`pill mono ${
                     dualStack.ipv6Reachable ? 'pill-warn' : 'pill-ok'
                   }`}
@@ -909,24 +919,21 @@ export function PurityScorecard({
               <span>{bi('目标业务站真实直通与流媒体解锁拨测', 'Target Service & Streaming Unlock Matrix')}</span>
             </div>
             {onRunSiteCheck && (
-              <div className="row-actions" style={{ gap: 6 }}>
+              <div className="row-actions" style={{ gap: 6, minWidth: 0, maxWidth: '100%' }}>
                 <select
                   className="select"
-                  style={{ width: 'auto', padding: '4px 8px', fontSize: 12 }}
+                  style={{ width: 'auto', minWidth: 0, maxWidth: '100%', padding: '4px 8px', fontSize: 12 }}
                   value={suite}
+                  title={suiteLabels[suite]}
                   onChange={(e) => setSuite(e.target.value)}
                 >
-                  <option value="core">{bi('核心 6 站（AI + 电商 + 金融）', 'Core 6 Sites')}</option>
-                  <option value="ai">{bi('AI 套件（Claude / ChatGPT / Gemini）', 'AI Suite')}</option>
-                  <option value="social">{bi('社媒矩阵（X / TikTok / IG / Reddit）', 'Social Matrix')}</option>
-                  <option value="streaming">{bi('流媒体与地区解锁（Netflix / YouTube / Disney+）', 'Streaming & Geo Unlock')}</option>
-                  <option value="ecommerce">{bi('跨境电商（Amazon / TikTok / Shopify）', 'E-Commerce')}</option>
-                  <option value="finance">{bi('金融收款（Stripe / PayPal / Wise）', 'Finance & Pay')}</option>
-                  <option value="all_deep">{bi('全量 22 站深度体检', 'Full 22-Site Deep Check')}</option>
+                  {Object.entries(suiteLabels).map(([id, label]) => (
+                    <option key={id} value={id}>{label}</option>
+                  ))}
                 </select>
                 <input
                   className="input mono"
-                  style={{ width: 150, padding: '4px 8px', fontSize: 12 }}
+                  style={{ width: 150, maxWidth: '100%', padding: '4px 8px', fontSize: 12 }}
                   value={customSite}
                   onChange={(e) => setCustomSite(e.target.value)}
                   placeholder={bi('自定义域名(可选)', 'Custom domain')}
@@ -974,6 +981,10 @@ export function PurityScorecard({
                     style={{
                       cursor: canRetestSingle && !siteChecking ? 'pointer' : 'default',
                       fontFamily: 'inherit',
+                      maxWidth: '100%',
+                      flexWrap: 'wrap',
+                      whiteSpace: 'normal',
+                      overflowWrap: 'anywhere',
                     }}
                   >
                     <strong>{s.name}</strong>

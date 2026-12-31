@@ -29,6 +29,7 @@ import {
   X,
 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
+import { actionMenuStyle, listenForMenuDismiss, type ActionMenuStyle } from '../utils/action-menu'
 import { maskFreeTextIpsAndPorts, maskIpDisplay } from '../data/geo-places'
 import {
   APP_PRESET_CATEGORIES,
@@ -197,7 +198,7 @@ export function WorkspacesView({
   const [pacNote, setPacNote] = useState('')
   const [showAllPacRules, setShowAllPacRules] = useState(false)
   const [pacBottomTab, setPacBottomTab] = useState<'custom' | 'bypass'>('custom')
-  const [ruleToolsMenu, setRuleToolsMenu] = useState<{ top: number; left: number } | null>(null)
+  const [ruleToolsMenu, setRuleToolsMenu] = useState<ActionMenuStyle | null>(null)
   const [localEditorOpen, setLocalEditorOpen] = useState(false)
   const [localEditorText, setLocalEditorText] = useState('')
   const [localEditorError, setLocalEditorError] = useState<string | null>(null)
@@ -212,9 +213,7 @@ export function WorkspacesView({
   const [wsFilter, setWsFilter] = useState<'all' | PresetCategoryId>('all')
   const [menuState, setMenuState] = useState<{
     wsId: string
-    top?: number
-    bottom?: number
-    left: number
+    style: ActionMenuStyle
   } | null>(null)
 
   // Custom / Edit workspace modal state
@@ -273,21 +272,10 @@ export function WorkspacesView({
 
   useEffect(() => {
     if (!menuState && !ruleToolsMenu) return
-    const close = () => {
+    return listenForMenuDismiss(() => {
       setMenuState(null)
       setRuleToolsMenu(null)
-    }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') close()
-    }
-    window.addEventListener('click', close)
-    window.addEventListener('scroll', close, true)
-    window.addEventListener('keydown', onKey)
-    return () => {
-      window.removeEventListener('click', close)
-      window.removeEventListener('scroll', close, true)
-      window.removeEventListener('keydown', onKey)
-    }
+    })
   }, [menuState, ruleToolsMenu])
 
   const openRuleToolsMenu = (e: React.MouseEvent<HTMLButtonElement>) => {
@@ -297,10 +285,7 @@ export function WorkspacesView({
       setRuleToolsMenu(null)
       return
     }
-    const rect = e.currentTarget.getBoundingClientRect()
-    const menuWidth = 246
-    const left = Math.max(12, Math.min(rect.right - menuWidth, window.innerWidth - menuWidth - 12))
-    setRuleToolsMenu({ top: rect.bottom + 6, left })
+    setRuleToolsMenu(actionMenuStyle(e.currentTarget))
   }
 
   const openLocalPresetEditor = () => {
@@ -704,20 +689,12 @@ export function WorkspacesView({
 
   const openWsMenu = (e: React.MouseEvent<HTMLButtonElement>, wsId: string) => {
     e.stopPropagation()
+    setRuleToolsMenu(null)
     if (menuState?.wsId === wsId) {
       setMenuState(null)
       return
     }
-    const rect = e.currentTarget.getBoundingClientRect()
-    const menuWidth = 228
-    const menuEstHeight = 340
-    const left = Math.max(12, Math.min(rect.right - menuWidth, window.innerWidth - menuWidth - 12))
-    const fitsBelow = rect.bottom + menuEstHeight <= window.innerHeight - 12
-    setMenuState(
-      fitsBelow
-        ? { wsId, top: rect.bottom + 4, left }
-        : { wsId, bottom: Math.max(12, window.innerHeight - rect.top + 4), left },
-    )
+    setMenuState({ wsId, style: actionMenuStyle(e.currentTarget) })
   }
 
   const menuWs = menuState ? config.workspaces.find((w) => w.id === menuState.wsId) ?? null : null
@@ -725,7 +702,7 @@ export function WorkspacesView({
   const pacUrl = `http://127.0.0.1:${config.localApiPort || 18199}/proxy.pac`
 
   return (
-    <div className="stack">
+    <div className="stack" style={{ overflowWrap: 'anywhere' }}>
       {/* GitHub Signature UnderlineNav (Coral Active Bar) */}
       <div
         style={{
@@ -783,7 +760,7 @@ export function WorkspacesView({
 
       {/* Sub-Tab 1 (DEFAULT): V2.4-Inspired Website & IP Checkbox Wall */}
       {subTab === 'pac' && (
-        <div className="stack" style={{ gap: 14 }}>
+        <div className="stack" style={{ gap: 14, width: '100%' }}>
           <SmartRouterBar
             settings={
               config.smartRouter ?? {
@@ -808,13 +785,13 @@ export function WorkspacesView({
           <section className="gh-box">
             <div className="gh-box-body" style={{ background: 'var(--gh-subtle)' }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <div className="row-actions" style={{ gap: 10, minWidth: 0, maxWidth: '100%' }}>
                   <strong style={{ fontSize: 13 }}>
                     {bi('① 当前分配到哪条固定 IP：', '① Assign ticked sites to:')}
                   </strong>
                   <select
                     className="select"
-                    style={{ width: 'auto', minWidth: 230, fontWeight: 600 }}
+                    style={{ width: 'auto', minWidth: 'min(230px, 100%)', maxWidth: '100%', fontWeight: 600 }}
                     value={effectivePacLine}
                     onChange={(e) => setPacLineId(e.target.value)}
                   >
@@ -828,8 +805,8 @@ export function WorkspacesView({
                         const portText = masked ? '••••' : String(l.localPort)
                         return (
                           <option key={l.id} value={l.id}>
-                            {l.name} (:{portText})
-                            {p?.exitIp ? ` · ${maskIpDisplay(p.exitIp, masked)} (${p.grade})` : ''}
+                            :{portText} · {maskFreeTextIpsAndPorts(l.name, masked)}
+                            {p?.exitIp ? ` · ${maskIpDisplay(p.exitIp, masked)} (${p.grade === '-' ? bi('待复核', 'Pending') : p.grade})` : ''}
                           </option>
                         )
                       })
@@ -915,7 +892,7 @@ export function WorkspacesView({
           {ruleToolsMenu && (
             <div
               className="action-menu"
-              style={{ top: ruleToolsMenu.top, left: ruleToolsMenu.left, minWidth: 246 }}
+              style={ruleToolsMenu}
               onClick={(e) => e.stopPropagation()}
             >
               {onOpenLocalPresetsFile && (
@@ -1083,7 +1060,7 @@ export function WorkspacesView({
                   const isPartial = status.state === 'partial'
                   const canComplete = isPartial && preset.domains.some((d) => !configuredDomains.has(d.toLowerCase()))
                   const otherLineName = status.otherLineId
-                    ? config.lines.find((l) => l.id === status.otherLineId)?.name ?? ''
+                    ? maskFreeTextIpsAndPorts(config.lines.find((l) => l.id === status.otherLineId)?.name, masked)
                     : ''
 
                   return (
@@ -1275,7 +1252,7 @@ export function WorkspacesView({
                               <td>
                                 {line ? (
                                   <>
-                                    {line.name}{' '}
+                                    {maskFreeTextIpsAndPorts(line.name, masked)}{' '}
                                     <span className="muted mono">
                                       {line.standby || !line.localPort
                                         ? `(${bi('热备池', 'Standby')})`
@@ -1479,7 +1456,9 @@ export function WorkspacesView({
                         <BrandIcon presetId={ws.presetId} size={20} />
                         <div style={{ minWidth: 0 }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                            <strong style={{ fontSize: 14.5 }}>{ws.name}</strong>
+                            <strong style={{ fontSize: 14.5, minWidth: 0 }}>
+                              {maskFreeTextIpsAndPorts(ws.name, masked)}
+                            </strong>
                             <span className="pill">
                               {ws.kind === 'browser'
                                 ? ws.browser === 'camoufox'
@@ -1537,7 +1516,7 @@ export function WorkspacesView({
                           <div className="muted" style={{ marginTop: 2 }}>
                             {line ? (
                               <>
-                                {line.name}{' '}
+                                {maskFreeTextIpsAndPorts(line.name, masked)}{' '}
                                 <span className="mono">(:{masked ? '••••' : line.localPort})</span>
                                 {probe?.exitIp && (
                                   <>
@@ -1545,12 +1524,12 @@ export function WorkspacesView({
                                     <span className="mono">
                                       {maskIpDisplay(probe.exitIp, masked)}
                                     </span>{' '}
-                                    ({probe.grade})
+                                    ({probe.grade === '-' ? bi('待复核', 'Pending') : probe.grade})
                                   </>
                                 )}
                               </>
                             ) : rawLine?.standby ? (
-                              bi(`原专线「${rawLine.name}」已转入热备池（请点更多编辑改绑）`, `Bound line "${rawLine.name}" is in Standby Pool`)
+                              bi(`原专线「${maskFreeTextIpsAndPorts(rawLine.name, masked)}」已转入热备池（请点更多编辑改绑）`, `Bound line "${maskFreeTextIpsAndPorts(rawLine.name, masked)}" is in Standby Pool`)
                             ) : (
                               bi('绑定的专线已删除', 'Bound line missing')
                             )}
@@ -1608,7 +1587,7 @@ export function WorkspacesView({
                           <span
                             className="pill pill-warn"
                             title={bi(
-                              `与 ${(browserLinePeers.get(ws.lineId) ?? []).filter((p) => p.id !== ws.id).map((p) => p.name).join('、')} 共用同一固定 IP；高敏多账号建议分配独立专线`,
+                              `与 ${(browserLinePeers.get(ws.lineId) ?? []).filter((p) => p.id !== ws.id).map((p) => maskFreeTextIpsAndPorts(p.name, masked)).join('、')} 共用同一固定 IP；高敏多账号建议分配独立专线`,
                               'Shares this fixed IP with another browser workspace',
                             )}
                           >
@@ -1670,17 +1649,17 @@ export function WorkspacesView({
 
       {/* Sub-Tab 3: Pre-Built 16 Desktop App Checkbox Wall + Custom .exe */}
       {subTab === 'apps' && (
-        <div className="stack" style={{ gap: 14 }}>
+        <div className="stack" style={{ gap: 14, width: '100%' }}>
           <section className="gh-box">
             <div className="gh-box-body" style={{ background: 'var(--gh-subtle)' }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <div className="row-actions" style={{ gap: 10, minWidth: 0, maxWidth: '100%' }}>
                   <strong style={{ fontSize: 13 }}>
                     {bi('勾选软件将走哪条固定 IP：', 'Route ticked desktop apps via:')}
                   </strong>
                   <select
                     className="select"
-                    style={{ width: 'auto', minWidth: 220, fontWeight: 600 }}
+                    style={{ width: 'auto', minWidth: 'min(220px, 100%)', maxWidth: '100%', fontWeight: 600 }}
                     value={effectiveAppLine}
                     onChange={(e) => setAppLineId(e.target.value)}
                   >
@@ -1689,7 +1668,7 @@ export function WorkspacesView({
                     ) : (
                       activeLines.map((l) => (
                         <option key={l.id} value={l.id}>
-                          {l.name} (:{masked ? '••••' : l.localPort})
+                          :{masked ? '••••' : l.localPort} · {maskFreeTextIpsAndPorts(l.name, masked)}
                         </option>
                       ))
                     )}
@@ -1758,7 +1737,7 @@ export function WorkspacesView({
                   const isCurrentLine = Boolean(matched && matched.lineId === effectiveAppLine)
                   const isOtherLine = Boolean(matched && matched.lineId !== effectiveAppLine)
                   const otherName = isOtherLine
-                    ? config.lines.find((l) => l.id === matched?.lineId)?.name ?? ''
+                    ? maskFreeTextIpsAndPorts(config.lines.find((l) => l.id === matched?.lineId)?.name, masked)
                     : ''
                   return (
                     <button
@@ -1880,8 +1859,8 @@ export function WorkspacesView({
                           <td className="mono">
                             {line
                               ? line.standby || !line.localPort
-                                ? `${line.name} (${bi('热备池 · 未监听', 'Standby')})`
-                                : `${line.name} (127.0.0.1:${masked ? '••••' : line.localPort})`
+                                ? `${maskFreeTextIpsAndPorts(line.name, masked)} (${bi('热备池 · 未监听', 'Standby')})`
+                                : `${maskFreeTextIpsAndPorts(line.name, masked)} (127.0.0.1:${masked ? '••••' : line.localPort})`
                               : bi('专线已删除', 'Deleted')}
                           </td>
                           <td>
@@ -1909,7 +1888,7 @@ export function WorkspacesView({
       {menuState && menuWs && (
         <div
           className="action-menu"
-          style={{ top: menuState.top, bottom: menuState.bottom, left: menuState.left }}
+          style={menuState.style}
           onClick={(e) => e.stopPropagation()}
         >
           {/* Group 1: Shortcut & Self-Verify */}
@@ -2073,17 +2052,17 @@ export function WorkspacesView({
                   {bi('先选择要绑定的固定住宅 IP，再点击任意场景立即建好隔离窗口。', 'Choose the target Fixed IP line below and click any preset to add.')}
                 </div>
               </div>
-              <div className="row-actions">
+              <div className="row-actions" style={{ minWidth: 0, maxWidth: '100%' }}>
                 <span className="muted">{bi('绑定专线：', 'Line:')}</span>
                 <select
                   className="select"
-                  style={{ width: 'auto', padding: '5px 10px', fontSize: 12.5 }}
+                  style={{ width: 'auto', minWidth: 0, maxWidth: '100%', padding: '5px 10px', fontSize: 12.5 }}
                   value={effectiveQuickLine}
                   onChange={(e) => setQuickLineId(e.target.value)}
                 >
                   {activeLines.map((l) => (
                     <option key={l.id} value={l.id}>
-                      {l.name} (:{masked ? '••••' : l.localPort})
+                      :{masked ? '••••' : l.localPort} · {maskFreeTextIpsAndPorts(l.name, masked)}
                     </option>
                   ))}
                 </select>
@@ -2176,7 +2155,7 @@ export function WorkspacesView({
                   ) : (
                     activeLines.map((l) => (
                       <option key={l.id} value={l.id}>
-                        {l.name} (:{masked ? '••••' : l.localPort})
+                        :{masked ? '••••' : l.localPort} · {maskFreeTextIpsAndPorts(l.name, masked)}
                       </option>
                     ))
                   )}
@@ -2202,7 +2181,7 @@ export function WorkspacesView({
                   <AlertTriangle size={14} />
                   <span>
                     {bi(
-                      `防串号提示：该专线已绑定「${(browserLinePeers.get(lineId) ?? []).filter((w) => w.id !== editingWs?.id).map((w) => w.name).join('、')}」，若用于多店铺/同平台多账号建议选用其他独立固定专线。`,
+                      `防串号提示：该专线已绑定「${(browserLinePeers.get(lineId) ?? []).filter((w) => w.id !== editingWs?.id).map((w) => maskFreeTextIpsAndPorts(w.name, masked)).join('、')}」，若用于多店铺/同平台多账号建议选用其他独立固定专线。`,
                       'Anti-mixup notice: another browser workspace already uses this line. Use separate lines for multi-account isolation.',
                     )}
                   </span>
@@ -2541,7 +2520,7 @@ export function WorkspacesView({
               >
                 {activeLines.map((l) => (
                   <option key={l.id} value={l.id}>
-                    {l.name} (:{masked ? '••••' : l.localPort})
+                    :{masked ? '••••' : l.localPort} · {maskFreeTextIpsAndPorts(l.name, masked)}
                   </option>
                 ))}
               </select>

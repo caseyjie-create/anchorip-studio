@@ -846,6 +846,8 @@ impl AppState {
         let mut probes = self.probes.write();
         if let Some(current) = probes.get_mut(&report.line_id)
             && current.probed_at == report.probed_at
+            && current.ok == report.ok
+            && current.exit_ip == report.exit_ip
         {
             current.fraud_score = report.fraud_score;
             current
@@ -1028,7 +1030,12 @@ pub(crate) async fn run_upstream_check(
             return health;
         }
         if state.gateway.upstream() != effective {
-            begin_verifying_locked_lines(state, &cfg, "本地上游网关变动，正在复核固定出口一致性…");
+            begin_verifying_locked_lines(
+                state,
+                &cfg,
+                RecheckCause::UpstreamChanged,
+                "本地上游网关变动，正在复核固定出口一致性…",
+            );
             state.gateway.set_upstream(effective.clone());
             state.ssh_jump.set_upstream(effective);
         }
@@ -1499,16 +1506,47 @@ fn has_verifying_lines(state: &Arc<AppState>) -> bool {
         .any(|s| s.listening && s.gate_state == LineGateState::Verifying)
 }
 
+enum RecheckCause {
+    UpstreamChanged,
+    Wake,
+}
+
 // Caller holds config.write(). Invalidate cached proof even on manually paused lines.
-fn begin_verifying_locked_lines(state: &AppState, cfg: &StudioConfig, reason: &str) {
+fn begin_verifying_locked_lines(
+    state: &AppState,
+    cfg: &StudioConfig,
+    cause: RecheckCause,
+    reason: &str,
+) {
     state.verification_epoch.fetch_add(1, Ordering::SeqCst);
     let mut probes = state.probes.write();
     for line in &cfg.lines {
         if !line.standby
-            && probes.get(&line.id).is_some_and(|p| !p.lock_triggered)
+            && let Some(report) = probes.get_mut(&line.id)
+            && !report.lock_triggered
             && state.gateway.gate_state_of(&line.id) != Some(LineGateState::PausedByLock)
         {
-            probes.remove(&line.id);
+            if matches!(cause, RecheckCause::UpstreamChanged)
+                && line.chain_mode == ChainMode::Direct
+                && (line.manual_paused || line.quota_paused)
+                && (report.city.is_some()
+                    || report.country_code.is_some()
+                    || report.country.is_some())
+            {
+                // Paused lines skip the sentinel. Keep only the map label, never reusable proof.
+                if report.ok {
+                    let mut history =
+                        probe::pending_report(line, report.probed_at, "上次定位，待复核");
+                    history.lock_message = has_unconfirmed_drift_lock(line, Some(report));
+                    history.lock_triggered = history.lock_message.is_some();
+                    history.city = report.city.take();
+                    history.country = report.country.take();
+                    history.country_code = report.country_code.take();
+                    *report = history;
+                }
+            } else {
+                probes.remove(&line.id);
+            }
         }
         if line.enabled
             && !line.standby
@@ -1630,11 +1668,9 @@ fn commit_sentinel(
         }
     }
     if !stale && changed {
-        let mut sample = probe::failed_report(current, String::new(), outcome.checked_at).0;
+        let mut sample =
+            probe::pending_report(current, outcome.checked_at, "出口变化，等待完整体检");
         sample.ok = true;
-        sample.error = None;
-        sample.grade = "-".into();
-        sample.verdict = "出口变化，等待完整体检".into();
         sample.exit_ip.clone_from(&outcome.exit_ip);
         sample.country_code.clone_from(&outcome.country_code);
         sample.witness_count = 1;
@@ -2218,7 +2254,12 @@ async fn save_studio_settings(
             let (_, effective) =
                 upstream::resolve_effective_upstream_with_exclusions(&guard.upstream, &excluded);
             if prev_effective != effective {
-                begin_verifying_locked_lines(&state, &guard, "本地上游网关配置已更新，正在复核固定出口一致性…");
+                begin_verifying_locked_lines(
+                    &state,
+                    &guard,
+                    RecheckCause::UpstreamChanged,
+                    "本地上游网关配置已更新，正在复核固定出口一致性…",
+                );
                 state.gateway.set_upstream(effective.clone());
                 state.ssh_jump.set_upstream(effective);
                 upstream_changed = true;
@@ -2284,6 +2325,14 @@ async fn upsert_line(
     expected: Option<FixedLineConfig>,
 ) -> Result<StudioConfig, String> {
     upsert_line_inner(&state, line, expected.as_ref()).await
+}
+
+// A changed route must inherit the latch, never the old exit's observations.
+fn locked_route_placeholder(line: &FixedLineConfig, old: Option<&ProbeReport>) -> ProbeReport {
+    let mut pending = probe::pending_report(line, Utc::now(), "专线已锁定，待复核");
+    pending.lock_triggered = true;
+    pending.lock_message = old.and_then(|p| p.lock_message.clone());
+    pending
 }
 
 async fn upsert_line_inner(
@@ -2420,11 +2469,8 @@ async fn upsert_line_inner(
             let mut proofs = state.probes.write();
             let mut updated = proofs.clone();
             if locked {
-                let last = updated.entry(line.id.clone()).or_insert_with(|| {
-                    probe::failed_report(&line, "专线已触发漂移锁定".into(), Utc::now()).0
-                });
-                last.lock_triggered = true;
-                last.ok = false;
+                let pending = locked_route_placeholder(&line, proofs.get(&line.id));
+                updated.insert(line.id.clone(), pending);
             } else {
                 updated.remove(&line.id);
             }
@@ -5623,6 +5669,11 @@ async fn promote_standby_to_line(
     promote_standby_to_line_internal(&state, &target_line_id, &standby_line_id, false).await
 }
 
+// A pending map label is neither a successful check nor an observed outage.
+fn is_failed_measurement(report: &ProbeReport) -> bool {
+    !report.ok && report.error.is_some()
+}
+
 fn still_needs_failover(state: &AppState, line: &FixedLineConfig) -> bool {
     line.auto_failover_standby
         && line.enabled
@@ -5637,7 +5688,7 @@ fn still_needs_failover(state: &AppState, line: &FixedLineConfig) -> bool {
             .probes
             .read()
             .get(&line.id)
-            .is_some_and(|p| !p.ok && !p.lock_triggered)
+            .is_some_and(|p| is_failed_measurement(p) && !p.lock_triggered)
 }
 
 fn commit_standby_promotion(
@@ -6060,12 +6111,16 @@ fn commit_imported_config(
             stale.insert(line.id.clone());
         }
         if gate == Some(LineGateState::PausedByLock) {
-            let proof = cache
-                .entry(line.id.clone())
-                .or_insert_with(|| probe::failed_report(line, "本地专线已锁定".into(), now).0);
-            proof.lock_triggered = true;
-            if changed {
-                proof.ok = false;
+            if let Some(proof) = cache.get_mut(&line.id)
+                && old.is_some_and(|l| same_line_route(l, line))
+            {
+                proof.lock_triggered = true;
+                if changed {
+                    proof.ok = false;
+                }
+            } else {
+                let pending = locked_route_placeholder(line, cache.get(&line.id));
+                cache.insert(line.id.clone(), pending);
             }
         } else if changed {
             cache.remove(&line.id);
@@ -6459,6 +6514,46 @@ async fn diagnose_line_connectivity(
     )
 }
 
+fn commit_route_drift(
+    state: &AppState,
+    line: &FixedLineConfig,
+    epoch: u64,
+    observed: &str,
+    secondary: Option<&str>,
+    reason: &str,
+) -> Result<(), String> {
+    let current = state.config.write();
+    if state.verification_epoch.load(Ordering::SeqCst) != epoch
+        || !current.lines.iter().any(|l| same_probe_target(l, line))
+    {
+        return Err("专线已变化，请重新核验走流".into());
+    }
+    state
+        .gateway
+        .pause_line(&line.id, LineGateState::PausedByLock, reason.to_owned());
+    // Route witnesses supply IPs, not geolocation or a complete probe of this exit.
+    let now = Utc::now();
+    let mut report = probe::pending_report(line, now, "走流核验触发漂移锁定，待复核");
+    report.sentinel_checked_at = Some(now);
+    report.lock_triggered = true;
+    report.lock_message = Some(reason.to_owned());
+    report.exit_ip = Some(observed.to_owned());
+    report.witness_ips.push(observed.to_owned());
+    report.witness_count = 1;
+    if let Some(second) = secondary {
+        report.secondary_ip = Some(second.to_owned());
+        report.witness_count = 2;
+        if !observed.eq_ignore_ascii_case(second) {
+            report.rotation_detected = true;
+            report.witness_ips.push(second.to_owned());
+        }
+    }
+    let mut probes = state.probes.write();
+    probes.insert(line.id.clone(), report);
+    let _ = storage::save_probes(&probes);
+    Ok(())
+}
+
 #[tauri::command]
 async fn verify_target_route(
     state: State<'_, Arc<AppState>>,
@@ -6799,7 +6894,7 @@ async fn verify_target_route(
 
     // If live route verification catches an active IP drift or multi-witness split on an ExactIpLock
     // line right now, trigger Fail-Closed `PausedByLock` immediately instead of waiting for the 30s sentinel!
-    if observed_exit_ip.is_some()
+    if let Some(observed) = observed_exit_ip.as_deref()
         && !matches_expected_exit
         && line.protection_mode == ProtectionMode::ExactIpLock
     {
@@ -6813,39 +6908,12 @@ async fn verify_target_route(
             format!(
                 "走流核验检出出口漂移：锁定基准 {}，实测变为 {}，已立即触发物理熔断",
                 expected_exit_ip.as_deref().unwrap_or("—"),
-                observed_exit_ip.as_deref().unwrap_or("—")
+                observed
             )
         };
-        let current = state.config.write();
-        if state.verification_epoch.load(Ordering::SeqCst) != epoch
-            || !current.lines.iter().any(|l| same_probe_target(l, &line)) {
-            return Err("专线已变化，请重新核验走流".into());
-        }
-        state.gateway.pause_line(
-            &line.id,
-            LineGateState::PausedByLock,
-            mismatch_desc.clone(),
-        );
+        let secondary = echo_ip.as_ref().and(ipify_ip.as_deref());
+        commit_route_drift(&state, &line, epoch, observed, secondary, &mismatch_desc)?;
         gate_state = "pausedByLock".to_owned();
-        {
-            let mut p_guard = state.probes.write();
-            {
-                let rep = p_guard.entry(line.id.clone()).or_insert_with(|| {
-                    probe::failed_report(&line, "走流核验触发漂移锁定".into(), Utc::now()).0
-                });
-                rep.sentinel_checked_at = Some(Utc::now());
-                rep.lock_triggered = true;
-                rep.lock_message = Some(mismatch_desc.clone());
-                if !witness_consistent {
-                    rep.rotation_detected = true;
-                }
-                if let Some(obs) = &observed_exit_ip {
-                    rep.exit_ip = Some(obs.clone());
-                }
-                let _ = storage::save_probes(&p_guard);
-            }
-        }
-        drop(current);
         let ev = GuardEvent {
             id: Uuid::new_v4().to_string(),
             ts: Utc::now(),
@@ -8726,6 +8794,9 @@ async fn maybe_run_auto_failover_after_probe(state: &Arc<AppState>) {
         let Some(line) = all_lines.iter().find(|l| l.id == target_id) else {
             continue;
         };
+        if !probes.get(&line.id).is_some_and(is_failed_measurement) {
+            continue;
+        }
         let enabled_active: Vec<&FixedLineConfig> = all_lines
             .iter()
             .filter(|l| l.enabled && !l.standby && !l.manual_paused && !l.quota_paused)
@@ -8733,7 +8804,7 @@ async fn maybe_run_auto_failover_after_probe(state: &Arc<AppState>) {
         let enabled_active_count = enabled_active.len();
         let concurrent_failed_count = enabled_active
             .iter()
-            .filter(|l| probes.get(&l.id).is_some_and(|p| !p.ok))
+            .filter(|l| probes.get(&l.id).is_some_and(is_failed_measurement))
             .count();
         let consec = health_summaries
             .get(&line.id)
@@ -9609,6 +9680,7 @@ pub fn run() {
                         begin_verifying_locked_lines(
                             &startup_state,
                             &startup_state.config.write(),
+                            RecheckCause::Wake,
                             "休眠唤醒零真空复核中：确认固定出口一致后自动放行…",
                         );
                         startup_state.push_event(GuardEvent {

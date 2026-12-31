@@ -8,6 +8,7 @@ const require = createRequire(import.meta.url)
 const empty = () => {}
 const stub = new Proxy({}, { get: (_, name) => name })
 const browser = {
+  innerWidth: 860, innerHeight: 600,
   location: { search: '' }, addEventListener: empty, setInterval: empty, setTimeout: empty,
   matchMedia: () => ({ matches: false }),
 }
@@ -27,6 +28,8 @@ function load(file, mocks = {}) {
 
 const presets = load('data/routing-presets.ts')
 const verification = load('utils/line-verification.ts')
+const actionMenu = load('utils/action-menu.ts')
+const geo = load('data/geo-places.ts')
 const chain = load('components/ChainModePicker.tsx')
 function mount(name, api = {}) {
   const slots = []
@@ -51,10 +54,11 @@ function mount(name, api = {}) {
   const view = load(file, {
     react, './api': api, '../api': api, './ChainModePicker': chain,
     './utils/line-verification': verification, '../utils/line-verification': verification,
-    '../data/workspace-presets': { WORKSPACE_PRESETS: [] },
+    '../utils/action-menu': actionMenu,
+    '../data/workspace-presets': { WORKSPACE_PRESETS: [], PRESET_CATEGORIES: [] },
     './data/routing-presets': presets, '../data/routing-presets': presets,
     './data/geo-places': { maskIpDisplay: (ip) => ip, maskFreeTextIpsAndPorts: (s) => s },
-    '../data/geo-places': { maskIpDisplay: (ip) => ip, maskFreeTextIpsAndPorts: (s) => s },
+    '../data/geo-places': geo,
   })[name]
   return (props = {}) => {
     cursor = 0
@@ -180,6 +184,103 @@ test('acceptance drops a stale proxy or site response after a different sample i
   assert.equal(card().siteResults, undefined)
 })
 
+test('pool and workspace actions open inside a short window and close on the same trigger', () => {
+  const state = dashboard()
+  state.config.lines = [{
+    id: 'A', localPort: 18101, name: 'line'.repeat(80), enabled: true, chainMode: 'direct',
+    protectionMode: 'exactIpLock', exit: { host: 'a.invalid', port: 4000, protocol: 'http' },
+  }]
+  state.config.workspaces = [{ id: 'W', name: 'workspace'.repeat(45), lineId: 'A', kind: 'browser', browser: 'chrome' }]
+  for (const [name, subTab, label] of [
+    ['LinesPoolView', '', 'Tools'], ['LinesPoolView', '', 'More'],
+    ['WorkspacesView', 'pac', 'Rules & Local'], ['WorkspacesView', 'isolated', 'More'],
+  ]) {
+    const render = mount(name)
+    const tree = () => render({ state, sitePresets: [], subTab })
+    const menu = () => find(tree(), p => p.className === 'action-menu')
+    for (const top of [12, 260, 310, 545]) {
+      const click = () => button(tree(), label).onClick({
+        stopPropagation: empty,
+        currentTarget: { getBoundingClientRect: () => ({ top, bottom: top + 25, right: browser.innerWidth - 1 }) },
+      })
+      click()
+      const { style } = menu()
+      assert.ok((style.top ?? style.bottom) + style.maxHeight <= browser.innerHeight - 12)
+      assert.ok(style.left + style.width <= browser.innerWidth - 12)
+      click()
+      assert.equal(menu(), undefined)
+    }
+  }
+})
+
+test('pending locations and drift witnesses are neither failed probes nor completed purity checks', () => {
+  const state = dashboard()
+  state.config.lines = [{
+    id: 'A', localPort: 18101, name: 'line', enabled: true, chainMode: 'direct',
+    protectionMode: 'exactIpLock', exit: { host: 'a.invalid', port: 4000, protocol: 'http' },
+  }]
+  const render = mount('LinesPoolView')
+  for (const bi of [(zh) => zh, (_, en) => en]) {
+    const tree = () => render({ state, bi })
+    const why = () => button(tree(), bi('一键查原因', 'Why Failed?'))
+    for (const probe of [
+      { ok: false, error: null, grade: '-', city: 'Seattle' },
+      { ok: false, grade: '-', lockTriggered: true, exitIp: 'A' },
+      { ok: true, grade: '-', exitIp: 'B', score: 0 },
+    ]) {
+      state.probes.A = probe
+      const view = tree()
+      assert.equal(why(), undefined)
+      assert.equal(find(view, p => p.report === probe), undefined)
+      const label = probe.lockTriggered ? bi('漂移锁定，待复核', 'Drift lock active, pending verification') : bi('待复核', 'Pending verification')
+      assert.ok(find(view, p => p.children === label))
+      assert.ok(button(view, bi('立即执行五项体检', 'Run 5-Point Check')))
+    }
+    state.probes.A = { ok: false, grade: 'F', error: 'offline' }
+    assert.ok(why())
+    state.probes.A = { ok: true, grade: 'A', exitIp: 'A', score: 95 }
+    assert.ok(find(tree(), p => p.report === state.probes.A))
+  }
+})
+
+test('privacy masks line pickers and peer tooltips without changing selected line IDs', () => {
+  const state = dashboard()
+  state.config.lines = [{ id: 'A', name: 'Test:12345', localPort: 18101, enabled: true }]
+  state.config.workspaces = ['one', 'two'].map(id => ({ id, name: id + ':12345', lineId: 'A', kind: 'browser' }))
+  const render = mount('WorkspacesView')
+  for (const masked of [false, true]) {
+    const tree = subTab => render({ state, subTab, masked, bi: zh => zh, sitePresets: [], appPresets: [] })
+    for (const subTab of ['pac', 'apps']) {
+      const option = find(tree(subTab), (p, t) => t === 'option' && p.value === 'A')
+      assert.equal(option.children.join(''), masked ? ':•••• · Test:••••' : ':18101 · Test:12345')
+    }
+    const peer = find(tree('isolated'), p => p.title?.includes('共用同一固定 IP'))
+    assert.ok(peer.title.includes(masked ? 'two:••••' : 'two:12345'))
+  }
+})
+
+test('redacted PNGs mask addresses inside custom labels even with screen privacy off', async t => {
+  const text = []
+  const ctx = new Proxy({}, { get: (_, name) => name === 'fillText' ? s => text.push(s) : empty })
+  doc.createElement = name => name === 'canvas'
+    ? { getContext: () => ctx, toBlob: callback => callback(new Blob()) }
+    : { click: empty }
+  t.after(() => { delete doc.createElement })
+  const view = mount('PurityScorecard')({
+    lineName: 'Line 127.0.0.1:12345', providerName: 'Vendor 127.0.0.2:12346',
+    report: { ok: true, grade: 'A', score: 95 }, masked: false,
+  })
+  for (const label of ['Save PNG', 'Refund Evidence PNG']) {
+    text.length = 0
+    button(view, label).onClick()
+    await flush()
+    const drawn = text.join(' ')
+    assert.doesNotMatch(drawn, /127\.0\.0\.|12345|12346/)
+    assert.match(drawn, /Line 127\.0\.•••\.•••:••••/)
+    if (label === 'Refund Evidence PNG') assert.match(drawn, /Vendor 127\.0\.•••\.•••:••••/)
+  }
+})
+
 test('saving an open line editor keeps a newer tray pause and lock baseline', async () => {
   const state = dashboard()
   const original = {
@@ -191,7 +292,7 @@ test('saving an open line editor keeps a newer tray pause and lock baseline', as
   let submitted
   const tree = () => render({ state, onUpsertLine: async line => { submitted = line } })
   button(tree(), 'More').onClick({
-    stopPropagation: empty, currentTarget: { getBoundingClientRect: () => ({ bottom: 40, right: 90 }) },
+    stopPropagation: empty, currentTarget: { getBoundingClientRect: () => ({ top: 13, bottom: 40, right: 90 }) },
   })
   button(tree(), 'Edit Config & Jump VPS').onClick()
   state.config.lines = [{ ...original, manualPaused: true, lockedIp: 'verified' }]
@@ -338,7 +439,7 @@ function editLine(onUpsertLine, onNotify = empty, api = {}) {
   const render = mount('LinesPoolView', api)
   const tree = () => render({ state, onUpsertLine, onNotify })
   button(tree(), 'More').onClick({
-    stopPropagation: empty, currentTarget: { getBoundingClientRect: () => ({ bottom: 40, right: 90 }) },
+    stopPropagation: empty, currentTarget: { getBoundingClientRect: () => ({ top: 13, bottom: 40, right: 90 }) },
   })
   button(tree(), 'Edit Config & Jump VPS').onClick()
   return { state, tree }

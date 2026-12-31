@@ -18,7 +18,7 @@ import {
 } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { openExternal } from '../api'
-import { maskFreeTextIpsAndPorts, maskIpDisplay, resolveRouteGeo } from '../data/geo-places'
+import { isRecentProbe, maskFreeTextIpsAndPorts, maskIpDisplay, matchingUpstream, resolveRouteGeo, routeStatus } from '../data/geo-places'
 import {
   evaluateSitePresetStatus,
   SITE_ROUTING_PRESETS,
@@ -51,7 +51,7 @@ function formatFreshness(
 ): { ageSecs: number; label: string } {
   if (!ts) return { ageSecs: Infinity, label: bi('未实测', 'Unprobed') }
   const parsed = Date.parse(ts)
-  if (!Number.isFinite(parsed)) return { ageSecs: Infinity, label: bi('未实测', 'Unprobed') }
+  if (!Number.isFinite(parsed) || parsed > Date.now()) return { ageSecs: Infinity, label: bi('时间无效', 'Invalid time') }
   const ageSecs = Math.max(0, Math.floor((Date.now() - parsed) / 1000))
   if (ageSecs < 60) return { ageSecs, label: bi(`${ageSecs}秒前实证`, `${ageSecs}s ago`) }
   if (ageSecs < 3600) {
@@ -131,13 +131,13 @@ export function DashboardView({
     () => config.lines.filter((l) => l.standby || l.localPort <= 0).length,
     [config.lines],
   )
-  const activeLineIds = useMemo(
-    () => new Set(activePoolLines.map((l) => l.id)),
+  const activePorts = useMemo(
+    () => new Map(activePoolLines.filter(l => l.enabled).map(l => [l.id, l.localPort])),
     [activePoolLines],
   )
   const activeSnapshots = useMemo(
-    () => snapshots.filter((s) => activeLineIds.has(s.lineId)),
-    [snapshots, activeLineIds],
+    () => snapshots.filter((s) => activePorts.get(s.lineId) === s.localPort),
+    [snapshots, activePorts],
   )
   const [selectedLineId, setSelectedLineId] = useState<string>(
     () => config.lines.find((l) => !l.standby && l.localPort > 0)?.id ?? '',
@@ -185,35 +185,26 @@ export function DashboardView({
     activeLine && activeLine.localPort > 0 ? `?port=${activeLine.localPort}` : ''
   }`
 
+  // Idle dashboard updates reuse the probe object as verification ages out.
+  const recentCount = activePoolLines.reduce((count, line) => count + Number(isRecentProbe(probes[line.id])), 0)
   const mapRoutes: MapArcItem[] = useMemo(() => {
+    const byId = new Map(activeSnapshots.map(s => [s.lineId, s]))
     return activePoolLines.map((line) => {
       const probe = probes[line.id]
-      const snap = activeSnapshots.find((s) => s.lineId === line.id)
-      const geo = resolveRouteGeo(line, probe, upstreamHealth)
-      const status: MapArcItem['status'] =
-        snap?.gateState === 'pausedByLock' ||
-        snap?.gateState === 'pausedManual' ||
-        probe?.rotationDetected
-          ? 'bad'
-          : snap?.gateState === 'verifying'
-            ? 'warn'
-            : probe?.ok
-              ? 'ok'
-              : probe
-                ? 'warn'
-                : 'idle'
+      const snap = byId.get(line.id)
+      const geo = resolveRouteGeo(line, probe, matchingUpstream(upstreamHealth, snap))
+      const status = routeStatus(line, snap, probe)
       return {
         id: line.id,
-        label: line.name,
-        shortLabel: line.regionTag || line.name.slice(0, 6),
+        label: maskTextIps(line.name, masked),
         port: line.localPort,
         from: geo.from,
         to: geo.to,
-        status,
+        status: status === 'blocked' ? 'bad' : status,
         selected: activeLine?.id === line.id,
       }
     })
-  }, [activePoolLines, probes, activeSnapshots, upstreamHealth, activeLine?.id])
+  }, [activePoolLines, probes, activeSnapshots, upstreamHealth, activeLine?.id, masked, recentCount])
 
   const pausedLines = activeSnapshots.filter((s) => s.gateState === 'pausedByLock')
   const verifyingLines = activeSnapshots.filter((s) => s.gateState === 'verifying')
@@ -247,10 +238,21 @@ export function DashboardView({
 
   const shouldShowGuide = config.lines.length === 0 || showGuide
 
-  const activeIsPaused =
-    activeSnap?.gateState === 'pausedByLock' || activeSnap?.gateState === 'pausedManual'
+  const activeIsPaused = activeLine && routeStatus(activeLine, activeSnap, activeProbe) === 'blocked'
 
-  const activeGeo = activeLine ? resolveRouteGeo(activeLine, activeProbe, upstreamHealth) : {}
+  const activeGeo = mapRoutes.find(route => route.selected)
+  const activeHealth = matchingUpstream(upstreamHealth, activeSnap)
+  const hasFullProbe = activeProbe?.ok && activeProbe.grade !== '-'
+  const locationHint = !activeGeo ? null
+    : !activeGeo.to
+      ? bi('暂时无法定位当前出口，未绘制该航线', 'Exit location unavailable. This route is not plotted.')
+      : !activeProbe
+        ? bi('根据专线配置估算位置，待体检', 'Estimated from line settings. Check the exit to verify.')
+        : activeGeo.status !== 'ok'
+          ? bi('上次定位，待复核', 'Last known location, pending verification')
+          : !activeGeo.from
+            ? bi('中转位置未知，仅显示出口', 'Hop location unavailable. Showing the exit only.')
+            : null
   const activeMidLabel =
     activeLine?.chainMode === 'direct'
       ? bi('直连方式', 'Direct')
@@ -264,28 +266,30 @@ export function DashboardView({
         ? activeLine.jump?.host
           ? maskIpDisplay(activeLine.jump.host, masked)
           : bi('跳板 VPS', 'Jump Host')
-        : upstreamHealth?.reachable
-          ? `${upstreamHealth.countryCode ?? 'OK'} · ${upstreamHealth.latencyMs ?? 0}ms`
+        : upstreamHealth && !activeHealth
+          ? bi('待复核', 'Pending')
+        : activeHealth?.reachable
+          ? `${activeHealth.countryCode ?? 'OK'} · ${activeHealth.latencyMs ?? 0}ms`
           : bi('未开启', 'Offline')
   const activeMidOnline =
     activeLine?.chainMode === 'direct' ||
     activeLine?.chainMode === 'jumpChain' ||
-    Boolean(upstreamHealth?.reachable)
+    Boolean(activeHealth?.reachable)
 
-  const activeDestLabel = activeProbe?.ok
-    ? `${activeProbe.countryCode || activeGeo.to?.countryCode || 'IP'} · ${
+  const activeDestLabel = hasFullProbe
+    ? `${activeProbe.countryCode || activeGeo?.to?.countryCode || 'IP'} · ${
         activeProbe.isDatacenter === true
           ? bi('机房', 'DC')
           : activeProbe.isDualIsp
             ? bi('双 ISP 住宅', 'Dual-ISP')
             : bi('住宅', 'Resi')
       }`
-    : bi('静态固定出口', 'Fixed Exit')
+    : activeProbe?.ok ? bi('待体检', 'Unverified') : bi('静态固定出口', 'Fixed Exit')
   const activeDestValue =
     activeProbe?.city ||
-    (activeGeo.to ? (isEn ? activeGeo.to.nameEn : activeGeo.to.nameZh) : activeLine?.regionTag || '—')
+    (activeGeo?.to ? (isEn ? activeGeo.to.nameEn : activeGeo.to.nameZh) : activeProbe ? '—' : activeLine?.regionTag || '—')
 
-  const displayedExitIp = maskIpDisplay(activeProbe?.exitIp ?? activeLine?.exit.host, masked)
+  const displayedExitIp = maskIpDisplay(activeProbe ? activeProbe.exitIp : activeLine?.exit.host, masked)
   const localProxyAddr = activeLine
     ? `127.0.0.1:${masked ? '••••' : activeLine.localPort}`
     : '127.0.0.1:18101'
@@ -538,6 +542,8 @@ export function DashboardView({
                     <button
                       key={r.id}
                       type="button"
+                      title={r.label}
+                      aria-pressed={r.selected}
                       className={`route-pill ${r.selected ? 'active' : ''}`}
                       onClick={() => setSelectedLineId(r.id)}
                     >
@@ -552,7 +558,7 @@ export function DashboardView({
                                 : 'dot-blue'
                         }`}
                       />
-                      <span>{r.label}</span>
+                      <span className="route-name">{r.label}</span>
                       <span className="mono" style={{ opacity: 0.78, fontSize: 10.5 }}>
                         :{masked ? '••••' : r.port}
                       </span>
@@ -591,18 +597,19 @@ export function DashboardView({
               )}
             />
 
+            {locationHint && <div className="radar-location-hint">{locationHint}</div>}
             <div className="radar-footer">
               <span>
                 {activeLine ? (
                   <>
                     {bi('当前航线：', 'Active route: ')}
-                    <strong>{activeLine.name}</strong>
+                    <strong className="route-name" title={activeGeo?.label}>{activeGeo?.label}</strong>
                     {' · '}
                     <span className="mono">:{masked ? '••••' : activeLine.localPort}</span>
                     {' → '}
                     {activeMidValue}
                     {' → '}
-                    {activeDestValue}
+                    {maskTextIps(activeDestValue, masked)}
                     {activeProbe?.latencyMs ? ` (${activeProbe.latencyMs}ms)` : ''}
                   </>
                 ) : (
@@ -657,8 +664,8 @@ export function DashboardView({
                         activeProbe.sentinelCheckedAt || activeProbe.probedAt,
                         bi,
                       )
-                      const isFresh = fresh.ageSecs <= 120
-                      const isStale = fresh.ageSecs > 300
+                      const isFresh = fresh.ageSecs <= 120 && activeGeo?.status === 'ok'
+                      const isStale = fresh.ageSecs >= 300 || activeGeo?.status !== 'ok'
                       const witnessTag =
                         (activeProbe.witnessCount ?? 0) >= 3
                           ? bi(' · 三源一致', ' · 3-Witness')
@@ -737,7 +744,7 @@ export function DashboardView({
                               .join(' · ')
                           : bi('待执行真伪体检与出口核验', 'Run probe to verify exit & purity')}
                       </div>
-                      {activeProbe?.ok && (
+                      {hasFullProbe && (
                         <div
                           style={{
                             marginTop: 3,
@@ -754,8 +761,8 @@ export function DashboardView({
                     </div>
 
                     <PurityScoreRing
-                      score={activeProbe?.ok ? activeProbe.score : undefined}
-                      grade={activeProbe?.ok ? activeProbe.grade : undefined}
+                      score={hasFullProbe ? activeProbe.score : undefined}
+                      grade={hasFullProbe ? activeProbe.grade : undefined}
                       degraded={activeProbe?.degradedRiskSignals}
                       isEn={isEn}
                     />
@@ -766,14 +773,10 @@ export function DashboardView({
                     midLabel={activeMidLabel}
                     midValue={activeMidValue}
                     destLabel={activeDestLabel}
-                    destValue={activeDestValue}
+                    destValue={maskTextIps(activeDestValue, masked)}
                     blocked={activeIsPaused}
                     midOnline={activeMidOnline}
-                    exitVerified={Boolean(
-                      activeProbe?.ok &&
-                        !activeProbe?.rotationDetected &&
-                        activeSnap?.gateState !== 'verifying',
-                    )}
+                    exitVerified={activeGeo?.status === 'ok'}
                     masked={masked}
                   />
 
@@ -953,8 +956,8 @@ export function DashboardView({
                 disabled={busy !== null}
                 onClick={() => onLaunchSandbox(activeLine.id)}
                 title={bi(
-                  `使用 ${activeLine.name} 启动阅后即焚临时隔离浏览器（关闭瞬间销毁 Cookie 与缓存）`,
-                  `Launch burn-after-use ephemeral sandbox on ${activeLine.name}`,
+                  `使用 ${activeGeo?.label} 启动阅后即焚临时隔离浏览器（关闭瞬间销毁 Cookie 与缓存）`,
+                  `Launch burn-after-use ephemeral sandbox on ${activeGeo?.label}`,
                 )}
               >
                 <Flame size={11} color="var(--amber)" />
@@ -1048,6 +1051,7 @@ export function DashboardView({
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {config.workspaces.map((ws) => {
                   const rawLine = config.lines.find((l) => l.id === ws.lineId)
+                  const displayName = maskTextIps(rawLine?.name, masked)
                   const line =
                     rawLine && !rawLine.standby && rawLine.localPort > 0 ? rawLine : undefined
                   const snap = line ? activeSnapshots.find((s) => s.lineId === line.id) : undefined
@@ -1086,7 +1090,8 @@ export function DashboardView({
                             style={{
                               display: 'flex',
                               alignItems: 'center',
-                              gap: 6,
+                              flexWrap: 'wrap',
+                              gap: '3px 6px',
                               minWidth: 0,
                             }}
                           >
@@ -1098,9 +1103,9 @@ export function DashboardView({
                                 textOverflow: 'ellipsis',
                                 whiteSpace: 'nowrap',
                               }}
-                              title={ws.name}
+                              title={maskTextIps(ws.name, masked)}
                             >
-                              {ws.name}
+                              {maskTextIps(ws.name, masked)}
                             </span>
                             <span className="pill pill-info" style={{ fontSize: 10, padding: '0 6px' }}>
                               {engineLabel}
@@ -1126,16 +1131,16 @@ export function DashboardView({
                             }}
                             title={
                               line
-                                ? `${line.name} (:${masked ? '••••' : line.localPort})`
+                                ? `${displayName} (:${masked ? '••••' : line.localPort})`
                                 : rawLine?.standby
-                                  ? `${rawLine.name} (${bi('热备池', 'Standby')})`
+                                  ? `${displayName} (${bi('热备池', 'Standby')})`
                                   : undefined
                             }
                           >
                             {line
-                              ? `${line.name} · :${masked ? '••••' : line.localPort}${!line.enabled ? bi(' · 已停用', ' · Disabled') : paused ? bi(' · 已暂停', ' · Paused') : ''}`
+                              ? `${displayName} · :${masked ? '••••' : line.localPort}${!line.enabled ? bi(' · 已停用', ' · Disabled') : paused ? bi(' · 已暂停', ' · Paused') : ''}`
                               : rawLine?.standby
-                                ? bi(`${rawLine.name} · 热备池`, `${rawLine.name} · Standby`)
+                                ? bi(`${displayName} · 热备池`, `${displayName} · Standby`)
                                 : bi('专线缺失', 'No line')}
                           </div>
                         </div>
@@ -1268,7 +1273,7 @@ export function DashboardView({
                         }`}
                         style={{ marginTop: 5 }}
                       />
-                      <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>
                         <div style={{ fontWeight: 600, color: 'var(--gh-fg)', fontSize: 12 }}>
                           {maskTextIps(ev.lineName, masked)}
                         </div>

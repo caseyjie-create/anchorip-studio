@@ -1173,7 +1173,7 @@ export function TrafficMonitorView({
                               textOverflow: 'ellipsis',
                             }}
                           >
-                            {s.lineName}
+                            {maskTextIps(s.lineName, masked)}
                           </strong>
                         </span>
                         <span className="mono muted" style={{ fontSize: 10.5, whiteSpace: 'nowrap' }}>
@@ -1512,7 +1512,7 @@ export function TrafficMonitorView({
             </button>
           </div>
 
-          <div className="row-actions-nowrap" style={{ padding: '8px 0' }}>
+          <div className="row-actions" style={{ padding: '8px 0', minWidth: 0, maxWidth: '100%' }}>
             {activeTab === 'trace' && (
               <>
                 <button
@@ -1633,14 +1633,14 @@ export function TrafficMonitorView({
                 {activeLines.length > 1 && (
                   <select
                     className="select"
-                    style={{ width: 'auto', minHeight: 26, padding: '1px 8px', fontSize: 11.5 }}
+                    style={{ width: 'auto', maxWidth: '100%', minWidth: 0, minHeight: 26, padding: '1px 8px', fontSize: 11.5 }}
                     value={effectiveLineFilter}
                     onChange={(e) => setLineFilter(e.target.value)}
                   >
                     <option value="all">{bi('全部专线汇总', 'All Lines Summary')}</option>
                     {activeLines.map((l) => (
                       <option key={l.id} value={l.id}>
-                        {l.name} (:{masked ? '••••' : l.localPort})
+                        :{masked ? '••••' : l.localPort} · {maskTextIps(l.name, masked)}
                       </option>
                     ))}
                   </select>
@@ -1751,7 +1751,7 @@ export function TrafficMonitorView({
                 </div>
               </div>
 
-              <div className="row-actions" style={{ gap: 8, flexWrap: 'wrap' }}>
+              <div className="row-actions" style={{ gap: 8, flexWrap: 'wrap', minWidth: 0, maxWidth: '100%' }}>
                 {viewMode === 'list' && (
                   <select
                     className="select"
@@ -1768,14 +1768,14 @@ export function TrafficMonitorView({
 
                 <select
                   className="select"
-                  style={{ width: 'auto', minHeight: 28, padding: '2px 8px', fontSize: 12 }}
+                  style={{ width: 'auto', maxWidth: '100%', minWidth: 0, minHeight: 28, padding: '2px 8px', fontSize: 12 }}
                   value={effectiveLineFilter}
                   onChange={(e) => setLineFilter(e.target.value)}
                 >
                   <option value="all">{bi('全部固定专线', 'All Fixed Lines')}</option>
                   {activeLines.map((l) => (
                     <option key={l.id} value={l.id}>
-                      {l.name} (:{masked ? '••••' : l.localPort})
+                      :{masked ? '••••' : l.localPort} · {maskTextIps(l.name, masked)}
                     </option>
                   ))}
                 </select>
@@ -1905,7 +1905,7 @@ export function TrafficMonitorView({
                 )}
               </div>
             ) : viewMode === 'sites' ? (
-              <div className="monitor-table-scroll">
+              <div className="monitor-table-scroll" role="region" tabIndex={0} aria-label={bi('按站点查看连接', 'Connections by site')}>
                 <table className="table table-compact table-sticky">
                   <thead>
                     <tr>
@@ -1959,7 +1959,7 @@ export function TrafficMonitorView({
                         <td className="mono muted" style={{ fontSize: 11.5 }}>
                           {Array.from(g.processes).slice(0, 2).join(', ') || 'local'}
                         </td>
-                        <td style={{ fontSize: 11.5 }}>{Array.from(g.lineNames).join(', ')}</td>
+                        <td style={{ fontSize: 11.5, overflowWrap: 'anywhere' }}>{maskTextIps(Array.from(g.lineNames).join(', '), masked)}</td>
                         <td className="mono" style={{ fontSize: 11.5 }}>
                           {g.liveCount > 0 && (
                             <span className="pill pill-ok" style={{ marginRight: 5 }}>
@@ -1996,7 +1996,7 @@ export function TrafficMonitorView({
                 </table>
               </div>
             ) : viewMode === 'apps' ? (
-              <div className="monitor-table-scroll">
+              <div className="monitor-table-scroll" role="region" tabIndex={0} aria-label={bi('按软件查看连接', 'Connections by app')}>
                 <table className="table table-compact table-sticky">
                   <thead>
                     <tr>
@@ -2040,7 +2040,7 @@ export function TrafficMonitorView({
                             .join(' · ') || '—'}
                           {a.hosts.size > 5 ? ` +${a.hosts.size - 5}` : ''}
                         </td>
-                        <td style={{ fontSize: 11.5 }}>{Array.from(a.lineNames).join(', ')}</td>
+                        <td style={{ fontSize: 11.5, overflowWrap: 'anywhere' }}>{maskTextIps(Array.from(a.lineNames).join(', '), masked)}</td>
                         <td className="mono" style={{ fontSize: 11.5 }}>
                           {a.liveCount > 0 && (
                             <span className="pill pill-ok" style={{ marginRight: 5 }}>
@@ -2077,11 +2077,11 @@ export function TrafficMonitorView({
                 </table>
               </div>
             ) : (
-              <div className="monitor-table-scroll">
+              <div className="monitor-table-scroll monitor-connections" role="region" tabIndex={0} aria-label={bi('逐条查看连接', 'Individual connections')}>
                 <table className="table table-compact table-sticky">
                   <thead>
                     <tr>
-                      <th style={{ width: 92, paddingLeft: 16 }}>{bi('状态', 'Status')}</th>
+                      <th style={{ width: 116, paddingLeft: 16 }}>{bi('状态', 'Status')}</th>
                       <th style={{ width: 112 }}>{bi('来源软件', 'App / Process')}</th>
                       <th>{bi('目标网站 / 地址', 'Destination')}</th>
                       <th style={{ width: 146 }}>{bi('经过链路', 'Hop Route')}</th>
@@ -2089,8 +2089,8 @@ export function TrafficMonitorView({
                       <th style={{ width: 122, textAlign: 'right' }}>
                         {bi('实时速率 / 流量', 'Speed / Bytes')}
                       </th>
-                      <th style={{ width: 88, textAlign: 'right', paddingRight: 16 }}>
-                        {bi('时间 / 操作', 'Time')}
+                      <th style={{ width: 112, textAlign: 'right', paddingRight: 16 }}>
+                        {bi('时间 / 操作', 'Time / Action')}
                       </th>
                     </tr>
                   </thead>
@@ -2293,7 +2293,7 @@ export function TrafficMonitorView({
                                       whiteSpace: 'nowrap',
                                     }}
                                   >
-                                    {c.lineName}
+                                    {maskTextIps(c.lineName, masked)}
                                   </span>
                                 </div>
                               ) : (
@@ -2324,7 +2324,7 @@ export function TrafficMonitorView({
                                       whiteSpace: 'nowrap',
                                     }}
                                   >
-                                    {c.lineName}
+                                    {maskTextIps(c.lineName, masked)}
                                   </span>
                                 </div>
                               )}
@@ -2441,15 +2441,15 @@ export function TrafficMonitorView({
                                       <div className="muted">
                                         {bi('归属出口详情 / 拦截说明', 'Verified Exit / Reason')}
                                       </div>
-                                      <div style={{ color: hasErr ? 'var(--gh-danger-fg)' : 'var(--gh-fg)' }}>
+                                      <div style={{ color: hasErr ? 'var(--gh-danger-fg)' : 'var(--gh-fg)', overflowWrap: 'anywhere' }}>
                                         {hasErr
                                           ? maskTextIps(c.error, masked)
                                           : !hasVerifiedProbe
-                                            ? `${c.lineName} · ${bi('待体检核实真实出口', 'Pending exit verification')}`
+                                            ? `${maskTextIps(c.lineName, masked)} · ${bi('待体检核实真实出口', 'Pending exit verification')}`
                                             : `${verifiedIp} · ${
                                                 [probe?.country, probe?.city, probe?.asn]
                                                   .filter(Boolean)
-                                                  .join(' · ') || c.lineName
+                                                  .join(' · ') || maskTextIps(c.lineName, masked)
                                               }`}
                                       </div>
                                     </div>
@@ -2793,7 +2793,7 @@ export function TrafficMonitorView({
                             {a.processName} · PID {a.pid}
                           </span>
                           <span className="gh-label mono">
-                            {a.lineName} (:{masked ? '••••' : a.expectedPort})
+                            {maskTextIps(a.lineName, masked)} (:{masked ? '••••' : a.expectedPort})
                           </span>
                         </div>
                         {hasLeak ? (

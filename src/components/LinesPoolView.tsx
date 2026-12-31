@@ -30,6 +30,7 @@ import {
   X,
 } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { actionMenuStyle, listenForMenuDismiss, type ActionMenuStyle } from '../utils/action-menu'
 import {
   checkLanFirewallStatus,
   detectAntidetectBrowsers,
@@ -71,6 +72,11 @@ import { VpsDeployModal } from './VpsDeployModal'
 
 function maskDiagFreeText(text: string | null | undefined, masked: boolean): string {
   return maskFreeTextIpsAndPorts(text, masked)
+}
+
+// A sentinel can witness a new IP before the full check, and a cached location carries no failure.
+function isPendingProbe(report: ProbeReport): boolean {
+  return report.ok ? report.grade === '-' : report.error == null
 }
 
 function ipv4Subnet24(ip?: string | null): string | null {
@@ -203,11 +209,9 @@ export function LinesPoolView({
   const [lanFirewall, setLanFirewall] = useState<LanFirewallStatus | null>(null)
   const [lineMenu, setLineMenu] = useState<{
     lineId: string
-    top?: number
-    bottom?: number
-    left: number
+    style: ActionMenuStyle
   } | null>(null)
-  const [poolToolsMenu, setPoolToolsMenu] = useState<{ top: number; left: number } | null>(null)
+  const [poolToolsMenu, setPoolToolsMenu] = useState<ActionMenuStyle | null>(null)
 
   // Port-Pool & Antidetect Browser Hub state
   const [antidetectOpen, setAntidetectOpen] = useState(false)
@@ -390,21 +394,10 @@ export function LinesPoolView({
 
   useEffect(() => {
     if (!lineMenu && !poolToolsMenu) return
-    const close = () => {
+    return listenForMenuDismiss(() => {
       setLineMenu(null)
       setPoolToolsMenu(null)
-    }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') close()
-    }
-    window.addEventListener('click', close)
-    window.addEventListener('scroll', close, true)
-    window.addEventListener('keydown', onKey)
-    return () => {
-      window.removeEventListener('click', close)
-      window.removeEventListener('scroll', close, true)
-      window.removeEventListener('keydown', onKey)
-    }
+    })
   }, [lineMenu, poolToolsMenu])
 
   useEffect(() => {
@@ -420,11 +413,7 @@ export function LinesPoolView({
       setPoolToolsMenu(null)
       return
     }
-    const rect = e.currentTarget.getBoundingClientRect()
-    const menuWidth = 236
-    const left = Math.max(12, Math.min(rect.right - menuWidth, window.innerWidth - menuWidth - 12))
-    const top = rect.bottom + 6
-    setPoolToolsMenu({ top, left })
+    setPoolToolsMenu(actionMenuStyle(e.currentTarget))
   }
 
   const openLineMenu = (e: React.MouseEvent<HTMLButtonElement>, lineId: string) => {
@@ -434,16 +423,7 @@ export function LinesPoolView({
       setLineMenu(null)
       return
     }
-    const rect = e.currentTarget.getBoundingClientRect()
-    const menuWidth = 216
-    const menuEstHeight = 230
-    const left = Math.max(12, Math.min(rect.right - menuWidth, window.innerWidth - menuWidth - 12))
-    const flipUp = rect.bottom + menuEstHeight > window.innerHeight - 12
-    setLineMenu(
-      flipUp
-        ? { lineId, bottom: Math.max(12, window.innerHeight - rect.top + 4), left }
-        : { lineId, top: rect.bottom + 4, left },
-    )
+    setLineMenu({ lineId, style: actionMenuStyle(e.currentTarget) })
   }
 
   // Add / Edit line form state
@@ -485,11 +465,14 @@ export function LinesPoolView({
     const asnDistinctIps = new Map<string, Set<string>>()
     let okCount = 0
     let failCount = 0
+    let pendingCount = 0
     for (const line of config.lines) {
       const p = probes[line.id]
       if (!p) continue
+      const pending = isPendingProbe(p)
+      if (pending) pendingCount += 1
       if (p.ok && p.exitIp) {
-        okCount += 1
+        if (!pending) okCount += 1
         const arr = ipOwners.get(p.exitIp) ?? []
         arr.push(line.name)
         ipOwners.set(p.exitIp, arr)
@@ -505,7 +488,7 @@ export function LinesPoolView({
           set.add(p.exitIp)
           asnDistinctIps.set(p.asn, set)
         }
-      } else {
+      } else if (!pending) {
         failCount += 1
       }
     }
@@ -525,6 +508,7 @@ export function LinesPoolView({
       total: config.lines.length,
       okCount,
       failCount,
+      pendingCount,
       uniqueExitCount: ipOwners.size,
       duplicateGroupCount: duplicateIps.size,
       duplicateIps,
@@ -1243,13 +1227,18 @@ export function LinesPoolView({
 
   const expandedLine = config.lines.find((l) => l.id === expandedLineId) ?? filteredLines[0] ?? config.lines[0]
   const expandedProbe = expandedLine ? probes[expandedLine.id] : undefined
+  const pendingLabel = (report: ProbeReport) => report.lockTriggered
+    ? bi('漂移锁定，待复核', 'Drift lock active, pending verification')
+    : bi('待复核', 'Pending verification')
+  const poolWarn = poolStats.duplicateGroupCount > 0 || poolStats.failCount > 0
+  const poolPending = poolStats.pendingCount > 0
   const expandedUptime24h = expandedLine
     ? state.healthSummaries?.[expandedLine.id]?.h24?.uptimePct
     : undefined
   const lockedCount = config.lines.filter((l) => l.protectionMode === 'exactIpLock').length
 
   return (
-    <div className="stack">
+    <div className="stack" style={{ overflowWrap: 'anywhere' }}>
       {/* Slim 4-Group Pool Command Toolbar */}
       <div
         className="gh-box"
@@ -1276,18 +1265,8 @@ export function LinesPoolView({
             />
           </div>
 
-          <span
-            className={`gh-label ${
-              poolStats.duplicateGroupCount > 0 || poolStats.failCount > 0
-                ? 'gh-label-warn'
-                : 'gh-label-ok'
-            }`}
-          >
-            <span
-              className={`dot ${
-                poolStats.duplicateGroupCount > 0 || poolStats.failCount > 0 ? 'dot-warn' : 'dot-ok'
-              }`}
-            />
+          <span className={`gh-label ${poolWarn ? 'gh-label-warn' : poolPending ? 'gh-label-info' : 'gh-label-ok'}`}>
+            <span className={`dot ${poolWarn ? 'dot-warn' : poolPending ? 'dot-blue' : 'dot-ok'}`} />
             {bi(
               `${poolStats.okCount}/${poolStats.total} 健康 · ${poolStats.duplicateGroupCount} 重复 · ${poolStats.sameSubnetGroupCount} 同 /24 · ${lockedCount} 精确锁`,
               `${poolStats.okCount}/${poolStats.total} healthy · ${poolStats.duplicateGroupCount} dup · ${poolStats.sameSubnetGroupCount} /24`,
@@ -1323,7 +1302,7 @@ export function LinesPoolView({
       {poolToolsMenu && (
         <div
           className="action-menu"
-          style={{ top: poolToolsMenu.top, left: poolToolsMenu.left, minWidth: 230 }}
+          style={poolToolsMenu}
           onClick={(e) => e.stopPropagation()}
         >
           <button
@@ -1638,10 +1617,12 @@ export function LinesPoolView({
                     key={tag}
                     type="button"
                     className={`btn btn-sm ${selectedTag === tag ? 'btn-primary' : ''}`}
-                    style={{ height: 24, fontSize: 11, padding: '0 8px' }}
+                    style={{ height: 24, fontSize: 11, padding: '0 8px', maxWidth: '100%' }}
                     onClick={() => setSelectedTag(tag)}
                   >
-                    #{tag}
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }} title={maskFreeTextIpsAndPorts(tag, masked)}>
+                      #{maskFreeTextIpsAndPorts(tag, masked)}
+                    </span>
                   </button>
                 ))}
                 {standbyLines.length > 0 && (
@@ -1719,6 +1700,7 @@ export function LinesPoolView({
               {filteredLines.map((line) => {
                 const snap = snapshots.find((s) => s.lineId === line.id)
                 const probe = probes[line.id]
+                const pending = probe && isPendingProbe(probe)
                 const isDup = Boolean(probe?.exitIp && poolStats.duplicateIps.has(probe.exitIp))
                 const sub24 = ipv4Subnet24(probe?.exitIp)
                 const isSameSubnet = Boolean(!isDup && sub24 && poolStats.collidingSubnets.has(sub24))
@@ -1749,7 +1731,7 @@ export function LinesPoolView({
                           className={`dot ${
                             pausedByLock
                               ? 'dot-danger'
-                              : verifying || pausedManual
+                              : verifying || pausedManual || pending
                                 ? 'dot-warn'
                                 : probe?.ok
                                   ? 'dot-ok'
@@ -1758,7 +1740,17 @@ export function LinesPoolView({
                                     : 'dot-blue'
                           }`}
                         />
-                        <strong style={{ fontSize: 13.5, color: 'var(--gh-fg)' }}>
+                        <strong
+                          style={{
+                            fontSize: 13.5,
+                            color: 'var(--gh-fg)',
+                            maxWidth: 'calc(100% - 16px)',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                          title={maskFreeTextIpsAndPorts(line.name, masked)}
+                        >
                           {maskFreeTextIpsAndPorts(line.name, masked)}
                         </strong>
                         {line.standby || line.localPort <= 0 ? (
@@ -1782,7 +1774,7 @@ export function LinesPoolView({
                             <span className="mono">:{masked ? '••••' : line.localPort}</span>
                           </button>
                         )}
-                        {probe?.ok && (
+                        {probe?.ok && !pending && (
                           <span
                             className={`pill mono ${
                               probe.score >= 85
@@ -1821,8 +1813,8 @@ export function LinesPoolView({
                           </span>
                         ) : null}
                         {(line.tags ?? []).map((t) => (
-                          <span key={t} className="gh-label" style={{ fontSize: 10.5 }}>
-                            #{t}
+                          <span key={t} className="gh-label" style={{ fontSize: 10.5, maxWidth: '100%', whiteSpace: 'normal' }}>
+                            #{maskFreeTextIpsAndPorts(t, masked)}
                           </span>
                         ))}
                         {line.lanShare && !line.standby && line.localPort > 0 && (
@@ -1890,6 +1882,13 @@ export function LinesPoolView({
                         <span className="muted" style={{ fontSize: 12 }}>
                           {bi('尚未体检 · 点击右侧「体检」核验真实公网出口', 'Not probed yet — click Probe to verify exit IP')}
                         </span>
+                      ) : pending ? (
+                        <div className="row-actions">
+                          <span className={probe.lockTriggered ? 'pill pill-error' : 'pill pill-warn'}>
+                            {pendingLabel(probe)}
+                          </span>
+                          {probe.exitIp && <span className="mono">{maskIpDisplay(probe.exitIp, masked)}</span>}
+                        </div>
                       ) : !probe.ok ? (
                         <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
                           <span className="pill pill-error">{bi('不可达', 'Failed')}</span>
@@ -2036,7 +2035,10 @@ export function LinesPoolView({
                 <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0, flexWrap: 'wrap' }}>
                   <h3 className="gh-box-title" style={{ minWidth: 0 }}>
                     <ShieldCheck size={14} color="var(--gh-accent)" />
-                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    <span
+                      style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                      title={maskFreeTextIpsAndPorts(expandedLine.name, masked)}
+                    >
                       {maskFreeTextIpsAndPorts(expandedLine.name, masked)}
                     </span>
                   </h3>
@@ -2287,7 +2289,7 @@ export function LinesPoolView({
                         </div>
                       )
                     })()}
-                    {expandedProbe && expandedProbe.ok ? (
+                    {expandedProbe?.ok && !isPendingProbe(expandedProbe) ? (
                       <PurityScorecard
                         report={expandedProbe}
                         lineId={isExpandedStandby ? undefined : expandedLine.id}
@@ -2313,10 +2315,12 @@ export function LinesPoolView({
                         style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}
                       >
                         <div>
-                          {bi(
-                            '该专线尚未完成体检或上次体检未连通。',
-                            'This line has not passed a purity check yet.',
-                          )}
+                          {expandedProbe && isPendingProbe(expandedProbe)
+                            ? pendingLabel(expandedProbe)
+                            : bi(
+                                '该专线尚未完成体检或上次体检未连通。',
+                                'This line has not passed a purity check yet.',
+                              )}
                         </div>
                         <button
                           type="button"
@@ -3709,6 +3713,7 @@ export function LinesPoolView({
                       key={sb.id}
                       type="button"
                       className="btn btn-sm btn-emerald"
+                      style={{ maxWidth: '100%', height: 'auto', minHeight: 26, whiteSpace: 'normal', overflowWrap: 'anywhere' }}
                       disabled={busy !== null}
                       onClick={() => {
                         const tid = swapTarget.id
@@ -3773,7 +3778,7 @@ export function LinesPoolView({
         return (
         <div
           className="action-menu"
-          style={{ top: lineMenu.top, bottom: lineMenu.bottom, left: lineMenu.left }}
+          style={lineMenu.style}
           onClick={(e) => e.stopPropagation()}
         >
           {!isMenuStandby && (

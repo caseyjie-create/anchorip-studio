@@ -4,11 +4,11 @@
 
 **与 Clash Verge Rev / Mihomo / v2rayN / Surge 零冲突只读共存，为 Claude / ChatGPT / Cursor、AI Agent（MCP / Playwright / OpenClaw）与跨境电商多店矩阵，锁死纯净静态住宅 IP。**
 
-100% 净室 Rust 自研 · 零加密隧道内核 · Windows 仅 **8.05 MiB（内置 WebView2）** · 单端口 **`:18100`** 智能分流 · **Fail-Closed** 毫秒物理断网 · **全网 ASN 口碑雷达** · **AI Agent 隔离沙盒**
+100% 净室 Rust 自研 · 零加密隧道内核 · Windows 安装包内置 WebView2 引导程序 · 单端口 **`:18100`** 智能分流 · **Fail-Closed** 毫秒物理断网 · **全网 ASN 口碑雷达** · **AI Agent 隔离沙盒**
 
 [![Release](https://img.shields.io/github/v/release/caseyjie-create/anchorip-studio?label=Download&color=2563eb)](https://anchor-ip.cc/download/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%20(ARM64%20%2F%20x64)-0f172a)](#快速上手60-秒按场景跑通)
-[![Size](https://img.shields.io/badge/Windows%20Installer-8.14%20MiB%20(WebView2%20Embedded)-059669)](#10-维度架构对比)
+[![Windows installer](https://img.shields.io/badge/Windows%20x64-WebView2%20bootstrapper-059669)](#10-维度架构对比)
 [![MCP & CLI](https://img.shields.io/badge/AI%20Agent-MCP%20%2B%20CDP%20%2B%20CLI-7c3aed)](#支柱四ai-agent-本地身份底座mcp--playwright--openclaw)
 [![Zero VPN Core](https://img.shields.io/badge/Architecture-Zero%20VPN%20Core%20%7C%20Zero%20SysProxy%20Hijack-0ea5e9)](#核心安全与合规红线)
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0-64748b)](./LICENSE)
@@ -30,7 +30,7 @@
 </p>
 
 > [!TIP]
-> **v1.3.4 更新** · Windows 退回托盘后降低内存占用，保留未保存的表单。加强急停、出口漂移锁定和主备切换保护，修复端口复用与规则同步问题。[查看完整更新说明](./CHANGELOG.md) · [查看全部功能](https://anchor-ip.cc/features/)
+> **v1.3.4 更新** · Windows 退回托盘后占用更少内存，保留未保存的表单。首页地图修复了航线裁切和城市误定位。窄窗口下的长名称、菜单和监控表格更易查看，急停、漂移锁定和主备切换保护也已加强。[查看完整更新说明](./CHANGELOG.md) · [查看全部功能](https://anchor-ip.cc/features/)
 
 ---
 
@@ -43,7 +43,7 @@
 3. **AI Agent 接管主浏览器与主代理极易失控** → 一次死循环或提示词越界就能烧光昂贵的按量住宅 GB，甚至连带主账号风控；
 4. **装第二个重型代理客户端极易抢占系统代理 / TUN 驱动** → 把原本正常的日常网络彻底搞崩。
 
-**AnchorIP Studio** 采用 **100% 净室 Rust + Tauri 2 架构**（Windows 安装包仅 **8.05 MiB** 含微软 WebView2 引导器，零加密隧道内核、零虚拟网卡、绝不修改系统代理与 DNS），以**严格只读方式**识别你现有的本地代理端口，把任意静态住宅 IP 升级为「**可批量验货、可智能分流、漂移毫秒断网、可安全借给 AI Agent、一账号一隔离空间**」的专业工作台。
+**AnchorIP Studio** 采用 **100% 净室 Rust + Tauri 2 架构**（Windows 安装包内置微软 WebView2 引导程序，零加密隧道内核、零虚拟网卡、绝不修改系统代理与 DNS），以**严格只读方式**识别你现有的本地代理端口，把任意静态住宅 IP 升级为「**可批量验货、可智能分流、漂移毫秒断网、可安全借给 AI Agent、一账号一隔离空间**」的专业工作台。
 
 ---
 
@@ -197,7 +197,7 @@ flowchart LR
 
 | 对比维度 | 传统通用代理客户端 / 手写 YAML | 单纯指纹浏览器 | AnchorIP Studio v1.3（净室固定 IP 工作台） |
 | --- | --- | --- | --- |
-| **核心引擎与体积** | 重型隧道内核 + 虚拟网卡（80–140 MiB） | 定制 Chromium 内核 + 云同步（200+ MiB） | **纯 Rust 标准转发引擎（8.14 MiB 含 WebView2，零隧道内核）** |
+| **核心引擎与体积** | 重型隧道内核 + 虚拟网卡（80–140 MiB） | 定制 Chromium 内核 + 云同步（200+ MiB） | **纯 Rust 标准转发引擎（含 WebView2 引导程序，零隧道内核）** |
 | **系统网络影响** | 篡改系统代理 / DNS / TUN，易互抢冲突 | 仅管指纹浏览器内，不管 IDE / 终端 | **严格只读识别本机上游，0 系统代理劫持** |
 | **单端口智能分流** | 手写复杂 YAML，更新配置即覆盖 | 不支持浏览器以外的软件/容器 | **`:18100` 单端口总口覆盖 Cursor / Safari / WSL2 / Docker** |
 | **IP 漂移物理防漏** | 无精确 IP 锁，商家换 IP 后静默裸奔 | 仅启动前看一次归属，运行中不断流 | **`<1ms` 内存 Fail-Closed 熔断 + 全局急停 + 备用池顶替** |

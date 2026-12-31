@@ -311,13 +311,13 @@ export function SmartRouterBar({
             paddingTop: 12,
             borderTop: '1px solid var(--gh-border)',
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 320px), 1fr))',
             gap: 14,
           }}
         >
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'grid', gridTemplateColumns: '110px 1fr', gap: 8 }}>
-              <div className="field">
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0 }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+              <div className="field" style={{ flex: '0 1 110px', minWidth: 0 }}>
                 <label>{bi('监听端口', 'Listen Port')}</label>
                 <input
                   className="input mono"
@@ -325,7 +325,7 @@ export function SmartRouterBar({
                   onChange={(e) => setPortText(e.target.value)}
                 />
               </div>
-              <div className="field">
+              <div className="field" style={{ flex: '1 1 300px', minWidth: 0 }}>
                 <label>{bi('未命中规则流量策略', 'Unmatched Traffic Policy')}</label>
                 <select
                   className="select"
@@ -370,7 +370,7 @@ export function SmartRouterBar({
             </label>
 
             {lanShare && (
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.2fr', gap: 8 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1.2fr)', gap: 8 }}>
                 <input
                   className="input mono"
                   value={lanUser}
@@ -380,6 +380,7 @@ export function SmartRouterBar({
                 <div style={{ display: 'flex', gap: 6 }}>
                   <input
                     className="input mono"
+                    style={{ minWidth: 0 }}
                     type={showLanPass && !masked ? 'text' : 'password'}
                     value={lanPass}
                     onChange={(e) => setLanPass(e.target.value)}
@@ -421,13 +422,14 @@ export function SmartRouterBar({
               border: '1px solid var(--gh-border)',
               borderRadius: 10,
               padding: 10,
+              minWidth: 0,
               display: 'flex',
               flexDirection: 'column',
               gap: 8,
             }}
           >
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
-              <div style={{ display: 'flex', gap: 4 }}>
+              <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', maxWidth: '100%' }}>
                 {(
                   [
                     ['wsl', 'WSL2 Bash'],

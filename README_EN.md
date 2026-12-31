@@ -4,11 +4,11 @@
 
 **One Machine. Locked Static Residential IPs for Claude, ChatGPT, Cursor, Autonomous AI Agents (MCP / Playwright / OpenClaw), TikTok Shop, Amazon & Antidetect Matrices.**
 
-100% Clean-Room Rust · Zero VPN Core · **8.05 MiB** Windows Installer (WebView2 Embedded) · **`:18100`** Single-Port Smart Router · **Fail-Closed** `<1ms` Kill-Switch · **Community ASN Radar** · **Per-Lease AI Sandbox**
+100% Clean-Room Rust · Zero VPN Core · Windows installer with WebView2 bootstrapper · **`:18100`** Single-Port Smart Router · **Fail-Closed** `<1ms` Kill-Switch · **Community ASN Radar** · **Per-Lease AI Sandbox**
 
 [![Release](https://img.shields.io/github/v/release/caseyjie-create/anchorip-studio?label=Download&color=2563eb)](https://anchor-ip.cc/en/download/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%20(ARM64%20%2F%20x64)-0f172a)](#quick-start-60-seconds)
-[![Size](https://img.shields.io/badge/Windows%20Installer-8.14%20MiB%20(WebView2%20Embedded)-059669)](#10-dimension-architecture-comparison)
+[![Windows installer](https://img.shields.io/badge/Windows%20x64-WebView2%20bootstrapper-059669)](#10-dimension-architecture-comparison)
 [![AI Agent Ready](https://img.shields.io/badge/AI%20Agent-MCP%20%2B%20CDP%20%2B%20CLI-7c3aed)](#4-ai-agent-local-identity-foundation)
 [![Zero VPN Core](https://img.shields.io/badge/Architecture-Zero%20VPN%20Core%20%7C%20Zero%20SysProxy%20Hijack-0ea5e9)](#security-privacy--license)
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0-64748b)](./LICENSE)
@@ -30,7 +30,7 @@
 </p>
 
 > [!TIP]
-> **New in v1.3.4** · Studio uses less memory in the Windows tray and keeps unsaved edits. This release strengthens emergency stops, exit drift locks and failover handling, and fixes port reuse and rule synchronization issues. [Read the release notes](./CHANGELOG.md) · [Explore all features](https://anchor-ip.cc/en/features/)
+> **New in v1.3.4** · Studio uses less memory in the Windows tray and keeps unsaved edits. The dashboard map now shows complete routes and corrects misplaced cities. Long names, menus and monitor tables fit smaller windows. Emergency stops, drift locks and failover handling are more reliable. [Read the release notes](./CHANGELOG.md) · [Explore all features](https://anchor-ip.cc/en/features/)
 
 ---
 
@@ -43,7 +43,7 @@ Developers running **Claude / Claude Code / ChatGPT / Cursor**, engineers automa
 3. **Sharing your primary residential port with autonomous AI Agents** risks runaway loops burning metered GBs or hitting out-of-scope domains;
 4. **Heavy multi-protocol proxy clients** hijack OS system proxies, DNS, or TUN adapters and clash with your existing network tools.
 
-**AnchorIP Studio** is a **100% clean-room Rust + Tauri 2 desktop workbench** (`8.05 MiB` Windows w/ embedded WebView2 / `10.83 MiB` macOS Apple Silicon) with **zero VPN/circumvention core and zero OS proxy hijacking**. It inspects existing local proxy ports strictly read-only (or connects directly on overseas networks) and turns any static residential proxy into a verified, Fail-Closed, multi-account & AI-Agent-ready workbench.
+**AnchorIP Studio** is a **100% clean-room Rust + Tauri 2 desktop workbench** for Windows and macOS with **zero VPN/circumvention core and zero OS proxy hijacking**. It inspects existing local proxy ports strictly read-only (or connects directly on overseas networks) and turns any static residential proxy into a verified, Fail-Closed, multi-account & AI-Agent-ready workbench.
 
 ---
 
@@ -196,7 +196,7 @@ flowchart LR
 
 | Dimension | Generic Proxy Clients / YAML | Antidetect Browser Only | AnchorIP Studio v1.3 |
 | --- | --- | --- | --- |
-| **Core Engine & Size** | Heavy VPN/TUN cores (80–140 MiB) | Custom Chromium + cloud sync (200+ MiB) | **Pure Rust standard forwarder (8.14 MiB w/ WebView2, zero VPN core)** |
+| **Core Engine & Size** | Heavy VPN/TUN cores (80–140 MiB) | Custom Chromium + cloud sync (200+ MiB) | **Pure Rust standard forwarder (WebView2 bootstrapper, zero VPN core)** |
 | **OS Network Impact** | Hijacks OS proxy, DNS, or TUN drivers | Isolated per profile only; no CLI/IDE | **Strictly read-only detection; zero OS proxy hijack** |
 | **Single-Port Routing** | Fragile YAML overwritten on reload | Not supported outside browser | **`:18100` Smart Router for Cursor, Safari, WSL2 & Docker** |
 | **Exit Drift Protection** | No exact-IP lock; silent IP leaks | Startup geo check only; no live cut | **`<1ms` Fail-Closed Kill-Switch + Panic Hotkey + Standby Swap** |

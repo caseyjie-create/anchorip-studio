@@ -660,7 +660,12 @@ async fn upstream_transition_rejects_old_full_and_sentinel_proofs() {
     let mut report = sample(&line);
     state.commit_probe(&line, &mut report, 0).unwrap();
     let observation = sentinel("192.0.2.1", Some("US"));
-    begin_verifying_locked_lines(&state, &state.config.write(), "upstream change");
+    begin_verifying_locked_lines(
+        &state,
+        &state.config.write(),
+        RecheckCause::UpstreamChanged,
+        "upstream change",
+    );
     assert!(state.commit_probe(&line, &mut report, 0).is_err());
     assert_eq!(commit_sentinel(&state, &line, &observation, 0, true), None);
     assert!(!state.probes.read().contains_key(&line.id));
@@ -676,9 +681,157 @@ async fn upstream_transition_rejects_old_full_and_sentinel_proofs() {
 }
 
 #[tokio::test]
+async fn unrelated_upstream_change_retains_paused_direct_map_labels_but_no_proof() {
+    let (state, mut line) = live_line().await;
+    line.protection_mode = ProtectionMode::ExactIpLock;
+    line.locked_ip = Some("192.0.2.1".into());
+    state.config.write().lines[0] = line.clone();
+    let mut report = sample(&line);
+    report.city = Some("Seattle".into());
+    report.country = Some("United States".into());
+    report.sentinel_checked_at = Some(Utc::now());
+    report.witness_ips.push("192.0.2.1".into());
+    report.fraud_score = Some(9);
+    state.commit_probe(&line, &mut report, 0).unwrap();
+    assert!(has_fresh_preflight(&state, &line));
+    panic_pause_all_lines_inner(&state);
+    let epoch = state.verification_epoch.load(Ordering::SeqCst);
+    {
+        let mut cfg = state.config.write();
+        for (id, mode) in [
+            ("quota", ChainMode::Direct),
+            ("upstream", ChainMode::UpstreamChain),
+            ("jump", ChainMode::JumpChain),
+        ] {
+            let mut other = line.clone();
+            other.id = id.into();
+            other.quota_paused = true;
+            other.chain_mode = mode;
+            let mut cached = report.clone();
+            cached.line_id = other.id.clone();
+            state.probes.write().insert(other.id.clone(), cached);
+            cfg.lines.push(other);
+        }
+        for _ in 0..2 {
+            begin_verifying_locked_lines(&state, &cfg, RecheckCause::UpstreamChanged, "change");
+        }
+    }
+    assert!(state.commit_probe(&line, &mut report, epoch).is_err());
+    assert!(!state.finish_probe(&mut report).await);
+    assert!(!has_fresh_preflight(&state, &line));
+    assert_eq!(
+        state.gateway.gate_state_of(&line.id),
+        Some(LineGateState::PausedManual)
+    );
+    let disk = storage::load_probes();
+    assert_eq!(disk.len(), 2);
+    for id in [line.id.as_str(), "quota"] {
+        let history = &disk[id];
+        assert_eq!(history.probed_at, report.probed_at);
+        assert_eq!(history.country_code, report.country_code);
+        assert_eq!(history.country, report.country);
+        assert_eq!(history.city, report.city);
+        assert!(!history.ok && history.error.is_none());
+        assert!(history.exit_ip.is_none() && history.sentinel_checked_at.is_none());
+        assert!(history.witness_ips.is_empty() && !history.dual_source_match);
+        assert!(history.fraud_score.is_none() && !can_initialize_baseline(history));
+        assert!(!fresh_verified_probe(&line, history));
+        assert!(!is_failed_measurement(history));
+    }
+    line.auto_failover_standby = true;
+    state
+        .gateway
+        .transition_manual_pause_to_verifying(&line.id, "resume".into());
+    assert!(!still_needs_failover(&state, &line));
+    let failure = probe::failed_report(&line, "offline".into(), Utc::now()).0;
+    state.probes.write().insert(line.id.clone(), failure);
+    assert!(still_needs_failover(&state, &line));
+    begin_verifying_locked_lines(&state, &state.config.write(), RecheckCause::Wake, "wake");
+    assert!(state.probes.read().is_empty() && storage::load_probes().is_empty());
+}
+
+#[tokio::test]
+async fn live_route_drift_records_only_current_witnesses_and_blocks_late_proof() {
+    let (state, mut line) = live_line().await;
+    line.protection_mode = ProtectionMode::ExactIpLock;
+    line.locked_ip = Some("192.0.2.1".into());
+    state.config.write().lines[0] = line.clone();
+    storage::save_config(&state.config.read()).unwrap();
+    let mut report = sample(&line);
+    report.probed_at -= chrono::Duration::seconds(1);
+    report.city = Some("Seattle".into());
+    report.fraud_score = Some(9);
+    state.commit_probe(&line, &mut report, 0).unwrap();
+    let mut old = sentinel("192.0.2.1", Some("US"));
+    old.checked_at = report.probed_at;
+    commit_route_drift(&state, &line, 0, "192.0.2.2", None, "drift").unwrap();
+    assert!(state.commit_probe(&line, &mut report, 0).is_err());
+    assert_eq!(commit_sentinel(&state, &line, &old, 0, true), None);
+    assert!(newer_drift(&state, &report));
+    let saved = &storage::load_probes()[&line.id];
+    assert_eq!(saved.exit_ip.as_deref(), Some("192.0.2.2"));
+    assert_eq!(saved.witness_ips, ["192.0.2.2"]);
+    assert_eq!(saved.witness_count, 1);
+    assert!(saved.city.is_none() && saved.country_code.is_none() && saved.fraud_score.is_none());
+    assert!(!saved.ok && !saved.dual_source_match && saved.lock_triggered);
+    assert!(!fresh_verified_probe(&line, saved));
+    for gw in [&state.gateway, &AppState::new().unwrap().gateway] {
+        assert_eq!(
+            gw.gate_state_of(&line.id),
+            Some(LineGateState::PausedByLock)
+        );
+    }
+    commit_route_drift(&state, &line, 0, "192.0.2.1", Some("192.0.2.2"), "split").unwrap();
+    panic_pause_all_lines_inner(&state);
+    assert!(commit_route_drift(&state, &line, 0, "192.0.2.3", None, "late").is_err());
+    let split = &storage::load_probes()[&line.id];
+    assert!(split.rotation_detected && split.lock_triggered);
+    assert_eq!(split.witness_ips, ["192.0.2.1", "192.0.2.2"]);
+    assert_eq!(split.witness_count, 2);
+}
+
+#[tokio::test]
+async fn replacing_a_locked_exit_preserves_the_latch_without_its_old_location() {
+    let (state, mut line) = live_line().await;
+    line.protection_mode = ProtectionMode::ExactIpLock;
+    line.locked_ip = Some("192.0.2.1".into());
+    state.config.write().lines[0] = line.clone();
+    panic_pause_all_lines_inner(&state);
+    let epoch = state.verification_epoch.load(Ordering::SeqCst);
+    for imported in [false, true] {
+        let mut report = sample(&line);
+        report.city = Some("Seattle".into());
+        report.lock_triggered = true;
+        report.lock_message = Some("drift".into());
+        state.commit_probe(&line, &mut report, epoch).unwrap();
+        let mut next = state.config.read().clone();
+        next.lines[0].exit.port += 1;
+        if imported {
+            commit_imported_config(&state, &mut next, Some(&[])).unwrap();
+        } else {
+            upsert_line_inner(&state, next.lines[0].clone(), Some(&line))
+                .await
+                .unwrap();
+        }
+        assert!(commit_route_drift(&state, &line, epoch, "192.0.2.3", None, "late").is_err());
+        let saved = &storage::load_probes()[&line.id];
+        assert!(saved.lock_triggered && !saved.ok);
+        assert_eq!(saved.lock_message.as_deref(), Some("drift"));
+        assert!(saved.exit_ip.is_none() && saved.city.is_none() && saved.country_code.is_none());
+        assert_eq!(
+            state.gateway.gate_state_of(&line.id),
+            Some(LineGateState::PausedByLock)
+        );
+        line = next.lines[0].clone();
+    }
+}
+
+#[tokio::test]
 async fn changed_sentinel_exit_cannot_inherit_location_or_multiple_witnesses() {
     let (state, mut line) = live_line().await;
-    state.commit_probe(&line, &mut sample(&line), 0).unwrap();
+    let mut original = sample(&line);
+    original.city = Some("Seattle".into());
+    state.commit_probe(&line, &mut original, 0).unwrap();
     let observed = sentinel("192.0.2.2", Some("JP"));
     assert_eq!(
         commit_sentinel(&state, &line, &observed, 0, false),
@@ -686,6 +839,7 @@ async fn changed_sentinel_exit_cannot_inherit_location_or_multiple_witnesses() {
     );
     let changed = state.probes.read()[&line.id].clone();
     assert!(!changed.dual_source_match);
+    assert!(changed.city.is_none());
     assert_eq!(changed.country_code.as_deref(), Some("JP"));
     line.protection_mode = ProtectionMode::RegionLock;
     assert!(apply_auto_lock_baseline(&mut line, &changed).is_none());

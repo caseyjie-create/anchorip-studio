@@ -1,4 +1,4 @@
-import type { FixedLineConfig, ProbeReport, UpstreamHealth } from '../types'
+import type { FixedLineConfig, LineRuntimeSnapshot, ProbeReport, UpstreamHealth } from '../types'
 
 export interface GeoPlace {
   nameZh: string
@@ -10,9 +10,12 @@ export interface GeoPlace {
 
 const CITY_PLACES: { keys: string[]; place: GeoPlace }[] = [
   { keys: ['los angeles', '洛杉矶', 'lax', 'la'], place: { nameZh: '洛杉矶', nameEn: 'Los Angeles', countryCode: 'US', lon: -118.24, lat: 34.05 } },
-  { keys: ['san jose', 'san francisco', 'silicon', '圣何塞', '旧金山', 'sjc', 'sfo'], place: { nameZh: '旧金山', nameEn: 'San Francisco', countryCode: 'US', lon: -122.42, lat: 37.77 } },
+  { keys: ['san jose', 'silicon', '圣何塞', 'sjc'], place: { nameZh: '圣何塞', nameEn: 'San Jose', countryCode: 'US', lon: -121.89, lat: 37.34 } },
+  { keys: ['san francisco', '旧金山', 'sfo'], place: { nameZh: '旧金山', nameEn: 'San Francisco', countryCode: 'US', lon: -122.42, lat: 37.77 } },
   { keys: ['seattle', '西雅图', 'sea'], place: { nameZh: '西雅图', nameEn: 'Seattle', countryCode: 'US', lon: -122.33, lat: 47.61 } },
-  { keys: ['new york', 'ashburn', 'newark', '纽约', '阿什本', 'nyc', 'ewr'], place: { nameZh: '纽约', nameEn: 'New York', countryCode: 'US', lon: -74.01, lat: 40.71 } },
+  { keys: ['new york', '纽约', 'nyc'], place: { nameZh: '纽约', nameEn: 'New York', countryCode: 'US', lon: -74.01, lat: 40.71 } },
+  { keys: ['ashburn', '阿什本'], place: { nameZh: '阿什本', nameEn: 'Ashburn', countryCode: 'US', lon: -77.49, lat: 39.04 } },
+  { keys: ['newark', '纽瓦克', 'ewr'], place: { nameZh: '纽瓦克', nameEn: 'Newark', countryCode: 'US', lon: -74.17, lat: 40.74 } },
   { keys: ['dallas', '达拉斯', 'dfw'], place: { nameZh: '达拉斯', nameEn: 'Dallas', countryCode: 'US', lon: -96.80, lat: 32.78 } },
   { keys: ['chicago', '芝加哥', 'ord'], place: { nameZh: '芝加哥', nameEn: 'Chicago', countryCode: 'US', lon: -87.63, lat: 41.88 } },
   { keys: ['miami', '迈阿密', 'mia'], place: { nameZh: '迈阿密', nameEn: 'Miami', countryCode: 'US', lon: -80.19, lat: 25.76 } },
@@ -27,13 +30,16 @@ const CITY_PLACES: { keys: string[]; place: GeoPlace }[] = [
   { keys: ['frankfurt', '法兰克福', '德国', 'fra'], place: { nameZh: '法兰克福', nameEn: 'Frankfurt', countryCode: 'DE', lon: 8.68, lat: 50.11 } },
   { keys: ['amsterdam', '阿姆斯特丹', '荷兰', 'ams'], place: { nameZh: '阿姆斯特丹', nameEn: 'Amsterdam', countryCode: 'NL', lon: 4.90, lat: 52.37 } },
   { keys: ['paris', '巴黎', '法国', 'cdg'], place: { nameZh: '巴黎', nameEn: 'Paris', countryCode: 'FR', lon: 2.35, lat: 48.86 } },
-  { keys: ['toronto', 'vancouver', '多伦多', '温哥华', '加拿大'], place: { nameZh: '温哥华', nameEn: 'Vancouver', countryCode: 'CA', lon: -123.12, lat: 49.28 } },
+  { keys: ['toronto', '多伦多'], place: { nameZh: '多伦多', nameEn: 'Toronto', countryCode: 'CA', lon: -79.38, lat: 43.65 } },
+  { keys: ['vancouver', '温哥华'], place: { nameZh: '温哥华', nameEn: 'Vancouver', countryCode: 'CA', lon: -123.12, lat: 49.28 } },
+  { keys: ['zurich', '苏黎世'], place: { nameZh: '苏黎世', nameEn: 'Zurich', countryCode: 'CH', lon: 8.54, lat: 47.38 } },
   { keys: ['sydney', '悉尼', '澳大利亚', '澳洲'], place: { nameZh: '悉尼', nameEn: 'Sydney', countryCode: 'AU', lon: 151.21, lat: -33.87 } },
   { keys: ['bangkok', '曼谷', '泰国'], place: { nameZh: '曼谷', nameEn: 'Bangkok', countryCode: 'TH', lon: 100.50, lat: 13.76 } },
   { keys: ['kuala lumpur', '吉隆坡', '马来'], place: { nameZh: '吉隆坡', nameEn: 'Kuala Lumpur', countryCode: 'MY', lon: 101.69, lat: 3.14 } },
   { keys: ['jakarta', '雅加达', '印尼'], place: { nameZh: '雅加达', nameEn: 'Jakarta', countryCode: 'ID', lon: 106.85, lat: -6.21 } },
   { keys: ['manila', '马尼拉', '菲律宾'], place: { nameZh: '马尼拉', nameEn: 'Manila', countryCode: 'PH', lon: 120.98, lat: 14.60 } },
-  { keys: ['ho chi minh', 'hanoi', '越南', '胡志明'], place: { nameZh: '胡志明', nameEn: 'Ho Chi Minh', countryCode: 'VN', lon: 106.63, lat: 10.82 } },
+  { keys: ['ho chi minh', '胡志明'], place: { nameZh: '胡志明', nameEn: 'Ho Chi Minh', countryCode: 'VN', lon: 106.63, lat: 10.82 } },
+  { keys: ['hanoi', '河内'], place: { nameZh: '河内', nameEn: 'Hanoi', countryCode: 'VN', lon: 105.85, lat: 21.03 } },
   { keys: ['sao paulo', '圣保罗', '巴西'], place: { nameZh: '圣保罗', nameEn: 'Sao Paulo', countryCode: 'BR', lon: -46.63, lat: -23.55 } },
   { keys: ['mexico', '墨西哥'], place: { nameZh: '墨西哥城', nameEn: 'Mexico City', countryCode: 'MX', lon: -99.13, lat: 19.43 } },
   { keys: ['dubai', '迪拜', '阿联酋'], place: { nameZh: '迪拜', nameEn: 'Dubai', countryCode: 'AE', lon: 55.27, lat: 25.20 } },
@@ -67,34 +73,67 @@ const COUNTRY_FALLBACK: Record<string, GeoPlace> = {
   CN: { nameZh: '本机', nameEn: 'Local', countryCode: 'CN', lon: 116.40, lat: 34.50 },
 }
 
+function normalName(value: string) {
+  return value.trim().normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+}
+
+// Latin aliases are tokens. A suffix such as the "la" in Manila is not a city code.
+function containsName(text: string, name: string) {
+  if (!/^[a-z]/.test(name)) return text.includes(name)
+  for (let i = text.indexOf(name); i >= 0; i = text.indexOf(name, i + 1)) {
+    if (!/[a-z]/.test(text[i - 1] ?? '') && !/[a-z]/.test(text[i + name.length] ?? '')) return true
+  }
+  return false
+}
+
+function findCity(text: string, cc?: string) {
+  if (!text) return undefined
+  let result: GeoPlace | undefined
+  let best = 0
+  for (const { keys, place } of CITY_PLACES) {
+    if (cc && place.countryCode !== cc) continue
+    for (const key of keys) {
+      if (key.length > best && containsName(text, key)) {
+        result = place
+        best = key.length
+      }
+    }
+  }
+  return result
+}
+
 export function inferGeoPlace(
   city?: string | null,
   countryCode?: string | null,
   fallbackText?: string | null,
 ): GeoPlace | undefined {
-  const candidates = [city, fallbackText].filter((s): s is string => Boolean(s && s.trim()))
-  for (const raw of candidates) {
-    const low = raw.toLowerCase()
-    for (const entry of CITY_PLACES) {
-      if (entry.keys.some((k) => low.includes(k))) {
-        return entry.place
-      }
-    }
+  const code = countryCode?.trim().toUpperCase()
+  const cc = code === 'UK' ? 'GB' : code
+  const measured = findCity(normalName(city ?? ''), cc)
+  if (measured) return measured
+  if (cc) return COUNTRY_FALLBACK[cc]
+  if (city?.trim() || !fallbackText) return undefined
+  const text = normalName(fallbackText)
+  return findCity(text) ?? Object.entries(COUNTRY_FALLBACK).find(([key, place]) =>
+    containsName(text, key.toLowerCase()) || (key !== 'CN' && text.includes(place.nameZh)),
+  )?.[1]
+}
+
+// Match local jumps (including IPv4-mapped IPv6) that bypass the upstream gateway.
+function isLocalJump(host: string) {
+  const name = host.trim().toLowerCase().replace(/\.$/, '')
+  if (!name.includes(':')) return /(^|\.)localhost$|^127(?:\.\d{1,3}){3}$|^0\.0\.0\.0$/.test(name)
+  try {
+    const canonical = new URL(`http://[${name.replace(/^\[|\]$/g, '')}]`).hostname
+    return /^\[::(?:1|ffff:(?:7f[0-9a-f]{2}:[0-9a-f]{1,4}|0:0))?\]$/.test(canonical)
+  } catch {
+    return false
   }
-  const cc = countryCode?.trim().toUpperCase()
-  if (cc && COUNTRY_FALLBACK[cc]) {
-    return COUNTRY_FALLBACK[cc]
-  }
-  if (fallbackText) {
-    const low = fallbackText.toLowerCase()
-    if (low.includes('美') || low.includes('us')) return COUNTRY_FALLBACK.US
-    if (low.includes('日') || low.includes('jp')) return COUNTRY_FALLBACK.JP
-    if (low.includes('英') || low.includes('uk') || low.includes('gb')) return COUNTRY_FALLBACK.GB
-    if (low.includes('德') || low.includes('de')) return COUNTRY_FALLBACK.DE
-    if (low.includes('新') || low.includes('sg')) return COUNTRY_FALLBACK.SG
-    if (low.includes('港') || low.includes('hk')) return COUNTRY_FALLBACK.HK
-  }
-  return undefined
+}
+
+export function matchingUpstream(health?: UpstreamHealth | null, snapshot?: LineRuntimeSnapshot) {
+  const slot = snapshot?.activeUpstream?.match(/^(primary|backup):/)?.[1]
+  return slot && health?.activeSlot && slot !== health.activeSlot ? undefined : health
 }
 
 export function resolveRouteGeo(
@@ -102,19 +141,34 @@ export function resolveRouteGeo(
   probe?: ProbeReport,
   upstream?: UpstreamHealth | null,
 ): { from?: GeoPlace; to?: GeoPlace } {
-  const to = inferGeoPlace(
-    probe?.city,
-    probe?.countryCode ?? line.lockedCountryCode ?? line.regionTag,
-    line.name,
-  )
-  let from =
-    line.chainMode === 'direct'
-      ? COUNTRY_FALLBACK.CN
-      : inferGeoPlace(upstream?.city, upstream?.countryCode, upstream?.country) ?? COUNTRY_FALLBACK.HK
-  if (to && from.countryCode === to.countryCode && from.nameEn === to.nameEn) {
-    from = COUNTRY_FALLBACK.CN
-  }
+  // A probe without coordinates must not silently inherit a previous exit from the line name.
+  const to = probe
+    ? inferGeoPlace(probe.city, probe.countryCode)
+    : inferGeoPlace(null, line.lockedCountryCode, [line.regionTag, line.name].join(' '))
+  const bypassesUpstream = line.chainMode === 'jumpChain' && (line.sshJump
+    ? !line.sshJump.viaLocalProxy
+    : !line.jump || isLocalJump(line.jump.host))
+  const from = line.chainMode === 'direct' ? COUNTRY_FALLBACK.CN
+    : bypassesUpstream || !upstream?.reachable ? undefined
+      : inferGeoPlace(upstream.city, upstream.countryCode, upstream.country)
   return { from, to }
+}
+
+export function isRecentProbe(probe?: ProbeReport, now = Date.now()) {
+  if (!probe?.ok) return false
+  const age = now - Date.parse(probe.sentinelCheckedAt ?? probe.probedAt)
+  return age >= 0 && age < 300_000
+}
+
+// Display only. A successful historical probe alone cannot establish a live route.
+export function routeStatus(line: FixedLineConfig, snapshot?: LineRuntimeSnapshot, probe?: ProbeReport) {
+  if (line.manualPaused || line.quotaPaused || probe?.lockTriggered ||
+    snapshot?.gateState === 'pausedByLock' || snapshot?.gateState === 'pausedManual') return 'blocked'
+  if (!line.enabled || !snapshot?.listening || snapshot.gateState === 'stopped') return 'idle'
+  if (probe?.rotationDetected) return 'bad'
+  if (snapshot.gateState === 'verifying' || probe?.ok === false || probe?.grade === '-') return 'warn'
+  if (snapshot.gateState !== 'active' || !probe?.ok) return 'idle'
+  return isRecentProbe(probe) ? 'ok' : 'warn'
 }
 
 export function maskIpDisplay(ip: string | null | undefined, masked: boolean): string {

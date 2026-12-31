@@ -11,29 +11,35 @@ From `v1.3.3` onward, every GitHub Release automatically embeds the matching bil
 
 ### 中文更新说明
 
-本次更新重点降低 Windows 退回托盘后的内存占用，并修复急停、换线和端口复用时的状态问题。手动安装浏览器扩展的用户，请同时更新 [v1.3.4 发布页](https://github.com/caseyjie-create/anchorip-studio/releases/tag/v1.3.4) 中对应的扩展包。
+本次更新降低了 Windows 退回托盘后的内存占用，修复了首页地图的航线裁切、城市误定位和多个页面的文字溢出。手动安装浏览器扩展的用户，请同时更新本页对应的扩展包。
 
+- **退回托盘后保留草稿。** Windows 可以释放未操作的空闲总览窗口，重新打开时恢复窗口位置和大小。编辑过的页面保留未保存输入和隐私打码状态。录制规则或执行操作时暂缓休眠，后台守护和托盘急停继续工作。
+- **首页地图显示完整航线。** 修复窄窗口下纽约等地的终点和标签被截断、马尼拉被识别为洛杉矶的问题，补充苏黎世等城市。相邻标签会避让。无法定位时给出提示，不再画出没有终点的航线。
+- **区分历史定位与已核验出口。** 直连专线暂停时，切换无关的上游不会抹掉上次位置。历史记录仅供参考，不能用于放行。出口漂移后清除旧城市和评分，保留漂移锁。已停止监听或等待复核的专线不再显示绿色动态航线。
+- **窄窗口下仍能看清并操作。** 监控页保留目标地址列，横向滚动时仍能点击断开。设置页的主备地址和端口不再挤在一起。修复了工作空间菜单越界、英文页名被遮挡、手机扫码和站点拨测按钮被裁切。长名称保留端口标识，脱敏图片也会隐藏名称中的地址和端口。
 - **急停后保持暂停。** 保存此前打开的表单、同步配置或热备自动接管，都不会撤销急停。智能分流切换到「严格白名单阻断」时，也会切断未匹配规则的现有连接。
 - **换出口后重新核验。** 首次锁定 IP 或地区需要两个独立来源确认同一出口。暂停期间更换出口后，旧体检结果失效。检测到漂移后，即使下次体检失败或重启应用，专线仍保持锁定。
-- **Windows 退托盘更省内存。** 未操作的空闲总览可以释放窗口，后台守护和托盘急停继续工作。编辑过的页面保留未保存输入和隐私打码状态。录制规则或执行操作时暂缓休眠。
 - **减少重复工作。** 总览只刷新变化的数据，后台优先巡检受保护的专线。规则录制器支持分页，达到 4,096 组记录时自动暂停并保留最后一批，方便先保存再继续。
 - **保护配置和草稿。** 配置读取或凭据解密失败时保留原文件。新建专线后，体检不会再选中同名旧专线。后台刷新也会保留未保存的 MCP 设置。
 - **分流更准确。** 补全网站套件只添加缺失的规则，保留已有绑定和禁用项。临时规则到期后，新请求自动按原有规则匹配。Firefox 容器和命令行工具会复核专线与端口，避免误用已分配给其他专线的旧端口。
 
-> **Windows 单机实测** · 使用 24 条模拟专线，仅本机回环。退托盘 9 秒后开始采样，75 至 79 秒内采集 19 次。应用及其 WebView2 子进程的专用驻留内存平均为 **6.6 MiB**（空闲总览）和 **22.0 MiB**（设置页有未保存输入）。从请求重开到总览可用约需 0.55 秒。实际占用随环境和负载变化，这些均值不代表上限。
+> **Windows 单机实测** · 退回托盘后，应用与 WebView2 子进程合计的专用工作集平均为 **6.48 MiB**（空闲总览）和 **21.59 MiB**（设置页有未保存输入）。测试使用 24 条本机回环模拟专线，关闭外部请求和定时探测。隐藏窗口约 9 秒后开始采样，约 75 秒内采集 19 次。数据不含共享内存，实际占用随负载和环境变化。
 
 ### English Release Notes
 
-This update reduces memory use in the Windows tray and fixes issues with emergency stops, exit changes and port reuse. If you installed a browser extension manually, update it separately using the matching package on the [v1.3.4 release page](https://github.com/caseyjie-create/anchorip-studio/releases/tag/v1.3.4).
+Studio now uses less memory in the Windows tray. This release also fixes clipped routes and incorrect city labels on the dashboard map, along with text overflow across the app. If you installed a browser extension manually, update it using the matching package on this release page.
 
+- **Keep drafts when closing to the tray.** Windows can release an untouched, idle dashboard and restore its size and position when you reopen it. Edited pages retain unsaved input and privacy masking. Recording rules or running a task delays suspension. Background protection and emergency stop remain available.
+- **See the full route on the dashboard map.** New York and other endpoints stay visible in narrow windows. Manila no longer matches Los Angeles, and the map now recognizes Zurich and more cities. Nearby labels adjust to avoid overlap. When an exit cannot be located, Studio explains why the route is missing.
+- **Tell historical locations from verified exits.** Paused direct lines retain their last known location when an unrelated upstream changes. Historical data cannot authorize connections. Exit drift clears the previous city and score while keeping the lock in place. Stopped and unverified lines no longer show animated green routes.
+- **Use controls in smaller windows.** The monitor keeps the destination column readable and the disconnect button visible during horizontal scrolling. Primary and backup addresses and ports fit in Settings. Workspace menus, English page titles, Mobile QR and site checks stay within their panels. Long line names leave room for ports. Redacted images also mask addresses and ports in custom names.
 - **Emergency stops stay in effect.** Saving an older form, syncing settings or triggering automatic failover can no longer undo a stop. Switching Smart Routing to Strict Fail-Closed also cuts off existing connections that matched no rule.
 - **New exits require fresh checks.** Two independent sources must agree on the exit before the first IP or region lock. Changing the exit while paused invalidates earlier checks. A drift lock survives a failed follow-up check or an app restart.
-- **Lower memory use in the Windows tray.** Studio can release an untouched, idle dashboard while background protection and emergency stop remain available. Edited pages retain unsaved input and privacy masking. Recording rules or running a task delays suspension.
 - **Less background work.** The dashboard refreshes only changed data. Protected lines get priority during checks. The rule recorder now paginates results and pauses at 4,096 groups, keeping the final batch so you can save it.
 - **Safer settings and drafts.** Studio preserves the original file if it cannot read the configuration or decrypt credentials. Checks now target the newly created line even if another line has the same name. Background refreshes preserve unsaved MCP settings.
 - **More accurate routing.** Completing a site bundle adds only missing rules and preserves existing assignments and disabled entries. New requests follow the original rules as soon as a temporary override expires. Firefox containers and the CLI verify line and port assignments to avoid using a reassigned port.
 
-> **Windows measurement** · One PC, 24 simulated lines, loopback traffic only. Starting 9 seconds after closing the window to the tray, we took 19 samples over 75–79 seconds. The combined private working set of Studio and its WebView2 child processes averaged **6.6 MiB** with an idle dashboard and **22.0 MiB** with unsaved settings. The dashboard took about 0.55 seconds to reopen. Actual usage can be higher depending on the system and workload.
+> **Windows measurement** · The combined private working set of Studio and its WebView2 child processes averaged **6.48 MiB** with an idle dashboard and **21.59 MiB** with unsaved settings. We used one PC with 24 simulated loopback lines, external requests and periodic probes disabled. We took 19 samples over about 75 seconds, starting 9 seconds after closing to the tray. These figures exclude shared memory. Actual usage varies by system and workload.
 
 ---
 
