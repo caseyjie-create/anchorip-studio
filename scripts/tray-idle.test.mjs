@@ -76,7 +76,12 @@ test('restore cancels delayed suspension and replacement sessions use the latest
   h.emit('tray', 7)
   h.dispose()
   h.emit('tray', 9)
+  assert.equal(h.flags.inTray, undefined)
+  assert.equal(h.timers.size, 0)
   h.tick()
+  h.flags.inTray = 'true'
+  h.emit('restored', 9)
+  assert.equal(h.flags.inTray, 'true')
   assert.deepEqual(h.ipc, [['suspend_hidden_window', { ticket: 5, discardable: true }]])
 })
 

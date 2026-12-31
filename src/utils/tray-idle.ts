@@ -24,6 +24,9 @@ function valid(ticket: number) {
 
 // The native window, not the visibility of a browser tab, authorizes suspension.
 export function installTrayIdle() {
+  // Use the same capture options for registration and removal across DOM runtimes.
+  const capture = { capture: true }
+  const passiveCapture = { ...capture, passive: true }
   let timer: number | undefined
   let latest = 0
   let active = 0
@@ -31,9 +34,9 @@ export function installTrayIdle() {
   function protect() {
     // Sticky for this WebView's lifetime, even after navigating back to the dashboard.
     interacted = true
-    for (const name of interactions) window.removeEventListener(name, protect, true)
+    for (const name of interactions) window.removeEventListener(name, protect, passiveCapture)
   }
-  for (const name of interactions) window.addEventListener(name, protect, { capture: true, passive: true })
+  for (const name of interactions) window.addEventListener(name, protect, passiveCapture)
 
   function cancel() {
     active = 0
@@ -78,12 +81,12 @@ export function installTrayIdle() {
     timer = window.setTimeout(check, 1500)
   }
   // Filter delayed native notifications before React's polling listeners.
-  window.addEventListener('anchorip:tray', onHide, true)
-  window.addEventListener('anchorip:restored', onRestore, true)
+  window.addEventListener('anchorip:tray', onHide, capture)
+  window.addEventListener('anchorip:restored', onRestore, capture)
   return () => {
     cancel()
     protect()
-    window.removeEventListener('anchorip:tray', onHide, true)
-    window.removeEventListener('anchorip:restored', onRestore, true)
+    window.removeEventListener('anchorip:tray', onHide, capture)
+    window.removeEventListener('anchorip:restored', onRestore, capture)
   }
 }
