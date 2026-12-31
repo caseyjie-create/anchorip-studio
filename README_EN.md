@@ -13,7 +13,7 @@
 [![Zero VPN Core](https://img.shields.io/badge/Architecture-Zero%20VPN%20Core%20%7C%20Zero%20SysProxy%20Hijack-0ea5e9)](#security-privacy--license)
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0-64748b)](./LICENSE)
 
-⬇️ **[⚡ Windows x64 Direct Download (v1.3.4)](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.4/AnchorIP-Studio_1.3.4_x64-setup.exe)** · **[🍎 macOS Apple Silicon](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.4/AnchorIP-Studio_1.3.4_aarch64.dmg)** · **[💻 macOS Intel](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.4/AnchorIP-Studio_1.3.4_x64.dmg)** · **[Extensions, release notes and SHA-256](https://github.com/caseyjie-create/anchorip-studio/releases/tag/v1.3.4)**
+⬇️ **[⚡ Windows x64 (v1.3.4 · 8.19 MiB)](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.4/AnchorIP-Studio_1.3.4_x64-setup.exe)** · **[🍎 macOS Apple Silicon (10.98 MiB)](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.4/AnchorIP-Studio_1.3.4_aarch64.dmg)** · **[💻 macOS Intel (11.78 MiB)](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.4/AnchorIP-Studio_1.3.4_x64.dmg)** · **[Extensions, release notes and SHA-256](https://github.com/caseyjie-create/anchorip-studio/releases/tag/v1.3.4)**
 
 🍺 **macOS 1-Line Install (Homebrew)**: `brew install --cask caseyjie-create/tap/anchorip-studio`
 
