@@ -176,6 +176,43 @@ test('MCP server handles initialize, tools/list, list_lines, observe_domain, and
   assert.ok(!upText.includes('SHOULD_NOT_LEAK'))
 })
 
+test('lease_workspace rejects malformed restrictions before making a request', async () => {
+  const requests = []
+  const handle = createStudioMcpHandler({
+    baseUrl: 'http://127.0.0.1:18199',
+    token: 'ast_test_token',
+    fetchImpl: async (_url, init) => {
+      requests.push(JSON.parse(init.body))
+      return { ok: true, status: 200, json: async () => ({}) }
+    },
+  })
+  const lease = (options) => handle({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'lease_workspace', arguments: { workspaceId: 'ws', ...options } },
+  })
+  for (const allowedDomains of ['app.test', null, {}, [false], ['app.test', 2]]) {
+    const { result } = await lease({ allowedDomains })
+    assert.equal(result.isError, true)
+    assert.match(result.content[0].text, /allowedDomains/)
+  }
+  for (const [field, min, max] of [['budgetMb', 10, 50_000], ['ttlMins', 5, 720]]) {
+    for (const value of [null, String(min), min - 1, min + 0.5, max + 1]) {
+      const { result } = await lease({ [field]: value })
+      assert.equal(result.isError, true)
+      assert.match(result.content[0].text, new RegExp(field))
+    }
+  }
+  assert.equal(requests.length, 0)
+  await lease({})
+  await lease({ allowedDomains: [] })
+  await lease({ allowedDomains: ['app.test'] })
+  assert.equal('allowedDomains' in requests[0], false)
+  assert.deepEqual(requests[1].allowedDomains, [])
+  assert.deepEqual(requests[2].allowedDomains, ['app.test'])
+})
+
 test('MCP agent orchestration enforces 403 error propagation when disabled and supports full lease lifecycle', async () => {
   const mockFetch = async (url, init) => {
     if (url.includes('/api/v1/agent/preflight?lineId=us1')) {

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 pub const TRAY_ID: &str = "anchorip-main-tray";
 
@@ -153,13 +153,15 @@ pub fn refresh_tray_if_changed(state: &Arc<AppState>) {
     let Some(app) = state.app_handle.read().clone() else {
         return;
     };
-    let cfg = state.config.read().clone();
     let snaps = state.gateway.snapshots();
-    let fp = compute_tray_fingerprint(&cfg, &snaps);
-    let prev = state.last_tray_fingerprint.load(Ordering::Relaxed);
-    if prev == fp {
-        return;
-    }
+    let (cfg, fp) = {
+        let cfg = state.config.read();
+        let fp = compute_tray_fingerprint(&cfg, &snaps);
+        if state.last_tray_fingerprint.load(Ordering::Relaxed) == fp {
+            return;
+        }
+        (cfg.clone(), fp)
+    };
     if let Some(tray) = app.tray_by_id(TRAY_ID)
         && let Ok(menu) = build_tray_menu(&app, &cfg, &snaps)
         && tray.set_menu(Some(menu)).is_ok()
@@ -225,11 +227,7 @@ pub fn setup_tray(app: &tauri::App, state: Arc<AppState>) -> tauri::Result<()> {
         .on_menu_event(move |app, event| {
             let id = event.id.as_ref();
             if id == "show" {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.unminimize();
-                    let _ = w.show();
-                    let _ = w.set_focus();
-                }
+                crate::tray_idle::show(app);
             } else if id == "probe_all" {
                 let st = Arc::clone(&tray_state);
                 tauri::async_runtime::spawn(async move {
@@ -315,11 +313,8 @@ pub fn setup_tray(app: &tauri::App, state: Arc<AppState>) -> tauri::Result<()> {
                 button_state: MouseButtonState::Up,
                 ..
             } = event
-                && let Some(w) = tray.app_handle().get_webview_window("main")
             {
-                let _ = w.unminimize();
-                let _ = w.show();
-                let _ = w.set_focus();
+                crate::tray_idle::show(tray.app_handle());
             }
         })
         .build(app)?;

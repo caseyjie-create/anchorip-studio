@@ -158,6 +158,27 @@
     return Number.isInteger(n) && n > 0 && n <= 65535 ? n : 0
   }
 
+  const OBSERVE_WINDOW_MS = 5 * 60_000
+
+  function recentRouteHitCount(observation, hostname, lineId, nowMs = Date.now()) {
+    const rule = observation?.tempOverride || (!observation?.bypassedBy && observation?.matchedRule)
+    const host = normalizeRuleTarget(hostname)
+    if (!host || !lineId || rule?.lineId !== lineId) return 0
+    if (rule.expiresAt != null && !(Date.parse(rule.expiresAt) > nowMs)) return 0
+    if (observation.routeHitCount != null) {
+      const count = observation.routeHitCount
+      return normalizeRuleTarget(observation.domain) === host && Number.isSafeInteger(count) && count > 0 ? count : 0
+    }
+    // Older desktop versions only return a sample, including failed and unrelated connections.
+    if (!Array.isArray(observation.connections)) return 0
+    return observation.connections.filter((c) => {
+      if (!c || c.lineId !== lineId || c.error || /blocked$/.test(c.inboundProtocol)) return false
+      if (!(c.bytesUp > 0 || c.bytesDown > 0) || normalizeRuleTarget(c.targetHost) !== host) return false
+      const started = Date.parse(c.startedAt)
+      return started >= nowMs - OBSERVE_WINDOW_MS && started <= nowMs
+    }).length
+  }
+
   function hashPacScript(script) {
     // Deterministic dual 32-bit FNV-1a hex digest (16 hex chars)
     let h1 = 0x811c9dc5
@@ -228,17 +249,17 @@
     // 1. Temporary 15-min overrides sit ABOVE bypass & permanent PAC rules
     for (const tr of tempRoutes) {
       if (!tr?.pattern || !tr?.lineId) continue
-      if (tr.expiresAt) {
-        const exp = Date.parse(tr.expiresAt)
-        if (Number.isFinite(exp) && exp <= nowMs) continue
-      }
+      const expires = tr.expiresAt == null ? null : Date.parse(tr.expiresAt)
+      if (expires !== null && !(expires > nowMs)) continue
       const target = normalizeRuleTarget(tr.pattern)
       if (!target) continue
       const cond = pacConditionForRule(target)
       if (!cond) continue
       const matchedLine = findBoundLine(tr.lineId)
       const targetPort = matchedLine ? validLocalPort(matchedLine.localPort) || 9 : 9
-      rulesJs.push(`  if (${cond}) return 'PROXY 127.0.0.1:${targetPort}'; // temp override`)
+      // A cached PAC must expire the override even when the local API is offline.
+      const test = expires === null ? cond : `Date.now() < ${expires} && (${cond})`
+      rulesJs.push(`  if (${test}) return 'PROXY 127.0.0.1:${targetPort}'; // temp override`)
     }
 
     // 2. Direct bypass domains (heavy updates + user bypass)
@@ -312,6 +333,8 @@
 
   const api = {
     DEFAULT_HEAVY_BYPASS_DOMAINS,
+    OBSERVE_WINDOW_MS,
+    recentRouteHitCount,
     normalizeRuleTarget,
     pacConditionForRule,
     buildLocalPacFromStatus,

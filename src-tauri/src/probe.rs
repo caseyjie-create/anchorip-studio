@@ -164,10 +164,8 @@ pub(crate) fn can_release_verifying_gate(
     }
 }
 
-/// Probes a line end-to-end through its own dedicated local gateway port (`127.0.0.1:<local_port>`),
-/// cross-validates exit IP with 2 independent sources, enriches 5-point residential purity via
-/// AnchorIP's 24h cached intel endpoint (zero user IP logging), and enforces Exact IP / Region Lock
-/// with instant Fail-Closed Kill-Switch on drift.
+/// Computes live exit evidence and the policy decision without mutating the gateway.
+/// The caller must commit the result against the current route before changing its gate.
 pub async fn probe_line_and_enforce(
     line: &FixedLineConfig,
     gateway: &GatewayManager,
@@ -408,7 +406,7 @@ pub async fn probe_line_and_enforce(
         degraded_risk_signals,
     );
 
-    // Evaluate Exact IP Lock / Region Lock and fire instant Fail-Closed Kill-Switch
+    // Evaluate Exact IP Lock / Region Lock before the caller commits against the current route.
     let mut lock_triggered = false;
     let mut lock_message: Option<String> = None;
     let mut event: Option<GuardEvent> = None;
@@ -439,7 +437,6 @@ pub async fn probe_line_and_enforce(
                                 expected_ip, bad_ip
                             )
                         };
-                        gateway.pause_line(&line.id, LineGateState::PausedByLock, msg.clone());
                         lock_triggered = true;
                         lock_message = Some(msg.clone());
                         if !was_paused_by_lock {
@@ -463,7 +460,6 @@ pub async fn probe_line_and_enforce(
                         "精确 IP 锁定拒绝放行：首次体检多源/双建连吐出多个不同出口（{}），属于动态轮换代理，已自动熔断拦截",
                         witness_ips.join(" / ")
                     );
-                    gateway.pause_line(&line.id, LineGateState::PausedByLock, msg.clone());
                     lock_triggered = true;
                     lock_message = Some(msg.clone());
                     if !was_paused_by_lock {
@@ -490,7 +486,6 @@ pub async fn probe_line_and_enforce(
                                 "地区锁定触发熔断：锁定地区 {}，实测变为 {} ({})",
                                 expected_cc, actual_cc, primary_ip
                             );
-                            gateway.pause_line(&line.id, LineGateState::PausedByLock, msg.clone());
                             lock_triggered = true;
                             lock_message = Some(msg.clone());
                             if !was_paused_by_lock {
@@ -544,39 +539,7 @@ pub async fn probe_line_and_enforce(
                 }
             }
         }
-        // FAIL-CLOSED LATCH: If this line had previously tripped `PausedByLock`, keep it latched
-        // even if a flapping upstream proxy briefly bounced back to the baseline IP; only explicit
-        // user confirmation (`confirm_exit_swap_and_resume`) may unlatch a tripped drift lock.
-        if was_paused_by_lock && !lock_triggered {
-            let latch_msg = format!(
-                "该专线曾触发防漂移熔断（当前隔离实测出口 {}），保持物理拦截直至人工确认恢复",
-                primary_ip
-            );
-            gateway.pause_line(&line.id, LineGateState::PausedByLock, latch_msg.clone());
-            lock_triggered = true;
-            lock_message = Some(latch_msg);
-        } else if !lock_triggered
-            && !was_paused_by_lock
-            && can_release_verifying_gate(
-                line,
-                Some(primary_ip.as_str()),
-                country_code.as_deref(),
-                rotation_detected,
-                lock_triggered,
-                true,
-            )
-        {
-            // Release zero-vacuum Verifying preflight gate ONLY after positive policy verification passes.
-            gateway.complete_verifying_line(&line.id);
-        } else if !lock_triggered
-            && !was_paused_by_lock
-            && gateway.gate_state_of(&line.id) == Some(LineGateState::Verifying)
-        {
-            gateway.begin_verifying_line(
-                &line.id,
-                "地区锁定复核待确认：探测源暂未返回归属国家代码，保持零真空拦截等待复测".to_owned(),
-            );
-        }
+        // The caller applies the live latch when committing, including for failed reports.
     }
 
     let report = ProbeReport {
@@ -709,7 +672,7 @@ pub async fn enrich_report_with_secondary_intel(
     }
 }
 
-fn failed_report(
+pub(crate) fn failed_report(
     line: &FixedLineConfig,
     error: String,
     probed_at: chrono::DateTime<Utc>,
@@ -1068,7 +1031,6 @@ pub async fn sentinel_check_line(
                     "30s 哨兵触发防漂移熔断：锁定基准 {}，实测变为 {}",
                     expected_ip, exit_ip
                 );
-                gateway.pause_line(&line.id, LineGateState::PausedByLock, msg.clone());
                 drifted = true;
                 lock_triggered = true;
                 lock_message = Some(msg.clone());
@@ -1095,7 +1057,6 @@ pub async fn sentinel_check_line(
                     "30s 哨兵触发地区锁定熔断：锁定地区 {}，实测变为 {} ({})",
                     expected_cc, actual_cc, exit_ip
                 );
-                gateway.pause_line(&line.id, LineGateState::PausedByLock, msg.clone());
                 drifted = true;
                 lock_triggered = true;
                 lock_message = Some(msg.clone());
@@ -1138,20 +1099,6 @@ pub async fn sentinel_check_line(
                 });
             }
         }
-    }
-
-    if !lock_triggered
-        && !was_paused_by_lock
-        && can_release_verifying_gate(
-            line,
-            Some(exit_ip.as_str()),
-            country_code.as_deref(),
-            false,
-            lock_triggered,
-            false,
-        )
-    {
-        gateway.complete_verifying_line(&line.id);
     }
 
     SentinelOutcome {

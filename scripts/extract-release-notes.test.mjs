@@ -59,6 +59,8 @@ test('buildReleaseNotesMarkdown appends quick install, SHA-256 table, and compar
   })
   assert.match(md, /# AnchorIP Studio v1\.3\.3/)
   assert.match(md, /brew install --cask caseyjie-create\/tap\/anchorip-studio/)
+  assert.ok(md.includes('/releases/download/v1.3.3/AnchorIP-Studio_1.3.3_x64-setup.exe'))
+  assert.ok(!md.includes('dl.anchor-ip.cc/releases/'))
   assert.match(md, new RegExp(`\\| \`AnchorIP-Studio_1\\.3\\.3_x64-setup\\.exe\` \\| \`${digest}\` \\|`))
   assert.match(md, /compare\/v1\.3\.2\.\.\.v1\.3\.3/)
   fs.rmSync(tmp, { recursive: true, force: true })

@@ -18,9 +18,9 @@ import {
 function readCliVersion() {
   try {
     const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-    return String(pkg.version || '1.3.3')
+    return String(pkg.version || '1.3.4')
   } catch {
-    return '1.3.3'
+    return '1.3.4'
   }
 }
 
@@ -49,11 +49,12 @@ function parseLineOption(args) {
   let noNodeProxy = false
   const rest = []
   for (let i = 0; i < args.length; i += 1) {
-    if (args[i] === '--line' && i + 1 < args.length) {
-      lineOpt = args[i + 1]
-      i += 1
-    } else if (args[i].startsWith('--line=')) {
-      lineOpt = args[i].slice('--line='.length)
+    if (args[i] === '--line' || args[i].startsWith('--line=')) {
+      lineOpt = (args[i] === '--line' ? args[++i] : args[i].slice('--line='.length))?.trim()
+      const port = /^:?\d+$/.test(lineOpt) ? Number(lineOpt.replace(/^:/, '')) : null
+      if (!lineOpt || lineOpt.startsWith('--') || (port !== null && (port < 1 || port > 65535))) {
+        throw Object.assign(new Error('--line 需要有效的专线名称或端口'), { exitCode: 2 })
+      }
     } else if (args[i] === '--no-node-proxy') {
       noNodeProxy = true
     } else if (args[i] === '--') {

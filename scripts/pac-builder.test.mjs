@@ -14,10 +14,11 @@ const builderGlobal = {}
 vm.runInNewContext(pacBuilderSrc, { globalThis: builderGlobal })
 const pacBuilder = builderGlobal.AnchorPacBuilder
 
-function evaluatePac(pacScript, url, host) {
+function evaluatePac(pacScript, url, host, nowMs = Date.now()) {
   const ipToInt = (ip) =>
     ip.split('.').reduce((acc, octet) => ((acc << 8) | Number(octet)) >>> 0, 0)
   const sandbox = {
+    Date: { now: () => nowMs },
     dnsDomainIs(h, suffix) {
       return h.endsWith(suffix)
     },
@@ -68,7 +69,8 @@ test('buildLocalPacFromStatus enforces tempRoutes > bypass > pacRules > ipwho.is
   assert.match(pacHash, /^[0-9a-f]{16}$/)
 
   // Active temp route overrides bypass domain
-  assert.equal(evaluatePac(pacScript, 'https://cdn.example.com/a.js', 'cdn.example.com'), 'PROXY 127.0.0.1:18102')
+  assert.equal(evaluatePac(pacScript, 'https://cdn.example.com/a.js', 'cdn.example.com', now), 'PROXY 127.0.0.1:18102')
+  assert.equal(evaluatePac(pacScript, 'https://cdn.example.com/a.js', 'cdn.example.com', now + 900_000), 'DIRECT')
   // Expired temp route does NOT override permanent PAC rule
   assert.equal(evaluatePac(pacScript, 'https://claude.ai/new', 'claude.ai'), 'PROXY 127.0.0.1:18101')
   assert.equal(evaluatePac(pacScript, 'https://api.claude.ai/v1', 'api.claude.ai'), 'PROXY 127.0.0.1:18101')
@@ -84,6 +86,19 @@ test('buildLocalPacFromStatus enforces tempRoutes > bypass > pacRules > ipwho.is
   assert.equal(evaluatePac(pacScript, 'https://ipwho.is/', 'ipwho.is'), 'PROXY 127.0.0.1:18101')
   // Unmatched site falls back to DIRECT
   assert.equal(evaluatePac(pacScript, 'https://example.org/', 'example.org'), 'DIRECT')
+})
+
+test('installed PAC stops overriding both an exact host and its subdomains at expiry, without a refresh', () => {
+  const expiry = Date.parse('2030-01-01T12:00:00Z')
+  const { pacScript } = pacBuilder.buildLocalPacFromStatus({
+    lines: [{ id: 'A', localPort: 18101 }, { id: 'B', localPort: 18102 }],
+    pacRules: [{ domain: 'example.com', lineId: 'A', enabled: true }],
+    tempRoutes: [{ pattern: 'example.com', lineId: 'B', expiresAt: new Date(expiry).toISOString() }],
+  }, expiry - 10_000)
+  for (const host of ['example.com', 'docs.example.com']) {
+    assert.equal(evaluatePac(pacScript, 'https://' + host, host, expiry - 1), 'PROXY 127.0.0.1:18102')
+    assert.equal(evaluatePac(pacScript, 'https://' + host, host, expiry), 'PROXY 127.0.0.1:18101')
+  }
 })
 
 test('buildLocalPacFromStatus preserves Fail-Closed :9 when bound line is missing or standby', () => {
@@ -153,4 +168,245 @@ test('buildLocalPacFromStatus handles IPv6 brackets, ::ffff unwrapping, undersco
   assert.equal(evaluatePac(pacScript, 'https://_service.example.com/', '_service.example.com'), 'PROXY 127.0.0.1:18104')
   // ipwho.is witness must skip `verifying` line and select `active` line
   assert.equal(evaluatePac(pacScript, 'https://ipwho.is/', 'ipwho.is'), 'PROXY 127.0.0.1:18104')
+})
+
+function runScript(path, context) {
+  const source = fs.readFileSync(new URL('../packages/' + path, import.meta.url), 'utf8')
+  return vm.runInContext(source, context, { filename: path })
+}
+
+const response = (data) => ({ ok: true, json: async () => data })
+const line = (id, localPort) => ({ id, localPort, name: id, enabled: true })
+const snapshot = (lineId, localPort) => ({ lineId, localPort, gateState: 'active', listening: true })
+
+test('Firefox verifies container identity before using any stored port and invalidates stale replies', async () => {
+  let proxyFor, onChange, reload, completeStartup
+  let now = Date.now()
+  const saved = {
+    studioToken: 'mock',
+    containerMap: { work: { lineId: 'A', localPort: 18101 } },
+  }
+  const browser = {
+    storage: {
+      local: { get: async () => saved },
+      onChanged: { addListener: (fn) => { onChange = fn } },
+    },
+    proxy: { onRequest: { addListener: (fn) => { proxyFor = fn } } },
+    runtime: { onMessage: { addListener: (fn) => { reload = () => fn({ type: 'FETCH_STUDIO_LINES' }) } } },
+  }
+  const context = vm.createContext({
+    browser, URL, AbortSignal, setInterval() {}, Date: { now: () => now },
+    fetch: () => new Promise((resolve) => { completeStartup = resolve }),
+  })
+  runScript('firefox-extension/background.js', context)
+  const routing = (cookieStoreId = 'work') => proxyFor({ cookieStoreId, url: 'https://example.org' })
+  await new Promise(setImmediate)
+  assert.equal((await routing()).port, 9)
+  assert.equal((await routing('unbound')).type, 'direct')
+
+  const moved = {
+    lines: [line('B', 18101), line('A', 18102)],
+    snapshots: [snapshot('B', 18101), snapshot('A', 18102)],
+  }
+  context.fetch = async () => response(moved)
+  assert.equal((await reload()).containerMap.work.localPort, 18102)
+  assert.equal((await routing()).port, 18102)
+  completeStartup(response({ lines: [line('A', 18101)], snapshots: [snapshot('A', 18101)] }))
+  await new Promise(setImmediate)
+  assert.equal((await routing()).port, 18102)
+
+  now += 120_000
+  assert.equal((await routing()).port, 9)
+  await reload()
+  assert.equal((await routing()).port, 18102)
+
+  for (const failed of [
+    async () => ({ ok: false, status: 401 }),
+    async () => { throw new Error('offline') },
+    async () => {
+      now += 120_000
+      return response(moved)
+    },
+    async () => response({ lines: [line('B', 18101)], snapshots: [snapshot('B', 18101)] }),
+    async () => response({ ...moved, snapshots: [snapshot('A', 18101)] }),
+    async () => response({ ...moved, snapshots: [{ ...snapshot('A', 18102), gateState: 'pausedManual' }] }),
+  ]) {
+    context.fetch = failed
+    await reload()
+    assert.equal((await routing()).port, 9)
+    context.fetch = async () => response(moved)
+    await reload()
+    assert.equal((await routing()).port, 18102)
+  }
+  onChange({ studioToken: { newValue: '' } }, 'local')
+  assert.equal((await routing()).port, 9)
+  browser.storage.local.get = async () => { throw new Error('storage unavailable') }
+  await reload()
+  assert.equal((await routing()).port, 9)
+})
+
+const mail = { id: 'mail', lineId: 'A', domain: 'mail.google.com', enabled: true }
+const drive = { id: 'drive', lineId: 'B', domain: 'drive.google.com', enabled: true }
+const live = {
+  lineId: 'A', lineName: 'A', targetHost: mail.domain, inboundProtocol: 'https-connect',
+  bytesDown: 400, startedAt: new Date().toISOString(),
+}
+const unverified = [
+  { ...live, lineId: 'B' },
+  { ...live, targetHost: 'sub.' + mail.domain },
+  { ...live, error: 'cancelled' },
+  { ...live, inboundProtocol: 'guard-blocked' },
+  { ...live, bytesDown: 0 },
+  { ...live, startedAt: new Date(Date.now() - 301_000).toISOString() },
+]
+
+test('Chrome discards a delayed PAC reply after a newer sync, user pause or re-pairing', async () => {
+  const stored = { studioToken: 'mock', pacEnabled: true }
+  const applied = []
+  const context = vm.createContext({})
+  runScript('browser-extension/pac-builder.js', context)
+  runScript('browser-extension/background.js', context)
+  context.chrome = {
+    storage: { local: { get: async () => ({ ...stored }), set: async patch => Object.assign(stored, patch) } },
+    tabs: { query: async () => [] },
+    runtime: {},
+    proxy: { settings: {
+      get: (_, done) => done({ levelOfControl: 'controlled_by_this_extension' }),
+      set: ({ value }, done) => { applied.push(value.pacScript.data); done() },
+    } },
+  }
+  const status = port => ({ lines: [line('A', port)], snapshots: [snapshot('A', port)], pacRules: [mail] })
+  const delayed = async (interrupt) => {
+    let complete
+    const started = new Promise(resolve => {
+      context.fetch = () => new Promise(finish => { complete = finish; resolve() })
+    })
+    const pending = context.syncWithStudio()
+    await started
+    await interrupt()
+    complete(response(status(18101)))
+    await pending
+  }
+  await delayed(async () => {
+    context.fetch = async () => response(status(18102))
+    await context.syncWithStudio()
+  })
+  assert.equal(stored.lastStatus.lines[0].localPort, 18102)
+  await delayed(() => { stored.pacEnabled = false })
+  stored.pacEnabled = true
+  await delayed(() => { stored.studioToken = 'different' })
+  assert.equal(applied.length, 1)
+  assert.match(applied[0], /127\.0\.0\.1:18102/)
+  assert.equal(stored.lastStatus.lines[0].localPort, 18102)
+})
+
+test('Chrome badge counts recent successful traffic only for the exact hostname and active line', async () => {
+  let observation = { matchedRule: mail, connections: unverified }
+  const context = vm.createContext({ fetch: async () => response(observation) })
+  runScript('browser-extension/pac-builder.js', context)
+  runScript('browser-extension/background.js', context)
+  const hits = (lineId) => context.fetchRecentGatewayHits(mail.domain, lineId, 18199, 'mock')
+  assert.equal(await hits('A'), 0)
+  observation = {
+    tempOverride: { pattern: mail.domain, lineId: 'B' },
+    connections: [live, { ...live, lineId: 'B' }],
+  }
+  assert.equal(await hits('B'), 1)
+  const status = {
+    lines: [line('A', 18101)], snapshots: [snapshot('A', 18101)], pacRules: [mail],
+    probes: { A: { ok: true, probedAt: new Date().toISOString() } },
+  }
+  const badge = (observed) => context.computeTabBadge(mail.domain, status, true, { ownedByUs: true }, observed)
+  assert.equal(badge('B').color, '#2563eb')
+  assert.equal(badge('A').color, '#059669')
+})
+
+test('Chrome requests compact route totals and checks the returned host, line and rule', async () => {
+  const summary = { domain: mail.domain, matchedRule: mail, routeHitCount: 19 }
+  let query
+  const context = vm.createContext({ fetch: async (url) => {
+    query = new URL(url).searchParams
+    return response(summary)
+  } })
+  runScript('browser-extension/pac-builder.js', context)
+  runScript('browser-extension/background.js', context)
+  assert.equal(await context.fetchRecentGatewayHits(mail.domain, 'A', 18199, 'mock'), 19)
+  assert.equal(query.get('routeHits'), '1')
+  for (const override of [
+    { domain: drive.domain }, { matchedRule: drive }, { bypassedBy: mail.domain },
+    { tempOverride: { lineId: 'A', expiresAt: new Date(0).toISOString() } },
+    { routeHitCount: '1' },
+  ]) {
+    assert.equal(pacBuilder.recentRouteHitCount({ ...summary, ...override }, mail.domain, 'A'), 0)
+  }
+})
+
+test('Chrome popup unbinds just the observed rule, keeping other lines and temporary routes separate', async () => {
+  const elements = new Map()
+  function element(id) {
+    if (!elements.has(id)) elements.set(id, {
+      dataset: {}, classList: { add() {}, remove() {} }, appendChild() {},
+      addEventListener(key, fn) { this[key] = fn },
+    })
+    return elements.get(id)
+  }
+  const chrome = {
+    storage: { local: { get: async () => ({ studioToken: 'mock', sniffEnabled: false }), set: async () => {} } },
+    tabs: { query: async () => [{ id: 1, url: 'https://' + mail.domain }] },
+    runtime: { sendMessage() {} },
+  }
+  const status = {
+    lines: [line('A', 18101), line('B', 18102)],
+    snapshots: [snapshot('A', 18101), snapshot('B', 18102)],
+    pacRules: [mail, drive],
+  }
+  let observation = { matchedRule: mail, connections: unverified }
+  const deletions = []
+  const context = vm.createContext({
+    URL, URLSearchParams, chrome, document: { getElementById: element, createElement: () => ({}) },
+    fetch: async (url, options) => {
+      const request = new URL(url)
+      if (options.method === 'DELETE') deletions.push(request)
+      if (request.pathname.endsWith('/observe')) {
+        assert.equal(request.searchParams.get('routeHits'), '1')
+        return response(observation)
+      }
+      return response(status)
+    },
+  })
+  runScript('browser-extension/pac-builder.js', context)
+  await runScript('browser-extension/popup.js', context)
+  assert.equal(element('unbind-btn').disabled, false)
+  assert.doesNotMatch(element('cur-observe').textContent, /通过/)
+  observation = { matchedRule: mail, domain: mail.domain, routeHitCount: 21, ruleAttribution: { lineName: 'A' } }
+  await context.refreshAll()
+  assert.match(element('cur-observe').textContent, /21 条连接通过 A/)
+  await element('unbind-btn').click()
+  assert.equal(deletions.length, 1)
+  assert.equal(deletions[0].pathname, '/api/v1/pac-rules')
+  assert.deepEqual(Object.fromEntries(deletions[0].searchParams), {
+    ruleId: 'mail', lineId: 'A', domain: mail.domain,
+  })
+  observation = { tempOverride: { pattern: mail.domain, lineId: 'A' }, connections: [live] }
+  await context.refreshAll()
+  assert.match(element('cur-observe').textContent, /通过 A/)
+  assert.equal(element('unbind-btn').disabled, true)
+  await element('unbind-btn').click()
+  assert.equal(deletions.length, 1)
+  await element('temp-clear-btn').click()
+  assert.equal(deletions[1].pathname, '/api/v1/temp-route')
+
+  observation = { matchedRule: mail, connections: [] }
+  await context.refreshAll()
+  const request = context.fetch
+  context.fetch = async (url, options) => {
+    if (options.method !== 'DELETE') return request(url, options)
+    deletions.push(new URL(url))
+    observation = { connections: [] }
+    return { ok: false, status: 409, json: async () => ({ error: 'rule changed' }) }
+  }
+  await element('unbind-btn').click()
+  assert.equal(deletions.length, 3)
+  assert.equal(element('unbind-btn').disabled, true)
+  assert.match(element('msg').textContent, /规则已变更/)
 })

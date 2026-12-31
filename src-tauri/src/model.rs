@@ -323,7 +323,7 @@ fn default_scene_close_action() -> String {
     "pause_non_bg".to_owned()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceConfig {
     pub id: String,
@@ -543,7 +543,8 @@ pub struct StudioConfig {
     pub app_routes: Vec<AppRouteBinding>,
     #[serde(default = "default_local_api_port")]
     pub local_api_port: u16,
-    #[serde(default = "default_api_token")]
+    // A missing field must follow the same persisted migration as an empty token.
+    #[serde(default)]
     pub api_token: String,
 }
 

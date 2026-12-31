@@ -99,6 +99,7 @@ import {
   SITE_ROUTING_PRESETS,
 } from './data/routing-presets'
 import { maskFreeTextIpsAndPorts, maskIpDisplay } from './data/geo-places'
+import { meetsLineProtection } from './utils/line-verification'
 import type {
   AlertSettings,
   AppRouteBinding,
@@ -118,7 +119,7 @@ import type {
 
 type NavTab = 'dashboard' | 'monitor' | 'workspaces' | 'pool' | 'providers' | 'settings'
 
-const FALLBACK_APP_VERSION = '1.3.3'
+const FALLBACK_APP_VERSION = '1.3.4'
 const UPDATE_SKIP_STORAGE_KEY = 'anchorip_skipped_release_ver'
 const UPDATE_SNOOZE_STORAGE_KEY = 'anchorip_snoozed_release_until'
 
@@ -167,6 +168,10 @@ export function App() {
   const [catalog, setCatalog] = useState<ProviderCatalog | null>(() => getInitialPreviewCatalog())
   const [localPresets, setLocalPresets] = useState<LocalRoutingPresetsResponse | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
+  useEffect(() => {
+    document.documentElement.dataset.appBusy = String(busy !== null)
+    return () => { delete document.documentElement.dataset.appBusy }
+  }, [busy])
   const [toast, setToast] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null)
   const [pendingAssocRisk, setPendingAssocRisk] = useState<{
     ws: WorkspaceConfig
@@ -177,6 +182,12 @@ export function App() {
   const privacyMaskedRef = useRef(privacyMasked)
   const reloadSeqRef = useRef(0)
   const pollInFlightRef = useRef(false)
+  const dashboardRef = useRef<DashboardState | null>(null)
+  const tabRef = useRef(tab)
+  const lastSampleAt = useRef(0)
+  const needsZeroRate = useRef(false)
+  const [trafficSample, setTrafficSample] = useState<{ elapsedMs: number }>()
+  useEffect(() => { tabRef.current = tab }, [tab])
   useEffect(() => {
     privacyMaskedRef.current = privacyMasked
   }, [privacyMasked])
@@ -189,13 +200,56 @@ export function App() {
     }, 4000)
   }, [])
 
+  const patchDashboard = useCallback((changes: Partial<DashboardState>) => {
+    const previous = dashboardRef.current
+    if (!previous) return
+    // A local event can arrive after the backend took its snapshot.
+    reloadSeqRef.current += 1
+    pollInFlightRef.current = false
+    dashboardRef.current = { ...previous, ...changes }
+    setState(dashboardRef.current)
+  }, [])
+
   const reload = useCallback(async () => {
     const seq = ++reloadSeqRef.current
     pollInFlightRef.current = true
     try {
-      const next = await getDashboardState()
+      const previous = dashboardRef.current
+      const next = await getDashboardState(previous)
       if (seq === reloadSeqRef.current) {
-        setState(next)
+        dashboardRef.current = next
+        const now = Date.now()
+        const elapsedMs = lastSampleAt.current ? now - lastSampleAt.current : 0
+        lastSampleAt.current = now
+        const reset = elapsedMs <= 0 || elapsedMs > 15_000
+        const changed = next.snapshots !== previous?.snapshots
+        const monitoring = tabRef.current === 'monitor'
+        const active = monitoring && next.snapshots.some((s) => s.activeConnections > 0)
+        if (reset || changed || needsZeroRate.current || active) {
+          // Retain the actual poll interval after skipped idle renders, then emit
+          // one final zero-rate sample when a transfer stops.
+          needsZeroRate.current = changed && !reset
+          if (monitoring || tabRef.current === 'dashboard') {
+            setTrafficSample({ elapsedMs: reset ? 0 : elapsedMs })
+          }
+        }
+        if (next !== previous) {
+          setState(next)
+        } else if (reset || Math.floor(now / 60_000) !== Math.floor((now - elapsedMs) / 60_000) ||
+          (tabRef.current === 'dashboard' && Object.values(next.probes).some((p) => {
+            if (!p.ok || p.rotationDetected) return false
+            const age = now - Date.parse(p.sentinelCheckedAt || p.probedAt)
+            if (!Number.isFinite(age) || age < 0) return false
+            // DashboardView measures age from the probe, including the first
+            // second outside its <=120s fresh and <=300s normal ranges.
+            const before = age - elapsedMs
+            const unit = age < 3_600_000 ? 60_000 : 3_600_000
+            return before < 60_000 || Math.floor(age / unit) !== Math.floor(before / unit) ||
+              (before < 121_000 && age >= 121_000) || (before < 301_000 && age >= 301_000)
+          }))) {
+          // Keep wall-clock labels fresh without rebuilding the connection tables.
+          setState({ ...next })
+        }
       }
     } catch (err) {
       if (seq === reloadSeqRef.current) {
@@ -231,7 +285,9 @@ export function App() {
   }, [])
 
   useEffect(() => {
-    void reload()
+    // The tray listener runs before React mounts and filters stale native tickets.
+    let inTray = document.documentElement.dataset.inTray === 'true'
+    if (!inTray && document.visibilityState !== 'hidden') void reload()
     void reloadCatalog(false)
     void reloadLocalPresets()
     let disposed = false
@@ -251,32 +307,58 @@ export function App() {
       else unlistenPresets = fn
     })
     void subscribeStarPromptReady((starStatus) => {
-      if (!disposed) setState((prev) => (prev ? { ...prev, starPrompt: starStatus } : prev))
+      if (!disposed) patchDashboard({ starPrompt: starStatus })
     }).then((fn) => {
       if (disposed) fn()
       else unlistenStar = fn
     })
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') {
-        void reload()
-        void reloadCatalog(false)
-        void reloadLocalPresets()
-      }
+    let lastResume = -Infinity
+    const suspend = () => {
+      lastResume = -Infinity
+      lastSampleAt.current = 0
+      reloadSeqRef.current += 1
+      pollInFlightRef.current = false
     }
+    const onTray = () => {
+      inTray = true
+      suspend()
+    }
+    const resume = () => {
+      const now = Date.now()
+      if (now >= lastResume && now - lastResume < 500) return
+      lastResume = now
+      lastSampleAt.current = 0
+      void reload()
+      void reloadCatalog(false)
+      void reloadLocalPresets()
+    }
+    const onRestored = () => {
+      inTray = false
+      resume()
+    }
+    const onVisible = () => {
+      if (document.visibilityState === 'hidden') suspend()
+      else if (!inTray) resume()
+    }
+    window.addEventListener('anchorip:tray', onTray)
+    window.addEventListener('anchorip:restored', onRestored)
     document.addEventListener('visibilitychange', onVisible)
     const timer = window.setInterval(() => {
-      if (document.visibilityState === 'hidden' || pollInFlightRef.current) return
+      if (inTray || document.visibilityState === 'hidden' || pollInFlightRef.current) return
       void reload()
     }, 3000)
     return () => {
       disposed = true
+      suspend()
+      window.removeEventListener('anchorip:tray', onTray)
+      window.removeEventListener('anchorip:restored', onRestored)
       window.clearInterval(timer)
       document.removeEventListener('visibilitychange', onVisible)
       unlisten?.()
       unlistenPresets?.()
       unlistenStar?.()
     }
-  }, [reload, reloadCatalog, reloadLocalPresets])
+  }, [reload, reloadCatalog, reloadLocalPresets, patchDashboard])
 
   useEffect(() => {
     if (tab === 'providers') {
@@ -408,16 +490,14 @@ export function App() {
   ): Promise<{ line: FixedLineConfig; report: ProbeReport | null } | null> => {
     setBusy('createAndProbe')
     try {
-      const cfg = await upsertLine(line)
-      const saved =
-        (line.id ? cfg.lines.find((l) => l.id === line.id) : undefined) ??
-        cfg.lines.find(
-          (l) =>
-            l.name === line.name &&
-            l.exit.host === line.exit.host &&
-            l.exit.port === line.exit.port,
-        ) ??
-        cfg.lines[cfg.lines.length - 1]
+      // Several accounts can share a display name, host and port.
+      const id = line.id || 'line_' + Array.from(
+        crypto.getRandomValues(new Uint8Array(16)),
+        (b) => b.toString(16).padStart(2, '0'),
+      ).join('')
+      const expected = line.id ? state?.config.lines.find((l) => l.id === line.id) : undefined
+      const cfg = await upsertLine({ ...line, id }, expected)
+      const saved = cfg.lines.find((l) => l.id === id)
       if (saved) {
         try {
           const report = await probeLine(saved.id)
@@ -441,12 +521,17 @@ export function App() {
                   `Saved "${saved.name}" (${portLabelEn}), but rotating exit IPs detected — blocked by Drift Lock!`,
                 ),
             )
+          } else if (report.ok && !meetsLineProtection(saved, report)) {
+            notify('error', bi(
+              `已保存「${saved.name}」，锁定条件尚未满足，请重新核验出口`,
+              `Saved "${saved.name}". Exit lock unconfirmed. Retest the line.`,
+            ))
           } else if (report.ok) {
             notify(
               'ok',
               bi(
                 `已添加「${saved.name}」(${portLabelZh}) · 实测出口 ${shownIp} (${report.grade} · ${report.score}分)`,
-                `Added "${saved.name}" (${portLabelEn}) · Verified ${shownIp} (${report.grade})`,
+                `Added "${saved.name}" (${portLabelEn}) · Exit ${shownIp} (${report.grade})`,
               ),
             )
           } else {
@@ -463,6 +548,7 @@ export function App() {
         }
       }
       await reload()
+      notify('error', bi('未找到刚保存的专线，已停止体检', 'Saved line not found. Verification stopped.'))
       return null
     } catch (err) {
       notify('error', String(err))
@@ -536,6 +622,22 @@ export function App() {
         AnchorIP Studio…
       </div>
     )
+  }
+
+  const handleProbeLine = (lineId: string) => {
+    void runAction(`probe:${lineId}`, async () => {
+      const report = await probeLine(lineId)
+      const line = state.config.lines.find((l) => l.id === lineId)
+      if (!line || !meetsLineProtection(line, report)) {
+        notify('error', report.lockMessage || report.error || bi(
+          '出口未通过核验，请重新体检',
+          'Exit verification incomplete. Retest the line.',
+        ))
+        return
+      }
+      const ip = maskIpDisplay(report.exitIp, privacyMasked)
+      return bi(`实测出口 ${ip} · ${report.grade} (${report.verdict})`, `Exit ${ip} · ${report.grade}`)
+    })
   }
 
   const pageTitle: Record<NavTab, string> = {
@@ -624,11 +726,17 @@ export function App() {
     )
   }
 
-  const handleBatchUpsertPac = async (domains: string[], lineId: string, note?: string) => {
+  const handleBatchUpsertPac = async (domains: string[], lineId: string, note?: string, onlyMissing = false) => {
     await runAction(
       'pacBatch',
       async () => {
-        const [count] = await batchUpsertPacRules({ domains, lineId, note })
+        const [count] = await batchUpsertPacRules({ domains, lineId, note, onlyMissing })
+        if (onlyMissing) {
+          return bi(
+            `已补全「${note ?? '网站套件'}」的 ${count} 条缺失规则，保留已有绑定`,
+            `Added ${count} missing rules for "${note ?? 'site bundle'}". Existing bindings kept.`,
+          )
+        }
         return bi(
           `已勾选「${note ?? '网站套件'}」(${count} 个关联域名)，日常浏览器插件将自动同步`,
           `Enabled "${note ?? 'site bundle'}" (${count} domain(s))`,
@@ -717,7 +825,7 @@ export function App() {
             mode: 'strictWhitelist',
             rules: mergedRules,
           },
-        })
+        }, target)
         return fresh.config.domainGuardEnabled
           ? bi(
               `已同步更新「${target.name}」严格白名单防火墙（共放行 ${mergedRules.length} 条规则）`,
@@ -736,9 +844,12 @@ export function App() {
   const liveConnCount = state.snapshots.reduce((sum, s) => sum + s.activeConnections, 0)
   const routingCount =
     state.config.pacRules.length + state.config.workspaces.length + state.config.appRoutes.length
+  const initialDashboard = tab === 'dashboard' && state.config.lines.length > 0 &&
+    !showGuide && !privacyMasked && !paletteOpen && !pendingAssocRisk &&
+    !updateModalOpen && !state.starPrompt?.shouldShow && !toast && busy === null
 
   return (
-    <div className="app-shell">
+    <div className="app-shell" data-tray-initial={initialDashboard}>
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-mark">
@@ -1164,7 +1275,7 @@ export function App() {
               bi={bi}
               onDismiss={(clickedStar) => {
                 void dismissStarPrompt(clickedStar).then((nextStatus) => {
-                  setState((prev) => (prev ? { ...prev, starPrompt: nextStatus } : prev))
+                  patchDashboard({ starPrompt: nextStatus })
                   if (clickedStar) {
                     notify('ok', bi('感谢你的 Star 支持！', 'Thanks for supporting AnchorIP Studio!'))
                   }
@@ -1195,6 +1306,7 @@ export function App() {
           {tab === 'dashboard' && (
             <DashboardView
               state={state}
+              trafficSample={trafficSample}
               sitePresets={effectiveSitePresets}
               bi={bi}
               busy={busy}
@@ -1212,16 +1324,12 @@ export function App() {
                     : h.error ?? bi('未检测到本机上网通道，海外用户可直接使用直连模式', 'No local proxy detected')
                 })
               }
-              onProbeLine={(lineId) =>
-                void runAction(`probe:${lineId}`, async () => {
-                  const r = await probeLine(lineId)
-                  const ipStr = maskIpDisplay(r.exitIp, privacyMasked)
-                  return r.ok
-                    ? bi(`实测出口 ${ipStr} · ${r.grade} (${r.verdict})`, `Verified ${ipStr} · ${r.grade}`)
-                    : r.error ?? bi('探测失败', 'Probe failed')
-                })
-              }
-              onCreateAndProbeLine={handleCreateAndProbeLine}
+              onProbeLine={handleProbeLine}
+              onCreateAndProbeLine={(line) => {
+                // Keep the initial guide mounted when polling discovers the new line mid-probe.
+                setShowGuide(true)
+                return handleCreateAndProbeLine(line)
+              }}
               onCreateWorkspace={handleCreateWorkspaceReturning}
               onLaunchWorkspace={(id) => void handleSafeLaunchWorkspace(id)}
               onBatchUpsertPacRules={handleBatchUpsertPac}
@@ -1503,6 +1611,7 @@ export function App() {
           {tab === 'monitor' && (
             <TrafficMonitorView
               state={state}
+              trafficSample={trafficSample}
               sitePresets={effectiveSitePresets}
               bi={bi}
               busy={busy}
@@ -1593,11 +1702,11 @@ export function App() {
               masked={privacyMasked}
               focusLineId={focusLineId}
               onConsumeFocusLine={() => setFocusLineId(null)}
-              onUpsertLine={async (line: FixedLineConfig) => {
+              onUpsertLine={async (line: FixedLineConfig, expected?: FixedLineConfig) => {
                 setBusy('upsertLine')
                 try {
                   const isEdit = Boolean(line.id)
-                  await upsertLine(line)
+                  await upsertLine(line, expected)
                   await reload()
                   notify(
                     'ok',
@@ -1672,15 +1781,7 @@ export function App() {
                   return bi('已移除专线并释放本地端口', 'Line removed')
                 })
               }}
-              onProbeLine={(lineId) =>
-                void runAction(`probe:${lineId}`, async () => {
-                  const r = await probeLine(lineId)
-                  const ipStr = maskIpDisplay(r.exitIp, privacyMasked)
-                  return r.ok
-                    ? bi(`实测出口 ${ipStr} · ${r.grade} (${r.verdict})`, `Verified ${ipStr} · ${r.grade}`)
-                    : r.error ?? bi('探测失败', 'Probe failed')
-                })
-              }
+              onProbeLine={handleProbeLine}
               onProbeAll={() =>
                 void runAction('probeAll', async () => {
                   await probeAllLines()
@@ -1874,7 +1975,7 @@ export function App() {
               }}
               onConfigSynced={(nextCfg) => {
                 if (nextCfg) {
-                  setState((prev) => (prev ? { ...prev, config: nextCfg } : prev))
+                  patchDashboard({ config: nextCfg })
                 }
                 void reload()
               }}

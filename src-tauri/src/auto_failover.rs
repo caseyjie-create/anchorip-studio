@@ -52,6 +52,18 @@ impl AutoFailoverCoordinator {
     }
 }
 
+pub(crate) fn required_country(target_line: &FixedLineConfig) -> Option<String> {
+    target_line
+        .locked_country_code
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let tag = target_line.region_tag.trim();
+            (tag.len() == 2 && tag.chars().all(|c| c.is_ascii_alphabetic())).then_some(tag)
+        })
+        .map(|s| s.trim().to_ascii_uppercase())
+}
+
 /// Evaluates Gates 1–5 synchronously (pure function, exhaustively unit-tested).
 /// Gate 6 (live unguarded re-probe >= A grade + atomic `promote_standby_to_line`) runs async in `lib.rs`.
 #[allow(clippy::too_many_arguments)]
@@ -75,7 +87,13 @@ pub fn evaluate_failover_gates(
     {
         return FailoverGateDecision::Skip("not_eligible_or_disabled");
     }
-    if probes.get(&target_line.id).is_some_and(|p| p.ok) {
+    let Some(report) = probes.get(&target_line.id) else {
+        return FailoverGateDecision::Skip("missing_probe");
+    };
+    if report.lock_triggered {
+        return FailoverGateDecision::Skip("drift_locked");
+    }
+    if report.ok {
         return FailoverGateDecision::Skip("line_is_reachable");
     }
 
@@ -119,15 +137,7 @@ pub fn evaluate_failover_gates(
     }
 
     // Gate 5: Select same-country, non-colliding standby candidate
-    let required_country = target_line
-        .locked_country_code
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            let tag = target_line.region_tag.trim();
-            (tag.len() == 2 && tag.chars().all(|c| c.is_ascii_alphabetic())).then_some(tag)
-        })
-        .map(|s| s.trim().to_ascii_uppercase());
+    let required_country = required_country(target_line);
 
     let other_active_ips: HashSet<String> = all_lines
         .iter()
@@ -253,14 +263,58 @@ mod tests {
     }
 
     #[test]
+    fn required_country_prefers_the_lock_then_a_two_letter_region_tag() {
+        let mut line = dummy_line("target", false, " jp ", true);
+        line.locked_country_code = Some(" us ".into());
+        assert_eq!(required_country(&line).as_deref(), Some("US"));
+        line.locked_country_code = None;
+        assert_eq!(required_country(&line).as_deref(), Some("JP"));
+        line.region_tag = "Tokyo".into();
+        assert_eq!(required_country(&line), None);
+    }
+
+    #[test]
+    fn historical_failures_require_a_current_unlocked_failure_before_auto_failover() {
+        let target = dummy_line("target", false, "US", true);
+        let all = vec![target.clone(), dummy_line("standby", true, "US", false)];
+        let up = online_upstream();
+        let now = Utc::now();
+        let decide = |probes: &HashMap<String, ProbeReport>| {
+            evaluate_failover_gates(&target, &all, probes, Some(&up), 1, 1, 3, None, now)
+        };
+
+        let mut probes = HashMap::new();
+        assert_eq!(decide(&probes), FailoverGateDecision::Skip("missing_probe"));
+        let mut report = crate::probe::failed_report(&target, "offline".into(), now).0;
+        report.lock_triggered = true;
+        probes.insert(target.id.clone(), report.clone());
+        assert_eq!(decide(&probes), FailoverGateDecision::Skip("drift_locked"));
+
+        report.lock_triggered = false;
+        probes.insert(target.id.clone(), report.clone());
+        assert_eq!(
+            decide(&probes),
+            FailoverGateDecision::Candidates(vec!["standby".into()])
+        );
+        report.ok = true;
+        report.error = None;
+        probes.insert(target.id.clone(), report);
+        assert_eq!(
+            decide(&probes),
+            FailoverGateDecision::Skip("line_is_reachable")
+        );
+    }
+
+    #[test]
     fn anti_avalanche_blocks_local_outage_and_mass_failure_and_picks_clean_same_country_standby() {
         let target = dummy_line("l1", false, "US", true);
         let peer = dummy_line("l2", false, "US", false);
         let sb_jp = dummy_line("sb_jp", true, "JP", false);
         let sb_us = dummy_line("sb_us", true, "US", false);
         let all = vec![target.clone(), peer, sb_jp, sb_us];
-        let probes = HashMap::new();
         let now = Utc::now();
+        let failed = crate::probe::failed_report(&target, "offline".into(), now).0;
+        let probes = HashMap::from([(target.id.clone(), failed)]);
 
         // 1. Local network completely offline -> MUST skip (0 standbys burned!)
         let mut offline_up = online_upstream();

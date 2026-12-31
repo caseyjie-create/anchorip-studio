@@ -39,6 +39,9 @@ export function formatProbeVerdict(
     ProbeReport,
     | 'verdict'
     | 'grade'
+    | 'ok'
+    | 'dualSourceMatch'
+    | 'lockTriggered'
     | 'isDualIsp'
     | 'isDatacenter'
     | 'rotationDetected'
@@ -48,6 +51,9 @@ export function formatProbeVerdict(
   >,
   bi: (zh: string, en: string) => string,
 ): string {
+  if (report.ok && !report.rotationDetected && !report.lockTriggered && !report.dualSourceMatch) {
+    return bi('出口可达，尚未完成多源一致性核验', 'Exit reachable. Multiple-source confirmation pending.')
+  }
   if (bi('zh', 'en') !== 'en') return report.verdict
   if (report.rotationDetected) {
     return 'Rotating / dynamic exit detected — avoid sensitive accounts'

@@ -8,6 +8,7 @@ mod autostart;
 mod backup;
 mod batch_verify;
 mod cookie_bridge;
+mod dashboard_delta;
 mod health;
 mod hotkey;
 mod launcher;
@@ -17,6 +18,7 @@ mod local_api;
 mod mcp_installer;
 mod model;
 mod probe;
+mod probe_scheduler;
 mod project;
 mod providers;
 mod remote_panel;
@@ -31,6 +33,9 @@ mod sync_dir;
 mod telemetry;
 mod traffic_ledger;
 mod tray;
+mod tray_idle;
+#[cfg(windows)]
+mod tray_memory;
 mod upstream;
 mod vps_deploy;
 
@@ -71,6 +76,8 @@ type ProfileFootprintEntry = (Instant, bool, u64, Option<String>);
 type TrackedWorkspaceEntry = (u32, String, String, String, u16, Option<u16>, DateTime<Utc>);
 
 pub(crate) struct AppState {
+    tray_session: tray_idle::TraySession,
+    dashboard_delta: dashboard_delta::DashboardCache,
     pub(crate) app_handle: RwLock<Option<tauri::AppHandle>>,
     pub(crate) config: RwLock<StudioConfig>,
     pub(crate) gateway: Arc<GatewayManager>,
@@ -91,6 +98,7 @@ pub(crate) struct AppState {
     pub(crate) health: RwLock<HealthStore>,
     pub(crate) events: RwLock<Vec<GuardEvent>>,
     pub(crate) quitting: AtomicBool,
+    verification_epoch: AtomicU64,
     pub(crate) last_upstream_down_alert: RwLock<Option<DateTime<Utc>>>,
     pub(crate) expiry_alerts_sent: RwLock<HashMap<String, String>>,
     pub(crate) cached_runtime_paths: RuntimePaths,
@@ -211,6 +219,38 @@ pub(crate) fn has_unconfirmed_drift_lock(
     }
 }
 
+fn same_line_route(a: &FixedLineConfig, b: &FixedLineConfig) -> bool {
+    a.id == b.id
+        && a.exit == b.exit
+        && a.jump == b.jump
+        && a.ssh_jump == b.ssh_jump
+        && a.chain_mode == b.chain_mode
+        && a.local_port == b.local_port
+        && a.standby == b.standby
+        && a.enabled == b.enabled
+}
+
+fn same_probe_target(a: &FixedLineConfig, b: &FixedLineConfig) -> bool {
+    same_line_route(a, b)
+        && a.protection_mode == b.protection_mode
+        && a.locked_ip == b.locked_ip
+        && a.locked_country_code == b.locked_country_code
+}
+
+fn fresh_verified_probe(line: &FixedLineConfig, report: &ProbeReport) -> bool {
+    let age = Utc::now() - report.sentinel_checked_at.unwrap_or(report.probed_at);
+    report.ok
+        && (0..300).contains(&age.num_seconds())
+        && probe::can_release_verifying_gate(
+            line,
+            report.exit_ip.as_deref(),
+            report.country_code.as_deref(),
+            report.rotation_detected,
+            report.lock_triggered,
+            false,
+        )
+}
+
 pub(crate) fn unpause_line_respecting_lock(
     state: &Arc<AppState>,
     line: &FixedLineConfig,
@@ -221,15 +261,7 @@ pub(crate) fn unpause_line_respecting_lock(
         ProtectionMode::ExactIpLock | ProtectionMode::RegionLock
     ) && {
         let probes = state.probes.read();
-        match probes.get(&line.id) {
-            None => true,
-            Some(p) => {
-                !p.ok
-                    || p.lock_triggered
-                    || p.rotation_detected
-                    || (Utc::now() - p.probed_at).num_seconds() > 300
-            }
-        }
+        probes.get(&line.id).is_none_or(|p| !fresh_verified_probe(line, p))
     };
     if needs_preflight {
         state
@@ -240,7 +272,7 @@ pub(crate) fn unpause_line_respecting_lock(
         tauri::async_runtime::spawn(async move {
             let _ = probe_single_line_internal(&bg, &lid).await;
         });
-    } else {
+    } else if state.listener_matches(line) {
         state.gateway.resume_line(&line.id);
     }
 }
@@ -272,11 +304,20 @@ fn should_restore_lock_pause(
 }
 
 impl AppState {
-    fn new() -> Self {
-        let mut config = storage::load_config();
+    fn new() -> anyhow::Result<Self> {
+        let mut config = storage::load_config()?;
         if config.roi_baseline_at.is_none() {
             config.roi_baseline_at = Some(Utc::now());
             let _ = storage::save_config(&config);
+        }
+        let mut initial_telemetry = telemetry::load_telemetry_store();
+        // The usage ledger can reach disk before the corresponding config flag.
+        // Never clear a persisted pause based on a missing or unreadable ledger.
+        let now = Utc::now();
+        for line in &mut config.lines {
+            if !line.standby && active_quota_pause_violation(line, &initial_telemetry, now).is_some() {
+                line.quota_paused = true;
+            }
         }
         let probes = storage::load_probes();
         let health = health::load_health_store();
@@ -316,7 +357,6 @@ impl AppState {
         let initial_app_router =
             app_router::sync_app_router_config(&config.app_routes, &config.lines).ok();
 
-        let mut initial_telemetry = telemetry::load_telemetry_store();
         // Reset in-process gateway byte cursors to 0 on fresh process boot while keeping
         // today's accumulated daily bytes intact, so early bursts after restart are never undercounted.
         let mut reset_dirty = false;
@@ -330,7 +370,9 @@ impl AppState {
             telemetry::save_telemetry_store(&initial_telemetry);
         }
 
-        Self {
+        Ok(Self {
+            tray_session: Default::default(),
+            dashboard_delta: Default::default(),
             app_handle: RwLock::new(None),
             config: RwLock::new(config),
             gateway,
@@ -351,6 +393,7 @@ impl AppState {
             health: RwLock::new(health),
             events: RwLock::new(events),
             quitting: AtomicBool::new(false),
+            verification_epoch: AtomicU64::new(0),
             last_upstream_down_alert: RwLock::new(None),
             expiry_alerts_sent: RwLock::new(HashMap::new()),
             cached_runtime_paths: resolve_runtime_paths(),
@@ -373,7 +416,7 @@ impl AppState {
             update_installing: AtomicBool::new(false),
             vps_deploying: AtomicBool::new(false),
             last_tray_fingerprint: AtomicU64::new(0),
-        }
+        })
     }
 
     pub(crate) fn sync_domain_guard_to_gateway(&self, cfg: &StudioConfig) {
@@ -389,6 +432,7 @@ impl AppState {
     }
 
     pub(crate) fn harvest_and_flush_traffic_ledger(&self) {
+        probe_scheduler::flush_on_exit(self);
         let all = self
             .gateway
             .recent_connections(anchor_gateway::manager::MAX_RECENT_CONNECTIONS);
@@ -398,12 +442,8 @@ impl AppState {
     }
 
     pub(crate) fn focus_main_window(&self) {
-        if let Some(app) = self.app_handle.read().as_ref()
-            && let Some(w) = app.get_webview_window("main")
-        {
-            let _ = w.unminimize();
-            let _ = w.show();
-            let _ = w.set_focus();
+        if let Some(app) = self.app_handle.read().clone() {
+            tray_idle::show(&app);
         }
     }
 
@@ -510,10 +550,9 @@ impl AppState {
     pub(crate) fn resolve_effective_line(&self, line: &FixedLineConfig) -> FixedLineConfig {
         let mut out = line.clone();
         if out.chain_mode == ChainMode::JumpChain
-            && out.ssh_jump.is_some()
-            && let Some(ep) = self.ssh_jump.resolve_jump_endpoint(&out.id)
+            && let Some(ssh) = &out.ssh_jump
         {
-            out.jump = Some(ep);
+            out.jump = self.ssh_jump.resolve_matching_jump_endpoint(&out.id, ssh);
         }
         out
     }
@@ -608,7 +647,24 @@ impl AppState {
         let lines = self.config.read().lines.clone();
         self.ssh_jump.set_upstream(self.gateway.upstream());
         self.ssh_jump.sync_lines(&lines).await?;
-        self.gateway.sync_lines(self.line_specs()).await?;
+        let sync_result = self.gateway.sync_lines(self.line_specs()).await;
+        // A later sync can bind a previously occupied port. Check each listener even
+        // when another port failed. Verified swaps have their own evidence check.
+        {
+            let live = self.config.read();
+            for line in &live.lines {
+                if line.protection_mode == ProtectionMode::AlertOnly
+                    && !line.manual_paused
+                    && !line.quota_paused
+                    && self.gateway.gate_state_of(&line.id) == Some(LineGateState::Verifying)
+                    && !self.probes.read().contains_key(&line.id)
+                    && self.listener_matches(line)
+                {
+                    self.gateway.complete_verifying_line(&line.id);
+                }
+            }
+        }
+        sync_result?;
         if let Err(err) = self.sync_smart_router().await {
             self.push_event(GuardEvent {
                 id: Uuid::new_v4().to_string(),
@@ -624,27 +680,39 @@ impl AppState {
         Ok(())
     }
 
+    fn line_spec(&self, line: &FixedLineConfig) -> LineSpec {
+        let effective = self.resolve_effective_line(line);
+        LineSpec {
+            id: effective.id,
+            name: effective.name,
+            local_port: effective.local_port,
+            enabled: effective.enabled,
+            chain_mode: effective.chain_mode,
+            jump: effective.jump,
+            exit: effective.exit,
+            lan_share: effective.lan_share,
+            lan_username: effective.lan_username,
+            lan_password: effective.lan_password,
+        }
+    }
+
+    fn listener_matches(&self, line: &FixedLineConfig) -> bool {
+        let spec = self.line_spec(line);
+        line.enabled
+            && !line.standby
+            && !(line.chain_mode == ChainMode::JumpChain
+                && line.ssh_jump.is_some()
+                && spec.jump.is_none())
+            && self.gateway.listener_matches(&spec)
+    }
+
     fn line_specs(&self) -> Vec<LineSpec> {
         self.config
             .read()
             .lines
             .iter()
             .filter(|l| !l.standby && l.local_port > 0)
-            .map(|l| {
-                let effective = self.resolve_effective_line(l);
-                LineSpec {
-                    id: effective.id,
-                    name: effective.name,
-                    local_port: effective.local_port,
-                    enabled: effective.enabled,
-                    chain_mode: effective.chain_mode,
-                    jump: effective.jump,
-                    exit: effective.exit,
-                    lan_share: effective.lan_share,
-                    lan_username: effective.lan_username,
-                    lan_password: effective.lan_password,
-                }
-            })
+            .map(|l| self.line_spec(l))
             .collect()
     }
 
@@ -672,44 +740,140 @@ impl AppState {
             .await;
     }
 
-    /// Auto-locks verified exit IP / country on the very first successful probe whenever the user
-    /// enabled Exact IP Lock or Region Lock without an initial baseline yet.
-    fn maybe_auto_lock_baseline(&self, line_id: &str, report: &ProbeReport) {
-        if !report.ok || report.exit_ip.is_none() {
-            return;
+    // Network work runs without locks. Only the current route may change its gate or cached proof.
+    fn commit_probe(
+        &self,
+        source: &FixedLineConfig,
+        report: &mut ProbeReport,
+        epoch: u64,
+    ) -> Result<(), String> {
+        let mut cfg = self.config.write();
+        if self.verification_epoch.load(Ordering::SeqCst) != epoch {
+            return Err("网络环境或暂停状态已变化，请重新体检".into());
         }
-        let locked_msg = {
-            let mut guard = self.config.write();
-            let result = if let Some(line) = guard.lines.iter_mut().find(|l| l.id == line_id) {
-                apply_auto_lock_baseline(line, report).map(|m| (line.name.clone(), m))
-            } else {
-                None
-            };
-            if result.is_some() {
-                let _ = storage::save_config(&guard);
+        let line = cfg
+            .lines
+            .iter_mut()
+            .find(|l| same_probe_target(l, source))
+            .ok_or_else(|| "专线或锁定设置已变化，已丢弃旧体检结果".to_owned())?;
+        let mut probes = self.probes.write();
+        let previous = probes.get(&line.id);
+        if let Some(newer) = previous.filter(|p| p.probed_at > report.probed_at) {
+            if !report.lock_triggered {
+                return Err("已收到更新的体检结果".to_owned());
             }
-            result
-        };
-        if let Some((line_name, message)) = locked_msg {
+            // A late drift is still evidence, but it must not roll back newer health data.
+            let reason = report.lock_message.take();
+            report.clone_from(newer);
+            report.lock_triggered = true;
+            report.lock_message = reason;
+        }
+        let gate = self.gateway.gate_state_of(&line.id);
+        if gate == Some(LineGateState::PausedByLock) || report.lock_triggered {
+            // A failed recheck must not erase a latched drift lock from the restart snapshot.
+            report.lock_triggered = true;
+            let reason = report.lock_message.get_or_insert_with(|| {
+                previous
+                    .and_then(|p| p.lock_message.clone())
+                    .unwrap_or_else(|| "专线已熔断，请复测并人工确认恢复".to_owned())
+            });
+            if gate != Some(LineGateState::PausedByLock) {
+                self.gateway
+                    .pause_line(&line.id, LineGateState::PausedByLock, reason.clone());
+            }
+        }
+        let region_unverified = report.ok
+            && line.protection_mode == ProtectionMode::RegionLock
+            && report
+                .country_code
+                .as_deref()
+                .is_none_or(|cc| cc.trim().is_empty())
+            && previous.is_none_or(|p| !p.ok || p.exit_ip != report.exit_ip);
+        let release = report.ok
+            && self.listener_matches(line)
+            && !line.manual_paused
+            && !line.quota_paused
+            && probe::can_release_verifying_gate(
+                line,
+                report.exit_ip.as_deref(),
+                report.country_code.as_deref(),
+                report.rotation_detected,
+                report.lock_triggered,
+                report.dual_source_match,
+            );
+        let old_ip = line.locked_ip.clone();
+        let old_country = line.locked_country_code.clone();
+        let locked = apply_auto_lock_baseline(line, report);
+        if locked.is_some()
+            && let Err(e) = storage::save_config(&cfg)
+        {
+            let line = cfg.lines.iter_mut().find(|l| l.id == source.id).unwrap();
+            line.locked_ip = old_ip;
+            line.locked_country_code = old_country;
+            return Err(format!("无法保存锁定基准：{e}"));
+        }
+        probes.insert(source.id.clone(), report.clone());
+        if report.lock_triggered {
+            storage::save_probes(&probes).map_err(|e| e.to_string())?;
+        } else if region_unverified {
+            self.gateway
+                .begin_verifying_line(&source.id, "出口已变，正在重新核验地区".into());
+        } else if release {
+            self.gateway.complete_verifying_line(&source.id);
+        } else if gate == Some(LineGateState::Verifying) {
+            self.gateway
+                .begin_verifying_line(&source.id, "出口证据不足，保持拦截等待复测".into());
+        }
+        drop(probes);
+        drop(cfg);
+        if let Some(message) = locked {
             self.push_event(GuardEvent {
                 id: Uuid::new_v4().to_string(),
                 ts: Utc::now(),
-                line_id: Some(line_id.to_owned()),
-                line_name,
+                line_id: Some(source.id.clone()),
+                line_name: source.name.clone(),
                 kind: "baseline_locked".to_owned(),
                 severity: "ok".to_owned(),
                 message,
                 detail: report.exit_ip.clone(),
             });
         }
+        Ok(())
     }
+
+    async fn finish_probe(&self, report: &mut ProbeReport) -> bool {
+        self.enrich_probe_report(report).await;
+        let mut probes = self.probes.write();
+        if let Some(current) = probes.get_mut(&report.line_id)
+            && current.probed_at == report.probed_at
+        {
+            current.fraud_score = report.fraud_score;
+            current
+                .secondary_intel_source
+                .clone_from(&report.secondary_intel_source);
+            report.clone_from(current);
+            return true;
+        }
+        false
+    }
+}
+
+fn can_initialize_baseline(report: &ProbeReport) -> bool {
+    report.ok
+        && report.dual_source_match
+        && !report.rotation_detected
+        && !report.lock_triggered
+        && report
+            .exit_ip
+            .as_deref()
+            .is_some_and(|ip| !ip.trim().is_empty())
 }
 
 pub(crate) fn apply_auto_lock_baseline(
     line: &mut FixedLineConfig,
     report: &ProbeReport,
 ) -> Option<String> {
-    if !report.ok || report.rotation_detected || report.lock_triggered {
+    if !can_initialize_baseline(report) {
         return None;
     }
     match line.protection_mode {
@@ -822,6 +986,7 @@ pub(crate) async fn run_upstream_check(
     state: &Arc<AppState>,
     force_event: bool,
 ) -> UpstreamHealth {
+    let epoch = state.verification_epoch.load(Ordering::SeqCst);
     let (settings, excluded_ports) = {
         let cfg = state.config.read();
         (cfg.upstream.clone(), reserved_local_ports(&cfg))
@@ -854,24 +1019,21 @@ pub(crate) async fn run_upstream_check(
         }
     }
 
-    let prev_effective = state.gateway.upstream();
     let (_, effective) =
         upstream::resolve_effective_upstream_with_exclusions(&settings, &excluded_ports);
-    let upstream_changed = prev_effective != effective;
-    state.gateway.set_upstream(effective.clone());
-    state.ssh_jump.set_upstream(effective);
-    if upstream_changed {
-        begin_verifying_locked_lines(
-            state,
-            "本地上游网关变动，正在复核固定出口一致性…",
-        );
-    }
-    let has_chained = state
-        .config
-        .read()
-        .lines
-        .iter()
-        .any(|l| l.enabled && !l.standby && l.chain_mode != ChainMode::Direct);
+    let has_chained = {
+        // Serialize the gate transition with all probe commits and manual resumes.
+        let cfg = state.config.write();
+        if state.verification_epoch.load(Ordering::SeqCst) != epoch {
+            return health;
+        }
+        if state.gateway.upstream() != effective {
+            begin_verifying_locked_lines(state, &cfg, "本地上游网关变动，正在复核固定出口一致性…");
+            state.gateway.set_upstream(effective.clone());
+            state.ssh_jump.set_upstream(effective);
+        }
+        cfg.lines.iter().any(|l| l.enabled && !l.standby && l.chain_mode != ChainMode::Direct)
+    };
 
     if !health.reachable && has_chained {
         let now = Utc::now();
@@ -972,6 +1134,7 @@ fn check_expiring_lines(state: &Arc<AppState>) {
 pub(crate) async fn probe_all_enabled_lines(
     state: &Arc<AppState>,
 ) -> HashMap<String, ProbeReport> {
+    let epoch = state.verification_epoch.load(Ordering::SeqCst);
     let lines: Vec<FixedLineConfig> = state
         .config
         .read()
@@ -981,43 +1144,48 @@ pub(crate) async fn probe_all_enabled_lines(
         .cloned()
         .collect();
 
-    let mut handles = Vec::new();
-    for line in lines {
-        let st = Arc::clone(state);
-        handles.push(tokio::spawn(async move {
-            let id = line.id.clone();
-            let (eff_line, _ephem_ssh) = match st
-                .resolve_effective_line_with_ephemeral_ssh(&line)
-                .await
-            {
-                Ok(pair) => pair,
-                Err(_) => (st.resolve_effective_line(&line), None),
-            };
-            let res = probe::probe_line_and_enforce(&eff_line, &st.gateway, false).await;
-            drop(_ephem_ssh);
-            (id, res)
-        }));
+    probe_scheduler::probe_all(state, epoch, lines).await;
+    if state.verification_epoch.load(Ordering::SeqCst) == epoch {
+        maybe_run_auto_failover_after_probe(state).await;
     }
+    state.probes.read().clone()
+}
 
-    for h in handles {
-        if let Ok((id, (mut report, ev))) = h.await {
-            state.enrich_probe_report(&mut report).await;
-            state.maybe_auto_lock_baseline(&id, &report);
-            state.record_probe_health(&report);
-            maybe_submit_asn_radar_pulse(state, &id, &report);
-            state.probes.write().insert(id, report);
-            if let Some(e) = ev {
-                state.maybe_dispatch_alert(&e);
-                state.push_event(e);
-            }
-        }
+// Revalidate after asynchronous preflight, profile locking or process setup.
+// The caller holds config.read() through the synchronous launch and lease registration.
+fn validate_workspace_launch(
+    state: &AppState,
+    cfg: &StudioConfig,
+    ws: &WorkspaceConfig,
+    line: &FixedLineConfig,
+    epoch: u64,
+    preflight: bool,
+) -> Result<(), String> {
+    let Some(live) = cfg.lines.iter().find(|l| same_line_route(l, line)) else {
+        return Err("专线已变更，请刷新后重新启动".into());
+    };
+    if !cfg.workspaces.contains(ws) || live.protection_mode != line.protection_mode {
+        return Err("工作空间或锁定策略已变更，请重新启动".into());
     }
+    if state.verification_epoch.load(Ordering::SeqCst) != epoch
+        || live.manual_paused
+        || live.quota_paused
+        || state.gateway.gate_state_of(&live.id) != Some(LineGateState::Active)
+        || !state.listener_matches(live)
+    {
+        return Err("专线已暂停、正在复核或监听配置已变化，已取消启动".into());
+    }
+    if preflight && !has_fresh_preflight(state, live) {
+        return Err("启动前核验已失效，请刷新体检后再试".into());
+    }
+    Ok(())
+}
 
-    maybe_run_auto_failover_after_probe(state).await;
-
-    let snapshot = state.probes.read().clone();
-    let _ = storage::save_probes(&snapshot);
-    snapshot
+fn has_fresh_preflight(state: &AppState, line: &FixedLineConfig) -> bool {
+    state.probes.read().get(&line.id).is_some_and(|p| {
+        fresh_verified_probe(line, p)
+            && (Utc::now() - p.sentinel_checked_at.unwrap_or(p.probed_at)).num_seconds() < 120
+    })
 }
 
 /// Shared Fail-Closed workspace launcher used by both the desktop UI and the authenticated
@@ -1026,6 +1194,7 @@ pub(crate) async fn launch_workspace_internal(
     state: &Arc<AppState>,
     workspace_id: &str,
 ) -> Result<String, String> {
+    let epoch = state.verification_epoch.load(Ordering::SeqCst);
     let (ws, line) = {
         let guard = state.config.read();
         let ws = guard
@@ -1097,14 +1266,7 @@ pub(crate) async fn launch_workspace_internal(
         }
     }
 
-    let fresh = !is_verifying
-        && state
-            .probes
-            .read()
-            .get(&line.id)
-            .is_some_and(|p| {
-                p.ok && (Utc::now() - p.sentinel_checked_at.unwrap_or(p.probed_at)).num_seconds() < 120
-            });
+    let fresh = !is_verifying && has_fresh_preflight(state, &line);
     if is_verifying || (ws.preflight_check && !fresh) {
         let report = probe_single_line_internal(state, &line.id).await?;
         if !report.ok {
@@ -1123,12 +1285,19 @@ pub(crate) async fn launch_workspace_internal(
         }
     }
 
-    let latest_probe = state.probes.read().get(&line.id).cloned();
     state.cached_profile_footprints.write().remove(&ws.id);
     let fs_lock = state.workspace_fs_lock(&ws.id);
-    let (spawned_pid, msg) = {
-        let _fs_guard = fs_lock.lock().await;
-        launcher::launch_workspace(&ws, &line, latest_probe.as_ref()).map_err(|e| e.to_string())?
+    let fs_guard = fs_lock.lock().await;
+    let (spawned_pid, msg, latest_probe) = {
+        let live = state.config.read();
+        validate_workspace_launch(state, &live, &ws, &line, epoch, is_verifying || ws.preflight_check)?;
+        if state.agent_leases.has_active_lease_for_workspace(&ws.id).is_some() {
+            return Err("该工作空间正在租借，请先结束租借再手动启动".into());
+        }
+        let latest = state.probes.read().get(&line.id).cloned();
+        let (pid, msg) = launcher::launch_workspace(&ws, &line, latest.as_ref())
+            .map_err(|e| e.to_string())?;
+        (pid, msg, latest)
     };
     if let Some(pid) = spawned_pid {
         let mut effective_pid = pid;
@@ -1161,6 +1330,7 @@ pub(crate) async fn launch_workspace_internal(
         );
         *state.cached_bypass_audits.write() = None;
     }
+    drop(fs_guard);
     if ws.kind == model::WorkspaceKind::Browser {
         let exit_ip = latest_probe
             .as_ref()
@@ -1329,9 +1499,17 @@ fn has_verifying_lines(state: &Arc<AppState>) -> bool {
         .any(|s| s.listening && s.gate_state == LineGateState::Verifying)
 }
 
-fn begin_verifying_locked_lines(state: &Arc<AppState>, reason: &str) {
-    let lines: Vec<FixedLineConfig> = state.config.read().lines.clone();
-    for line in lines {
+// Caller holds config.write(). Invalidate cached proof even on manually paused lines.
+fn begin_verifying_locked_lines(state: &AppState, cfg: &StudioConfig, reason: &str) {
+    state.verification_epoch.fetch_add(1, Ordering::SeqCst);
+    let mut probes = state.probes.write();
+    for line in &cfg.lines {
+        if !line.standby
+            && probes.get(&line.id).is_some_and(|p| !p.lock_triggered)
+            && state.gateway.gate_state_of(&line.id) != Some(LineGateState::PausedByLock)
+        {
+            probes.remove(&line.id);
+        }
         if line.enabled
             && !line.standby
             && !line.manual_paused
@@ -1346,12 +1524,14 @@ fn begin_verifying_locked_lines(state: &Arc<AppState>, reason: &str) {
                 .begin_verifying_line(&line.id, reason.to_owned());
         }
     }
+    let _ = storage::save_probes(&probes);
 }
 
 async fn probe_single_line_internal(
     state: &Arc<AppState>,
     line_id: &str,
 ) -> Result<ProbeReport, String> {
+    let epoch = state.verification_epoch.load(Ordering::SeqCst);
     let line = state
         .config
         .read()
@@ -1365,15 +1545,14 @@ async fn probe_single_line_internal(
         .await?;
 
     let (mut report, ev) = probe::probe_line_and_enforce(&eff_line, &state.gateway, false).await;
-    state.enrich_probe_report(&mut report).await;
-    state.maybe_auto_lock_baseline(line_id, &report);
+    state.commit_probe(&line, &mut report, epoch)?;
+    let current = state.finish_probe(&mut report).await;
+    if !current && !report.lock_triggered {
+        return Err("体检结果已被更新，请刷新专线状态".into());
+    }
     state.record_probe_health(&report);
     maybe_submit_asn_radar_pulse(state, line_id, &report);
-    {
-        let mut probes = state.probes.write();
-        probes.insert(line_id.to_owned(), report.clone());
-        let _ = storage::save_probes(&probes);
-    }
+    let _ = storage::save_probes(&state.probes.read());
     if let Some(e) = ev {
         state.maybe_dispatch_alert(&e);
         state.push_event(e);
@@ -1383,7 +1562,106 @@ async fn probe_single_line_internal(
 
 /// Runs lightweight 30s sentinel checks across all enabled lines to shrink
 /// IP drift detection latency from 5 minutes down to 30 seconds and keep freshness live.
+// A one-source check cannot transfer location, risk or multi-witness evidence to another exit.
+fn commit_sentinel(
+    state: &AppState,
+    source: &FixedLineConfig,
+    outcome: &probe::SentinelOutcome,
+    epoch: u64,
+    was_verifying: bool,
+) -> Option<bool> {
+    let cfg = state.config.read();
+    let current = cfg.lines.iter().find(|l| same_probe_target(l, source))?;
+    if state.verification_epoch.load(Ordering::SeqCst) != epoch {
+        return None;
+    }
+    if !outcome.ok {
+        return Some(false);
+    }
+    let mut probes = state.probes.write();
+    let saved = probes.get(&source.id);
+    let stale =
+        saved.is_some_and(|p| p.sentinel_checked_at.unwrap_or(p.probed_at) > outcome.checked_at);
+    if stale && !outcome.lock_triggered {
+        return None;
+    }
+    let changed = saved.is_none_or(|p| {
+        p.exit_ip != outcome.exit_ip
+            || outcome.country_code.as_ref().is_some_and(|cc| {
+                p.country_code
+                    .as_ref()
+                    .is_none_or(|old| !cc.eq_ignore_ascii_case(old))
+            })
+    });
+    let latched = saved.is_some_and(|p| p.lock_triggered)
+        || state.gateway.gate_state_of(&source.id) == Some(LineGateState::PausedByLock);
+    let region_unknown = current.protection_mode == ProtectionMode::RegionLock
+        && outcome
+            .country_code
+            .as_deref()
+            .is_none_or(|cc| cc.trim().is_empty());
+    let recheck = changed || saved.is_none_or(|p| !p.ok) || (region_unknown && was_verifying);
+    if outcome.lock_triggered {
+        state.gateway.pause_line(
+            &source.id,
+            LineGateState::PausedByLock,
+            outcome
+                .lock_message
+                .clone()
+                .unwrap_or_else(|| "出口漂移".to_owned()),
+        );
+    } else if !latched && !current.manual_paused && !current.quota_paused {
+        if changed && region_unknown {
+            state
+                .gateway
+                .begin_verifying_line(&source.id, "出口已变，正在重新核验地区".into());
+        } else if was_verifying
+            && state.listener_matches(current)
+            && probe::can_release_verifying_gate(
+                current,
+                outcome.exit_ip.as_deref(),
+                outcome.country_code.as_deref(),
+                false,
+                false,
+                false,
+            )
+        {
+            state.gateway.complete_verifying_line(&source.id);
+        }
+    }
+    if !stale && changed {
+        let mut sample = probe::failed_report(current, String::new(), outcome.checked_at).0;
+        sample.ok = true;
+        sample.error = None;
+        sample.grade = "-".into();
+        sample.verdict = "出口变化，等待完整体检".into();
+        sample.exit_ip.clone_from(&outcome.exit_ip);
+        sample.country_code.clone_from(&outcome.country_code);
+        sample.witness_count = 1;
+        sample.witness_ips.extend(outcome.exit_ip.clone());
+        sample.lock_triggered = latched;
+        sample.lock_message = saved.and_then(|p| p.lock_message.clone());
+        probes.insert(source.id.clone(), sample);
+    }
+    let existing = probes.get_mut(&source.id)?;
+    if !stale {
+        if !region_unknown {
+            existing.sentinel_checked_at = Some(outcome.checked_at);
+        }
+        if outcome.latency_ms.is_some() {
+            existing.latency_ms = outcome.latency_ms;
+        }
+    }
+    if outcome.lock_triggered {
+        existing.lock_triggered = true;
+        existing.lock_message.clone_from(&outcome.lock_message);
+        let _ = storage::save_probes(&probes);
+    }
+    Some(recheck && !outcome.lock_triggered && !latched)
+}
+
 async fn run_sentinel_checks(state: &Arc<AppState>) {
+    let epoch = state.verification_epoch.load(Ordering::SeqCst);
     let verifying_ids: std::collections::HashSet<String> = state
         .gateway
         .snapshots()
@@ -1426,116 +1704,7 @@ async fn run_sentinel_checks(state: &Arc<AppState>) {
         return;
     }
 
-    let mut handles = Vec::new();
-    let mut full_probe_ids = Vec::new();
-    for (line, prev_ip, needs_full_probe, is_verifying) in candidates {
-        if needs_full_probe {
-            full_probe_ids.push(line.id);
-            continue;
-        }
-        let st = Arc::clone(state);
-        handles.push(tokio::spawn(async move {
-            let (eff_line, _ephem_ssh) = match st
-                .resolve_effective_line_with_ephemeral_ssh(&line)
-                .await
-            {
-                Ok(pair) => pair,
-                Err(_) => (st.resolve_effective_line(&line), None),
-            };
-            let prot = eff_line.protection_mode;
-            let outcome =
-                probe::sentinel_check_line(&eff_line, &st.gateway, prev_ip.as_deref()).await;
-            drop(_ephem_ssh);
-            (eff_line.id, prot, is_verifying, outcome)
-        }));
-    }
-
-    for line_id in full_probe_ids {
-        let _ = probe_single_line_internal(state, &line_id).await;
-    }
-
-    let mut dirty_probes = false;
-    let mut dirty_health = false;
-    let mut recovered_ids = Vec::new();
-    for h in handles {
-        if let Ok((line_id, prot, was_verifying, outcome)) = h.await {
-            if let Some(ev) = outcome.event {
-                state.maybe_dispatch_alert(&ev);
-                state.push_event(ev);
-            }
-            if !outcome.ok {
-                let mut h_guard = state.health.write();
-                health::record_sample(
-                    &mut h_guard,
-                    &line_id,
-                    HealthSample {
-                        ts: outcome.checked_at,
-                        ok: false,
-                        latency_ms: outcome.latency_ms,
-                        exit_ip: None,
-                        drifted: false,
-                    },
-                );
-                dirty_health = true;
-            } else {
-                if outcome.drifted {
-                    let mut h_guard = state.health.write();
-                    health::record_sample(
-                        &mut h_guard,
-                        &line_id,
-                        HealthSample {
-                            ts: outcome.checked_at,
-                            ok: true,
-                            latency_ms: outcome.latency_ms,
-                            exit_ip: outcome.exit_ip.clone(),
-                            drifted: true,
-                        },
-                    );
-                    dirty_health = true;
-                }
-                let need_region_escalation = was_verifying
-                    && prot == ProtectionMode::RegionLock
-                    && !outcome.lock_triggered
-                    && outcome.country_code.is_none();
-                let mut guard = state.probes.write();
-                if let Some(existing) = guard.get_mut(&line_id) {
-                    let was_failed = !existing.ok;
-                    existing.sentinel_checked_at = Some(outcome.checked_at);
-                    if existing.country_code.is_none() && outcome.country_code.is_some() {
-                        existing.country_code = outcome.country_code;
-                    }
-                    if outcome.drifted {
-                        if outcome.lock_triggered {
-                            existing.lock_triggered = true;
-                        }
-                        existing.lock_message = outcome.lock_message;
-                        if let Some(ip) = outcome.exit_ip {
-                            existing.exit_ip = Some(ip);
-                        }
-                    } else {
-                        if let Some(lat) = outcome.latency_ms {
-                            existing.latency_ms = Some(lat);
-                        }
-                        if (was_failed && !outcome.lock_triggered) || need_region_escalation {
-                            recovered_ids.push(line_id.clone());
-                        }
-                    }
-                    dirty_probes = true;
-                } else if need_region_escalation {
-                    recovered_ids.push(line_id.clone());
-                }
-            }
-        }
-    }
-    if dirty_health {
-        let _ = health::save_health_store(&state.health.read());
-    }
-    if dirty_probes {
-        let _ = storage::save_probes(&state.probes.read());
-    }
-    for line_id in recovered_ids {
-        let _ = probe_single_line_internal(state, &line_id).await;
-    }
+    probe_scheduler::sentinel(state, epoch, candidates).await;
 }
 
 fn collect_audit_targets(state: &Arc<AppState>, cfg: &StudioConfig) -> Vec<AuditTarget> {
@@ -1975,7 +2144,8 @@ async fn save_studio_settings(
 ) -> Result<StudioConfig, String> {
     let upstream_patched = upstream.is_some();
     let (cfg, autostart_sync, upstream_changed) = {
-        let mut guard = state.config.write();
+        let mut live = state.config.write();
+        let mut guard = live.clone();
         let prev_login = guard.launch_at_login;
         let prev_min = guard.start_minimized;
 
@@ -2033,24 +2203,27 @@ async fn save_studio_settings(
             let clean = iq.trim().to_owned();
             guard.ipqs_api_key = (!clean.is_empty()).then_some(clean);
         }
-        let mut upstream_changed = false;
         if let Some(u) = upstream {
             guard.upstream = u;
+        }
+        if let Some(a) = alerts {
+            guard.alerts = a;
+        }
+        storage::save_config(&guard).map_err(|e| e.to_string())?;
+        let mut upstream_changed = false;
+        if upstream_patched {
             upstream::clear_cached_loopback_proxy();
             let excluded = reserved_local_ports(&guard);
             let prev_effective = state.gateway.upstream();
             let (_, effective) =
                 upstream::resolve_effective_upstream_with_exclusions(&guard.upstream, &excluded);
             if prev_effective != effective {
+                begin_verifying_locked_lines(&state, &guard, "本地上游网关配置已更新，正在复核固定出口一致性…");
                 state.gateway.set_upstream(effective.clone());
                 state.ssh_jump.set_upstream(effective);
                 upstream_changed = true;
             }
         }
-        if let Some(a) = alerts {
-            guard.alerts = a;
-        }
-
         let need_autostart_sync =
             guard.launch_at_login != prev_login || (guard.launch_at_login && guard.start_minimized != prev_min);
         let sync_tuple = if need_autostart_sync {
@@ -2059,8 +2232,8 @@ async fn save_studio_settings(
             None
         };
 
-        storage::save_config(&guard).map_err(|e| e.to_string())?;
-        (guard.clone(), sync_tuple, upstream_changed)
+        *live = guard;
+        (live.clone(), sync_tuple, upstream_changed)
     };
 
     // Hot-update Domain Guard & Smart Router rules without restarting listeners or dropping tunnels
@@ -2074,10 +2247,6 @@ async fn save_studio_settings(
     }
 
     if upstream_changed {
-        begin_verifying_locked_lines(
-            &state,
-            "本地上游网关配置已更新，正在复核固定出口一致性…",
-        );
         let bg = Arc::clone(&state);
         tauri::async_runtime::spawn(async move {
             let _ = run_upstream_check(&bg, false).await;
@@ -2111,21 +2280,32 @@ async fn check_upstream_health(state: State<'_, Arc<AppState>>) -> Result<Upstre
 #[tauri::command]
 async fn upsert_line(
     state: State<'_, Arc<AppState>>,
-    mut line: FixedLineConfig,
+    line: FixedLineConfig,
+    expected: Option<FixedLineConfig>,
 ) -> Result<StudioConfig, String> {
-    let tele_snapshot = state.telemetry.read().clone();
-    let (
-        cfg,
-        saved_id,
-        saved_standby,
-        saved_manual_paused,
-        saved_quota_reason,
-        saved_limit_mb,
-        saved_cycle_limit_gb,
-        verify_before_open,
-        spawn_edit_probe,
-    ) = {
+    upsert_line_inner(&state, line, expected.as_ref()).await
+}
+
+async fn upsert_line_inner(
+    state: &Arc<AppState>,
+    mut line: FixedLineConfig,
+    expected: Option<&FixedLineConfig>,
+) -> Result<StudioConfig, String> {
+    let (cfg, saved_id, saved_standby, saved_limit_mb, saved_cycle_limit_gb, spawn_edit_probe) = {
         let mut guard = state.config.write();
+        if let Some(before) = expected
+            && (line.id != before.id
+                || !guard.lines.iter().any(|l| {
+                    same_line_route(l, before)
+                        && l.domain_guard == before.domain_guard
+                        && l.lan_share == before.lan_share
+                        && l.lan_username == before.lan_username
+                        && l.lan_password == before.lan_password
+                        && l.sticky_session == before.sticky_session
+                }))
+        {
+            return Err("专线已被修改或移除，请刷新并重新编辑".into());
+        }
         if line.id.trim().is_empty() {
             line.id = format!("line_{}", &Uuid::new_v4().simple().to_string()[..10]);
         }
@@ -2206,66 +2386,88 @@ async fn upsert_line(
                 "三跳白名单模式必须填写跳板代理（Jump VPS）地址或 OpenSSH 跳板配置".to_owned(),
             );
         }
-        // Preserve existing `quota_paused` flag if UI roundtripped or check whether raised/cleared limits unpause it
-        if !line.standby
-            && let Some(prev) = guard.lines.iter().find(|l| l.id == line.id)
-            && prev.quota_paused
-        {
-            line.quota_paused = true;
+        let previous = guard.lines.iter().find(|l| l.id == line.id);
+        if let Some(prev) = previous {
+            // The editor owns configuration, never the pause latch or lock baseline.
+            line.manual_paused = prev.manual_paused;
+            line.protection_mode = prev.protection_mode;
+            line.locked_ip.clone_from(&prev.locked_ip);
+            line.locked_country_code
+                .clone_from(&prev.locked_country_code);
         }
-        let active_quota_err = active_quota_pause_violation(&line, &tele_snapshot, Utc::now());
-        if line.quota_paused && active_quota_err.is_none() {
-            line.quota_paused = false;
-        }
-        let saved_quota_reason = if line.quota_paused {
-            active_quota_err
-        } else {
-            None
-        };
-        let saved_id = line.id.clone();
-        let saved_standby = line.standby;
-        let saved_manual_paused = line.manual_paused;
-        let saved_limit_mb = line.daily_traffic_limit_mb;
-        let saved_cycle_limit_gb = line.billing_cycle_limit_gb;
-        let is_locked = line.enabled
+        let quota_reason = (!line.standby)
+            .then(|| active_quota_pause_violation(&line, &state.telemetry.read(), Utc::now()))
+            .flatten();
+        line.quota_paused = quota_reason.is_some();
+        let changed = previous.is_none_or(|prev| !same_line_route(prev, &line));
+        let verify = line.enabled
             && !line.standby
             && !line.manual_paused
             && !line.quota_paused
-            && matches!(
-                line.protection_mode,
-                ProtectionMode::ExactIpLock | ProtectionMode::RegionLock
-            );
-        let (is_brand_new, routing_changed) =
-            if let Some(slot) = guard.lines.iter_mut().find(|l| l.id == line.id) {
-                if line.created_at.is_none() {
-                    line.created_at = slot.created_at;
-                }
-                let changed = slot.exit != line.exit
-                    || slot.jump != line.jump
-                    || slot.ssh_jump != line.ssh_jump
-                    || slot.chain_mode != line.chain_mode
-                    || (!slot.enabled && line.enabled)
-                    || (slot.standby && !line.standby);
-                *slot = line;
-                (false, changed)
+            && line.protection_mode != ProtectionMode::AlertOnly
+            && changed;
+        let spawn_probe = verify && previous.is_some();
+        let mut next = guard.clone();
+        if let Some(slot) = next.lines.iter_mut().find(|l| l.id == line.id) {
+            line.created_at = slot.created_at.or(line.created_at);
+            *slot = line.clone();
+        } else {
+            line.created_at.get_or_insert_with(Utc::now);
+            next.lines.push(line.clone());
+        }
+        let locked = state.gateway.gate_state_of(&line.id) == Some(LineGateState::PausedByLock);
+        if changed {
+            let mut proofs = state.probes.write();
+            let mut updated = proofs.clone();
+            if locked {
+                let last = updated.entry(line.id.clone()).or_insert_with(|| {
+                    probe::failed_report(&line, "专线已触发漂移锁定".into(), Utc::now()).0
+                });
+                last.lock_triggered = true;
+                last.ok = false;
             } else {
-                if line.created_at.is_none() {
-                    line.created_at = Some(Utc::now());
+                updated.remove(&line.id);
+            }
+            persist_config_and_probes(&guard, &next, &updated)?;
+            *proofs = updated;
+            state.site_probes.write().remove(&line.id);
+        } else {
+            storage::save_config(&next).map_err(|e| e.to_string())?;
+        }
+        *guard = next;
+        if !locked {
+            if line.standby || !line.enabled {
+                if state.gateway.gate_state_of(&line.id).is_some() {
+                    state.gateway.pause_line(
+                        &line.id,
+                        LineGateState::PausedManual,
+                        "正在停用专线".into(),
+                    );
                 }
-                guard.lines.push(line);
-                (true, true)
-            };
-        storage::save_config(&guard).map_err(|e| e.to_string())?;
+            } else if line.manual_paused || line.quota_paused {
+                state.gateway.pause_line(
+                    &line.id,
+                    LineGateState::PausedManual,
+                    quota_reason.unwrap_or_else(|| "已手动暂停该专线转发".to_owned()),
+                );
+            } else if changed {
+                // A replaced or re-enabled listener must not inherit the previous route or pause.
+                let reason = "专线配置已更新，正在重新绑定并核验出口";
+                state
+                    .gateway
+                    .transition_manual_pause_to_verifying(&line.id, reason.into());
+                state.gateway.begin_verifying_line(&line.id, reason.into());
+            } else if state.gateway.gate_state_of(&line.id) == Some(LineGateState::PausedManual) {
+                unpause_line_respecting_lock(state, &line, "配额恢复前正在实测复核固定出口一致性…");
+            }
+        }
         (
             guard.clone(),
-            saved_id,
-            saved_standby,
-            saved_manual_paused,
-            saved_quota_reason,
-            saved_limit_mb,
-            saved_cycle_limit_gb,
-            is_locked && (is_brand_new || routing_changed),
-            is_locked && !is_brand_new && routing_changed,
+            line.id,
+            line.standby,
+            line.daily_traffic_limit_mb,
+            line.billing_cycle_limit_gb,
+            spawn_probe,
         )
     };
 
@@ -2333,68 +2535,140 @@ async fn upsert_line(
         .is_some_and(|l| l.enabled);
     if saved_standby || !saved_enabled {
         state.sticky_rolls.cancel_line(&saved_id);
-        for lease_rec in state.agent_leases.release_for_line(&saved_id, &state.gateway) {
+        for lease_rec in state
+            .agent_leases
+            .release_for_line(&saved_id, &state.gateway)
+        {
             state
                 .tracked_workspaces
                 .write()
                 .remove(&lease_rec.workspace_id);
         }
     }
-    if saved_standby {
-        state.gateway.resume_line(&saved_id);
-    }
-
-    let was_locked =
-        !saved_standby && state.gateway.gate_state_of(&saved_id) == Some(LineGateState::PausedByLock);
-    if !saved_standby && !was_locked && verify_before_open {
-        state.gateway.begin_verifying_line(
-            &saved_id,
-            "专线配置已更新，正在实测核验固定出口…".to_owned(),
-        );
-    }
-
     state.refresh_app_router_cache(&cfg);
     state
         .sync_gateway_and_bridges()
         .await
         .map_err(|e| e.to_string())?;
-
-    if !saved_standby && !was_locked {
-        if saved_manual_paused {
-            state.gateway.pause_line(
-                &saved_id,
-                LineGateState::PausedManual,
-                "已手动暂停该专线转发".to_owned(),
-            );
-        } else if let Some(q_reason) = saved_quota_reason {
-            state
-                .gateway
-                .pause_line(&saved_id, LineGateState::PausedManual, q_reason);
-        } else if verify_before_open {
-            state.gateway.begin_verifying_line(
-                &saved_id,
-                "专线配置已更新，正在实测核验固定出口…".to_owned(),
-            );
-            if spawn_edit_probe {
-                let bg = Arc::clone(&state);
-                let probe_id = saved_id.clone();
-                tauri::async_runtime::spawn(async move {
-                    let _ = probe_single_line_internal(&bg, &probe_id).await;
-                });
-            }
-        } else if state.gateway.gate_state_of(&saved_id) == Some(LineGateState::PausedManual)
-            && let Some(saved_line) = cfg.lines.iter().find(|l| l.id == saved_id)
+    {
+        let live = state.config.read();
+        if let Some(line) = live.lines.iter().find(|l| l.id == saved_id)
+            && line.protection_mode == ProtectionMode::AlertOnly
+            && !line.manual_paused
+            && !line.quota_paused
+            && state.listener_matches(line)
+            && cfg.lines.iter().any(|saved| same_probe_target(saved, line))
         {
-            unpause_line_respecting_lock(
-                &state,
-                saved_line,
-                "配额恢复前正在实测复核固定出口一致性…",
-            );
+            state.gateway.complete_verifying_line(&saved_id);
         }
     }
-    tray::refresh_tray_if_changed(&state);
-    maybe_auto_push_sync_dir(&state);
+    if spawn_edit_probe {
+        let bg = Arc::clone(state);
+        tauri::async_runtime::spawn(async move {
+            let _ = probe_single_line_internal(&bg, &saved_id).await;
+        });
+    }
+    tray::refresh_tray_if_changed(state);
+    maybe_auto_push_sync_dir(state);
     Ok(cfg)
+}
+
+// Do not let an isolated verification overwrite a drift observed while it was in flight.
+fn newer_drift(state: &AppState, report: &ProbeReport) -> bool {
+    state.probes.read().get(&report.line_id).is_some_and(|p| {
+        p.lock_triggered && p.sentinel_checked_at.unwrap_or(p.probed_at) > report.probed_at
+    })
+}
+
+// Each file is replaced atomically. If the second write fails, restore the previous
+// config while its write lock is still held and before publishing the new route.
+fn persist_config_and_probes(
+    current: &StudioConfig,
+    next: &StudioConfig,
+    probes: &HashMap<String, ProbeReport>,
+) -> Result<(), String> {
+    storage::save_config(next).map_err(|e| e.to_string())?;
+    if let Err(err) = storage::save_probes(probes) {
+        storage::save_config(current)
+            .map_err(|_| "体检记录写入失败，配置回滚失败，请检查磁盘空间和文件权限".to_owned())?;
+        return Err(format!("体检记录写入失败，已保留原配置：{err}"));
+    }
+    Ok(())
+}
+
+fn commit_verified_exit(
+    state: &AppState,
+    original: &FixedLineConfig,
+    report: &ProbeReport,
+    epoch: u64,
+    allow_unlock: bool,
+    update: impl FnOnce(&mut FixedLineConfig),
+) -> Result<StudioConfig, String> {
+    let mut guard = state.config.write();
+    let mut next = guard.clone();
+    let target = next
+        .lines
+        .iter_mut()
+        .find(|l| same_probe_target(l, original))
+        .ok_or_else(|| "专线或锁定设置已变化，请重新复测".to_owned())?;
+    if state.verification_epoch.load(Ordering::SeqCst) != epoch
+        || target.manual_paused != original.manual_paused
+        || newer_drift(state, report)
+        || (!allow_unlock
+            && state.gateway.gate_state_of(&target.id) == Some(LineGateState::PausedByLock))
+    {
+        return Err("专线暂停或网络状态已变化，已取消本次切换".into());
+    }
+    if !report.ok
+        || report.rotation_detected
+        || report.lock_triggered
+        || report
+            .exit_ip
+            .as_deref()
+            .is_none_or(|ip| ip.trim().is_empty())
+        || (target.protection_mode != ProtectionMode::AlertOnly && !report.dual_source_match)
+        || (target.protection_mode == ProtectionMode::RegionLock
+            && report
+                .country_code
+                .as_deref()
+                .is_none_or(|cc| cc.trim().is_empty()))
+    {
+        return Err("新出口证据不足，已保留原专线和锁定状态".into());
+    }
+    update(target);
+    if target.protection_mode != ProtectionMode::AlertOnly || target.locked_ip.is_some() {
+        target.locked_ip.clone_from(&report.exit_ip);
+    }
+    if report.country_code.is_some() {
+        target.locked_country_code.clone_from(&report.country_code);
+    }
+    let paused = target.manual_paused || target.quota_paused;
+    let changed = !same_line_route(target, original);
+    let mut proofs = state.probes.write();
+    let mut updated = proofs.clone();
+    updated.insert(original.id.clone(), report.clone());
+    if let Err(err) = persist_config_and_probes(&guard, &next, &updated) {
+        state.gateway.pause_line(
+            &original.id,
+            LineGateState::PausedByLock,
+            "无法保存新出口配置或体检结果，已停止转发".into(),
+        );
+        return Err(err);
+    }
+    if paused {
+        state.gateway.pause_line(
+            &original.id,
+            LineGateState::PausedManual,
+            "专线处于手动或流量配额暂停状态".into(),
+        );
+    } else if changed {
+        state
+            .gateway
+            .begin_verifying_line(&original.id, "切换出口，正在更新本地监听".into());
+    }
+    *guard = next;
+    *proofs = updated;
+    Ok(guard.clone())
 }
 
 /// Atomic Zero-Disruption Smooth IP Swap (Keep Local Port & All Bindings):
@@ -2414,6 +2688,8 @@ async fn replace_line_exit(
     expires_at: Option<String>,
     monthly_cost_usd: Option<f64>,
 ) -> Result<(StudioConfig, ProbeReport), String> {
+    let epoch = state.verification_epoch.load(Ordering::SeqCst);
+    let allow_unlock = state.gateway.gate_state_of(&line_id) == Some(LineGateState::PausedByLock);
     let existing = state
         .config
         .read()
@@ -2455,13 +2731,7 @@ async fn replace_line_exit(
     drop(temp_listener);
 
     let temp_gw = GatewayManager::new();
-    let (up_settings, excluded_ports) = {
-        let cfg_r = state.config.read();
-        (cfg_r.upstream.clone(), reserved_local_ports(&cfg_r))
-    };
-    let (_, effective_up) =
-        upstream::resolve_effective_upstream_with_exclusions(&up_settings, &excluded_ports);
-    temp_gw.set_upstream(effective_up);
+    temp_gw.set_upstream(state.gateway.upstream());
 
     let (eff_existing, _ephem_ssh) = if target_chain == ChainMode::JumpChain
         && jump.is_none()
@@ -2520,7 +2790,7 @@ async fn replace_line_exit(
             report.witness_ips.join(" / ")
         ));
     }
-    if existing.protection_mode == ProtectionMode::ExactIpLock && !report.dual_source_match {
+    if existing.protection_mode != ProtectionMode::AlertOnly && !report.dual_source_match {
         return Err(
             "新住宅代理双源出口 IP 不一致（未通过严格锁定核验），已放弃替换并保持原专线不变"
                 .to_owned(),
@@ -2548,13 +2818,7 @@ async fn replace_line_exit(
     state.sticky_rolls.cancel_line(&line_id);
 
     // Step 2: Atomically commit new exit on the exact same line_id & local_port
-    let (cfg, is_quota_paused) = {
-        let mut guard = state.config.write();
-        let target = guard
-            .lines
-            .iter_mut()
-            .find(|l| l.id == line_id)
-            .ok_or_else(|| "专线已被移除".to_owned())?;
+    let cfg = commit_verified_exit(&state, &existing, &report, epoch, allow_unlock, |target| {
         let next_sticky = match new_exit
             .username
             .as_deref()
@@ -2584,13 +2848,6 @@ async fn replace_line_exit(
             target.ssh_jump = None;
         }
         target.sticky_session = next_sticky;
-        target.manual_paused = false;
-        if target.protection_mode != ProtectionMode::AlertOnly || target.locked_ip.is_some() {
-            target.locked_ip = Some(new_ip.clone());
-        }
-        if report.country_code.is_some() {
-            target.locked_country_code = report.country_code.clone();
-        }
         if let Some(p) = provider_name.filter(|s| !s.trim().is_empty()) {
             target.provider_name = Some(p);
         }
@@ -2600,24 +2857,16 @@ async fn replace_line_exit(
         if let Some(cost) = monthly_cost_usd {
             target.monthly_cost_usd = Some(cost);
         }
-        let qp = target.quota_paused;
-        storage::save_config(&guard).map_err(|e| e.to_string())?;
-        (guard.clone(), qp)
-    };
+    })?;
 
     state
         .sync_gateway_and_bridges()
         .await
         .map_err(|e| e.to_string())?;
-    if !is_quota_paused {
-        state.gateway.resume_line(&line_id);
+    if let Some(saved) = cfg.lines.iter().find(|l| l.id == line_id) {
+        resume_verified_swap(&state, saved, epoch, allow_unlock);
     }
     state.record_probe_health(&report);
-    {
-        let mut probes = state.probes.write();
-        probes.insert(line_id.clone(), report.clone());
-        let _ = storage::save_probes(&probes);
-    }
     state.site_probes.write().remove(&line_id);
 
     state.push_event(GuardEvent {
@@ -2649,7 +2898,6 @@ async fn batch_import_lines(
 ) -> Result<(usize, StudioConfig), String> {
     let import_as_standby = standby.unwrap_or(false);
     let pv_list = preverified.unwrap_or_default();
-    let now_utc = Utc::now();
 
     let (added, verify_ids, seeded_probes, cfg) = {
         let mut guard = state.config.write();
@@ -2687,13 +2935,11 @@ async fn batch_import_lines(
                 {
                     line.region_tag = cc.to_ascii_uppercase();
                 }
-                if rep.ok && rep.dual_source_match && !rep.rotation_detected {
+                if can_initialize_baseline(&rep) {
                     line.protection_mode = ProtectionMode::ExactIpLock;
                     line.locked_ip = rep.exit_ip.clone();
                     line.locked_country_code = rep.country_code.clone();
-                    let age_secs = (now_utc - rep.sentinel_checked_at.unwrap_or(rep.probed_at))
-                        .num_seconds();
-                    freshly_verified = age_secs < 300;
+                    freshly_verified = fresh_verified_probe(&line, &rep);
                 }
                 seeded_probes.push((line.id.clone(), rep));
             }
@@ -2714,27 +2960,22 @@ async fn batch_import_lines(
         }
 
         let count = parsed.len();
-        guard.lines.extend(parsed);
-        storage::save_config(&guard).map_err(|e| e.to_string())?;
+        let mut next = guard.clone();
+        next.lines.extend(parsed);
+        storage::save_config(&next).map_err(|e| e.to_string())?;
+        *guard = next;
+        for id in &verify_ids {
+            state.gateway.begin_verifying_line(id, "新导入专线正在执行首次出口核验…".into());
+        }
+        if !seeded_probes.is_empty() {
+            let mut cache = state.probes.write();
+            cache.extend(seeded_probes.iter().cloned());
+            let _ = storage::save_probes(&cache);
+        }
         (count, verify_ids, seeded_probes, guard.clone())
     };
-
-    if !seeded_probes.is_empty() {
-        for (_, rep) in &seeded_probes {
-            state.record_probe_health(rep);
-        }
-        let mut p_guard = state.probes.write();
-        for (id, rep) in seeded_probes {
-            p_guard.insert(id, rep);
-        }
-        let _ = storage::save_probes(&p_guard);
-    }
-
-    for id in &verify_ids {
-        state.gateway.begin_verifying_line(
-            id,
-            "新导入专线正在执行首次出口核验…".to_owned(),
-        );
+    for (_, rep) in &seeded_probes {
+        state.record_probe_health(rep);
     }
     state
         .sync_gateway_and_bridges()
@@ -2764,7 +3005,10 @@ fn cleanup_removed_line_runtime(state: &Arc<AppState>, line_id: &str) {
         *state.cached_bypass_audits.write() = None;
     }
     state.temp_routes.write().retain(|r| r.line_id != line_id);
-    state.gateway.resume_line(line_id);
+    // The old listener is still running until sync_lines removes it.
+    if state.gateway.gate_state_of(line_id) != Some(LineGateState::PausedByLock) {
+        state.gateway.pause_line(line_id, LineGateState::PausedManual, "正在停用专线".into());
+    }
 }
 
 #[tauri::command]
@@ -2774,13 +3018,15 @@ async fn delete_line(
 ) -> Result<StudioConfig, String> {
     let cfg = {
         let mut guard = state.config.write();
-        guard.lines.retain(|l| l.id != line_id);
-        guard.pac_rules.retain(|r| r.line_id != line_id);
-        guard.app_routes.retain(|r| r.line_id != line_id);
-        storage::save_config(&guard).map_err(|e| e.to_string())?;
+        let mut next = guard.clone();
+        next.lines.retain(|l| l.id != line_id);
+        next.pac_rules.retain(|r| r.line_id != line_id);
+        next.app_routes.retain(|r| r.line_id != line_id);
+        storage::save_config(&next).map_err(|e| e.to_string())?;
+        cleanup_removed_line_runtime(&state, &line_id);
+        *guard = next;
         guard.clone()
     };
-    cleanup_removed_line_runtime(&state, &line_id);
     state.probes.write().remove(&line_id);
     let _ = storage::save_probes(&state.probes.read());
     state.site_probes.write().remove(&line_id);
@@ -2796,6 +3042,7 @@ async fn delete_line(
         .sync_gateway_and_bridges()
         .await
         .map_err(|e| e.to_string())?;
+    forget_removed_gates(&state, &[line_id]);
     tray::refresh_tray_if_changed(&state);
     maybe_auto_push_sync_dir(&state);
     Ok(cfg)
@@ -2870,19 +3117,18 @@ fn batch_set_lines_lock(
     state: State<'_, Arc<AppState>>,
     protection_mode: ProtectionMode,
 ) -> Result<(usize, StudioConfig), String> {
+    let mut guard = state.config.write();
+    let mut next = guard.clone();
     let probes = state.probes.read().clone();
     let mut to_resume = Vec::new();
     let mut to_lock: Vec<(String, String)> = Vec::new();
     let mut to_verify: Vec<String> = Vec::new();
-    let mut guard = state.config.write();
     let mut updated = 0usize;
-    for line in guard.lines.iter_mut().filter(|l| l.enabled && !l.standby) {
+    for line in next.lines.iter_mut().filter(|l| l.enabled && !l.standby) {
         line.protection_mode = protection_mode;
         let last_p = probes.get(&line.id);
         if let Some(p) = last_p
-            && p.ok
-            && !p.rotation_detected
-            && !p.lock_triggered
+            && can_initialize_baseline(p)
         {
             if line.locked_ip.is_none() && p.exit_ip.is_some() {
                 line.locked_ip = p.exit_ip.clone();
@@ -2898,18 +3144,16 @@ fn batch_set_lines_lock(
         } else if let Some(reason) = has_unconfirmed_drift_lock(line, last_p) {
             to_lock.push((line.id.clone(), reason));
         } else if !line.manual_paused && !line.quota_paused {
-            let fresh = last_p.is_some_and(|p| {
-                p.ok && (Utc::now() - p.sentinel_checked_at.unwrap_or(p.probed_at)).num_seconds() < 300
-            });
+            let fresh = last_p.is_some_and(|p| fresh_verified_probe(line, p));
             if !fresh {
                 to_verify.push(line.id.clone());
             }
         }
         updated += 1;
     }
-    storage::save_config(&guard).map_err(|e| e.to_string())?;
+    storage::save_config(&next).map_err(|e| e.to_string())?;
+    *guard = next;
     let cfg = guard.clone();
-    drop(guard);
 
     if !to_resume.is_empty() {
         let mut p_guard = state.probes.write();
@@ -2922,7 +3166,9 @@ fn batch_set_lines_lock(
                 rep.lock_message = None;
                 p_dirty = true;
             }
-            state.gateway.resume_line(id);
+            if guard.lines.iter().any(|l| l.id == *id && state.listener_matches(l)) {
+                state.gateway.resume_line(id);
+            }
         }
         if p_dirty {
             let _ = storage::save_probes(&p_guard);
@@ -2945,6 +3191,7 @@ fn batch_set_lines_lock(
             run_sentinel_checks(&bg).await;
         });
     }
+    drop(guard);
     maybe_auto_push_sync_dir(&state);
     Ok((updated, cfg))
 }
@@ -3081,12 +3328,49 @@ async fn probe_adhoc_sites(
     Ok(results)
 }
 
+fn merge_pac_rules(
+    rules: &mut Vec<PacRule>,
+    domains: Vec<String>,
+    line_id: String,
+    note: Option<String>,
+    only_missing: bool,
+) -> usize {
+    let mut count = 0;
+    let note = note.unwrap_or_default();
+    for domain in domains {
+        if let Some(rule) = rules
+            .iter_mut()
+            .find(|r| r.domain.eq_ignore_ascii_case(&domain))
+        {
+            if only_missing {
+                continue;
+            }
+            rule.line_id.clone_from(&line_id);
+            rule.enabled = true;
+            if !note.is_empty() {
+                rule.note.clone_from(&note);
+            }
+        } else {
+            rules.push(PacRule {
+                id: format!("pac_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                domain,
+                line_id: line_id.clone(),
+                enabled: true,
+                note: note.clone(),
+            });
+        }
+        count += 1;
+    }
+    count
+}
+
 #[tauri::command]
 fn batch_upsert_pac_rules(
     state: State<'_, Arc<AppState>>,
     domains: Vec<String>,
     line_id: String,
     note: Option<String>,
+    only_missing: Option<bool>,
 ) -> Result<(usize, StudioConfig), String> {
     let cleaned: Vec<String> = domains
         .into_iter()
@@ -3097,30 +3381,10 @@ fn batch_upsert_pac_rules(
         return Err("请至少提供一个有效域名".to_owned());
     }
     let mut guard = state.config.write();
-    let mut count = 0usize;
-    let note_str = note.unwrap_or_default();
-    for domain in cleaned {
-        count += 1;
-        if let Some(existing) = guard
-            .pac_rules
-            .iter_mut()
-            .find(|r| r.domain.eq_ignore_ascii_case(&domain))
-        {
-            existing.line_id = line_id.clone();
-            existing.enabled = true;
-            if !note_str.is_empty() {
-                existing.note = note_str.clone();
-            }
-        } else {
-            guard.pac_rules.push(PacRule {
-                id: format!("pac_{}", &Uuid::new_v4().simple().to_string()[..8]),
-                domain,
-                line_id: line_id.clone(),
-                enabled: true,
-                note: note_str.clone(),
-            });
-        }
+    if !guard.lines.iter().any(|l| l.id == line_id && !l.standby) {
+        return Err("目标专线已不存在或为热备".to_owned());
     }
+    let count = merge_pac_rules(&mut guard.pac_rules, cleaned, line_id, note, only_missing.unwrap_or(false));
     storage::save_config(&guard).map_err(|e| e.to_string())?;
     let next_cfg = guard.clone();
     drop(guard);
@@ -3137,14 +3401,24 @@ fn set_line_lock_baseline(
     locked_ip: Option<String>,
     locked_country_code: Option<String>,
 ) -> Result<StudioConfig, String> {
+    let mut guard = state.config.write();
+    let mut next = guard.clone();
     let last_probe = state.probes.read().get(&line_id).cloned();
     let (cfg, should_resume, drift_lock_reason, should_verify) = {
-        let mut guard = state.config.write();
-        let line = guard
+        let line = next
             .lines
             .iter_mut()
             .find(|l| l.id == line_id)
             .ok_or_else(|| "未找到指定专线".to_owned())?;
+        let baseline = last_probe.as_ref().filter(|p| can_initialize_baseline(p));
+        if (locked_ip != line.locked_ip
+            && (line.locked_ip.is_some() || locked_ip != baseline.and_then(|p| p.exit_ip.clone())))
+            || (locked_country_code != line.locked_country_code
+                && (line.locked_country_code.is_some()
+                    || locked_country_code != baseline.and_then(|p| p.country_code.clone())))
+        {
+            return Err("体检结果已变化或未通过多源核验，请重新体检".into());
+        }
         line.protection_mode = protection_mode;
         line.locked_ip = locked_ip;
         line.locked_country_code = locked_country_code;
@@ -3157,9 +3431,7 @@ fn set_line_lock_baseline(
         } else {
             None
         };
-        let fresh = last_probe.as_ref().is_some_and(|p| {
-            p.ok && (Utc::now() - p.sentinel_checked_at.unwrap_or(p.probed_at)).num_seconds() < 300
-        });
+        let fresh = last_probe.as_ref().is_some_and(|p| fresh_verified_probe(line, p));
         let verify = line.enabled
             && !line.standby
             && !line.manual_paused
@@ -3167,7 +3439,8 @@ fn set_line_lock_baseline(
             && protection_mode != ProtectionMode::AlertOnly
             && lock_reason.is_none()
             && !fresh;
-        storage::save_config(&guard).map_err(|e| e.to_string())?;
+        storage::save_config(&next).map_err(|e| e.to_string())?;
+        *guard = next;
         (guard.clone(), resume, lock_reason, verify)
     };
     if should_resume {
@@ -3181,7 +3454,9 @@ fn set_line_lock_baseline(
                 let _ = storage::save_probes(&p_guard);
             }
         }
-        state.gateway.resume_line(&line_id);
+        if guard.lines.iter().any(|l| l.id == line_id && state.listener_matches(l)) {
+            state.gateway.resume_line(&line_id);
+        }
     } else if let Some(reason) = drift_lock_reason {
         state
             .gateway
@@ -3197,6 +3472,7 @@ fn set_line_lock_baseline(
             let _ = probe_single_line_internal(&bg, &verify_id).await;
         });
     }
+    drop(guard);
     maybe_auto_push_sync_dir(&state);
     Ok(cfg)
 }
@@ -3210,6 +3486,7 @@ async fn confirm_exit_swap_and_resume(
     state: State<'_, Arc<AppState>>,
     line_id: String,
 ) -> Result<ProbeReport, String> {
+    let epoch = state.verification_epoch.load(Ordering::SeqCst);
     let line = state
         .config
         .read()
@@ -3226,13 +3503,7 @@ async fn confirm_exit_swap_and_resume(
     drop(temp_listener);
 
     let temp_gw = GatewayManager::new();
-    let (up_settings, excluded_ports) = {
-        let cfg_r = state.config.read();
-        (cfg_r.upstream.clone(), reserved_local_ports(&cfg_r))
-    };
-    let (_, effective_up) =
-        upstream::resolve_effective_upstream_with_exclusions(&up_settings, &excluded_ports);
-    temp_gw.set_upstream(effective_up);
+    temp_gw.set_upstream(state.gateway.upstream());
 
     let (mut temp_line, _ephem_ssh) = state
         .resolve_effective_line_with_ephemeral_ssh(&line)
@@ -3260,54 +3531,20 @@ async fn confirm_exit_swap_and_resume(
     state.enrich_probe_report(&mut report).await;
     report.line_id = line_id.clone();
 
-    if !report.ok || report.exit_ip.is_none() || !report.dual_source_match || report.rotation_detected
-    {
-        state.gateway.pause_line(
-            &line_id,
-            LineGateState::PausedByLock,
-            "复测多源不一致或检出轮换伪装，保持熔断保护".to_owned(),
-        );
-        return Err("重新实测未通过多源一致防轮换核验，已保持熔断保护（正式端口未放行任何流量）".to_owned());
+    if !report.dual_source_match {
+        return Err("复测未通过多源一致核验，已保持原锁定状态".into());
     }
-
-    let new_ip = report.exit_ip.clone().unwrap();
-    let is_quota_paused = {
-        let mut guard = state.config.write();
-        let mut qp = false;
-        if let Some(target) = guard.lines.iter_mut().find(|l| l.id == line_id) {
-            target.locked_ip = Some(new_ip.clone());
-            target.manual_paused = false;
-            qp = target.quota_paused;
-            if report.country_code.is_some() {
-                target.locked_country_code = report.country_code.clone();
-            }
+    let cfg = commit_verified_exit(&state, &line, &report, epoch, true, |target| {
+        target.locked_ip.clone_from(&report.exit_ip);
+        target.manual_paused = false;
+    })?;
+    if let Some(saved) = cfg.lines.iter().find(|l| l.id == line_id) {
+        if !state.listener_matches(saved) {
+            state.sync_gateway_and_bridges().await.map_err(|e| e.to_string())?;
         }
-        if let Err(err) = storage::save_config(&guard) {
-            state.gateway.pause_line(
-                &line_id,
-                LineGateState::PausedByLock,
-                format!("保存新基准失败，保持熔断: {err}"),
-            );
-            return Err(format!("保存新基准失败: {err}"));
-        }
-        qp
-    };
-
-    // Lift live Kill-Switch ONLY after isolated dual-source verification and disk commit succeeded,
-    // while strictly honoring any active daily/billing-cycle traffic quota pause!
-    if is_quota_paused {
-        state.gateway.pause_line(
-            &line_id,
-            LineGateState::PausedManual,
-            "已确认新出口基准，但该专线当前仍处于流量超额暂停状态（请调高限额或等待次日/下周期重置）"
-                .to_owned(),
-        );
-    } else {
-        state.gateway.resume_line(&line_id);
+        resume_verified_swap(&state, saved, epoch, true);
     }
     state.record_probe_health(&report);
-    state.probes.write().insert(line_id.clone(), report.clone());
-    let _ = storage::save_probes(&state.probes.read());
     state.site_probes.write().remove(&line_id);
     state.push_event(GuardEvent {
         id: Uuid::new_v4().to_string(),
@@ -3316,7 +3553,7 @@ async fn confirm_exit_swap_and_resume(
         line_name: line.name,
         kind: "resumed".to_owned(),
         severity: "ok".to_owned(),
-        message: format!("已在隔离端口核验通过新固定出口 {} 并恢复正式通道放行", new_ip),
+        message: "已在隔离端口核验新固定出口并保存锁定基准".into(),
         detail: None,
     });
     tray::refresh_tray_if_changed(&state);
@@ -3338,6 +3575,7 @@ pub(crate) fn toggle_line_pause_internal(
     line_id: &str,
     paused: bool,
 ) -> Result<Vec<LineRuntimeSnapshot>, String> {
+    let mut guard = state.config.write();
     if state.gateway.gate_state_of(line_id) == Some(LineGateState::PausedByLock) {
         return Err(
             "该专线已触发防漂移熔断保护，请先点击「复测并确认更换出口」解除锁定，不可直接手动切换"
@@ -3345,63 +3583,53 @@ pub(crate) fn toggle_line_pause_internal(
         );
     }
     let last_probe = state.probes.read().get(line_id).cloned();
-    let tele_snapshot = state.telemetry.read().clone();
-    let needs_resume_verify = {
-        let mut guard = state.config.write();
-        let line = guard
-            .lines
-            .iter_mut()
-            .find(|l| l.id == line_id)
-            .ok_or_else(|| "未找到指定专线".to_owned())?;
-        if line.standby {
-            return Err("热备池条目未分配本地端口，无需手动暂停或恢复".to_owned());
+
+    let line = guard
+        .lines
+        .iter_mut()
+        .find(|l| l.id == line_id)
+        .ok_or_else(|| "未找到指定专线".to_owned())?;
+    if line.standby {
+        return Err("热备池条目未分配本地端口，无需手动暂停或恢复".to_owned());
+    }
+    if let Some(reason) = has_unconfirmed_drift_lock(line, last_probe.as_ref()) {
+        state
+            .gateway
+            .pause_line(line_id, LineGateState::PausedByLock, reason);
+        return Err(
+            "该专线处于未解除的防漂移锁定状态，请先点击「复测并确认更换出口」后再恢复".to_owned(),
+        );
+    }
+    let was_quota_paused = line.quota_paused;
+    if !paused {
+        if let Some(quota_err) =
+            active_quota_pause_violation(line, &state.telemetry.read(), Utc::now())
+        {
+            return Err(quota_err);
         }
-        if let Some(reason) = has_unconfirmed_drift_lock(line, last_probe.as_ref()) {
-            state
-                .gateway
-                .pause_line(line_id, LineGateState::PausedByLock, reason);
-            return Err(
-                "该专线处于未解除的防漂移锁定状态，请先点击「复测并确认更换出口」后再恢复"
-                    .to_owned(),
-            );
-        }
-        if !paused && line.quota_paused {
-            if let Some(quota_err) = active_quota_pause_violation(line, &tele_snapshot, Utc::now()) {
-                return Err(quota_err);
-            }
-            line.quota_paused = false;
-        }
-        line.manual_paused = paused;
-        let is_locked = line.enabled
-            && matches!(
-                line.protection_mode,
-                ProtectionMode::ExactIpLock | ProtectionMode::RegionLock
-            );
-        let probe_fresh = last_probe.as_ref().is_some_and(|p| {
-            p.ok && (Utc::now() - p.sentinel_checked_at.unwrap_or(p.probed_at)).num_seconds() < 300
-        });
-        storage::save_config(&guard).map_err(|e| e.to_string())?;
-        !paused && is_locked && !probe_fresh
-    };
+        line.quota_paused = false;
+    }
+    let was_paused = line.manual_paused;
+    line.manual_paused = paused;
+    let saved = line.clone();
     if paused {
         state.gateway.pause_line(
             line_id,
             LineGateState::PausedManual,
-            "已手动暂停该专线转发".to_owned(),
+            "已手动暂停该专线转发".into(),
         );
-    } else if needs_resume_verify {
-        state.gateway.transition_manual_pause_to_verifying(
-            line_id,
-            "恢复转发前正在复核固定出口一致性…".to_owned(),
-        );
-        let bg = Arc::clone(state);
-        let verify_id = line_id.to_owned();
-        tauri::async_runtime::spawn(async move {
-            let _ = probe_single_line_internal(&bg, &verify_id).await;
-        });
-    } else {
-        state.gateway.resume_line(line_id);
     }
+    if let Err(e) = storage::save_config(&guard) {
+        if !paused && let Some(line) = guard.lines.iter_mut().find(|l| l.id == line_id) {
+            line.manual_paused = was_paused;
+            line.quota_paused = was_quota_paused;
+        }
+        return Err(e.to_string());
+    }
+    if !paused {
+        unpause_line_respecting_lock(state, &saved, "恢复转发前正在复核固定出口一致性…");
+    }
+    drop(guard);
     tray::refresh_tray_if_changed(state);
     maybe_auto_push_sync_dir(state);
     Ok(state.gateway.snapshots())
@@ -3424,12 +3652,19 @@ fn upsert_workspace(
                 Some(&ws.id),
             ));
         }
-        if let Some(slot) = guard.workspaces.iter_mut().find(|w| w.id == ws.id) {
+        if let Some(active) = state.agent_leases.has_active_lease_for_workspace(&ws.id)
+            && (active.line_id != ws.line_id || ws.kind != model::WorkspaceKind::Browser)
+        {
+            return Err("请先结束工作空间租借，再更改专线或工作空间类型".into());
+        }
+        let mut next = guard.clone();
+        if let Some(slot) = next.workspaces.iter_mut().find(|w| w.id == ws.id) {
             *slot = ws;
         } else {
-            guard.workspaces.push(ws);
+            next.workspaces.push(ws);
         }
-        storage::save_config(&guard).map_err(|e| e.to_string())?;
+        storage::save_config(&next).map_err(|e| e.to_string())?;
+        *guard = next;
         guard.clone()
     };
     tray::refresh_tray_if_changed(&state);
@@ -3980,18 +4215,23 @@ fn export_backup_bundle(
     backup::export_encrypted_backup(&cfg, &passphrase).map_err(|e| e.to_string())
 }
 
+fn decode_backup_config(bundle_json: &str, passphrase: &str) -> Result<StudioConfig, String> {
+    let mut restored =
+        backup::import_encrypted_backup(bundle_json, passphrase).map_err(|e| e.to_string())?;
+    // Portable backups serialize the in-memory config. Disk prefix strings here are literal data.
+    if restored.api_token.trim().is_empty() {
+        restored.api_token = format!("ast_{}", Uuid::new_v4().simple());
+    }
+    Ok(restored)
+}
+
 #[tauri::command]
 async fn import_backup_bundle(
     state: State<'_, Arc<AppState>>,
     bundle_json: String,
     passphrase: String,
 ) -> Result<StudioConfig, String> {
-    let mut restored =
-        backup::import_encrypted_backup(&bundle_json, &passphrase).map_err(|e| e.to_string())?;
-    restored = secrets::unseal_config_from_disk(restored);
-    if restored.api_token.trim().is_empty() {
-        restored.api_token = format!("ast_{}", Uuid::new_v4().simple());
-    }
+    let mut restored = decode_backup_config(&bundle_json, &passphrase)?;
     // Clear foreign-OS file paths that do not exist on this machine so imported workspaces/SSH
     // configs don't fail unpredictably across Windows <-> macOS migrations.
     for ws in &mut restored.workspaces {
@@ -4009,92 +4249,12 @@ async fn import_backup_bundle(
             ssh.key_path = None;
         }
     }
-    let old_line_ids: Vec<String> = state
-        .config
-        .read()
-        .lines
-        .iter()
-        .map(|l| l.id.clone())
-        .collect();
-    for old_id in old_line_ids {
-        state.sticky_rolls.cancel_line(&old_id);
+    let removed = commit_imported_config(&state, &mut restored, None)?;
+    for line in &restored.lines {
+        state.sticky_rolls.cancel_line(&line.id);
     }
     state.temp_routes.write().clear();
-
-    let valid_ids: std::collections::HashSet<String> =
-        restored.lines.iter().map(|l| l.id.clone()).collect();
-    // Invalidate stale cached probes for any restored line whose exit/locked baseline changed
-    // so restored swapped lines enter `Verifying` instead of permanently locking into `PausedByLock`!
-    let prev_lines_map: HashMap<String, FixedLineConfig> = state
-        .config
-        .read()
-        .lines
-        .iter()
-        .map(|l| (l.id.clone(), l.clone()))
-        .collect();
-    let changed_ids: std::collections::HashSet<String> = restored
-        .lines
-        .iter()
-        .filter(|nl| match prev_lines_map.get(&nl.id) {
-            None => true,
-            Some(ol) => {
-                ol.exit.host != nl.exit.host
-                    || ol.exit.port != nl.exit.port
-                    || ol.exit.username != nl.exit.username
-                    || ol.locked_ip != nl.locked_ip
-                    || ol.locked_country_code != nl.locked_country_code
-                    || ol.chain_mode != nl.chain_mode
-            }
-        })
-        .map(|l| l.id.clone())
-        .collect();
-    {
-        let mut probes = state.probes.write();
-        probes.retain(|id, _| valid_ids.contains(id) && !changed_ids.contains(id));
-        let _ = storage::save_probes(&probes);
-    }
-    state
-        .site_probes
-        .write()
-        .retain(|id, _| valid_ids.contains(id) && !changed_ids.contains(id));
-    {
-        let mut guard = state.config.write();
-        *guard = restored.clone();
-        storage::save_config(&guard).map_err(|e| e.to_string())?;
-        let excluded = reserved_local_ports(&guard);
-        let (_, effective) =
-            upstream::resolve_effective_upstream_with_exclusions(&guard.upstream, &excluded);
-        state.gateway.set_upstream(effective);
-    }
     state.sync_domain_guard_to_gateway(&restored);
-
-    // Reset runtime pause table and pre-seed restored PausedByLock / PausedManual / Verifying states
-    // BEFORE and AFTER `sync_lines` so restored lines never leak unverified traffic on a new machine.
-    let probes_snapshot = state.probes.read().clone();
-    state.gateway.clear_persisted_pauses();
-    let mut needs_verify_probe = false;
-    for line in &restored.lines {
-        if line.standby {
-            continue;
-        }
-        if let Some((gate_state, reason)) =
-            should_restore_lock_pause(line, probes_snapshot.get(&line.id))
-        {
-            state.gateway.pause_line(&line.id, gate_state, reason);
-        } else if line.enabled
-            && matches!(
-                line.protection_mode,
-                ProtectionMode::ExactIpLock | ProtectionMode::RegionLock
-            )
-        {
-            state.gateway.begin_verifying_line(
-                &line.id,
-                "导入备份后正在实测复核固定出口一致性…".to_owned(),
-            );
-            needs_verify_probe = true;
-        }
-    }
-
     state.refresh_app_router_cache(&restored);
     state.agent_leases.release_all(&state.gateway);
     state.tracked_workspaces.write().clear();
@@ -4112,31 +4272,7 @@ async fn import_backup_bundle(
         .await
         .map_err(|e| e.to_string())?;
 
-    for line in &restored.lines {
-        if line.standby {
-            state.gateway.resume_line(&line.id);
-            continue;
-        }
-        match should_restore_lock_pause(line, probes_snapshot.get(&line.id)) {
-            Some((gate_state, reason)) => {
-                state.gateway.pause_line(&line.id, gate_state, reason);
-            }
-            None if line.enabled
-                && matches!(
-                    line.protection_mode,
-                    ProtectionMode::ExactIpLock | ProtectionMode::RegionLock
-                ) =>
-            {
-                state.gateway.begin_verifying_line(
-                    &line.id,
-                    "导入备份后正在实测复核固定出口一致性…".to_owned(),
-                );
-            }
-            None => {
-                state.gateway.resume_line(&line.id);
-            }
-        }
-    }
+    let needs_verify_probe = finish_imported_config(&state, &removed);
     #[cfg(not(debug_assertions))]
     {
         let _ = autostart::apply_launch_at_login(restored.launch_at_login, restored.start_minimized);
@@ -4572,6 +4708,12 @@ pub(crate) fn active_quota_pause_violation(
     tele: &telemetry::TelemetryStore,
     now_utc: DateTime<Utc>,
 ) -> Option<String> {
+    if tele.ledger_unreadable
+        && ((line.pause_on_traffic_limit && line.daily_traffic_limit_mb.is_some_and(|m| m > 0))
+            || (line.pause_on_cycle_limit && line.billing_cycle_limit_gb.is_some_and(|g| g > 0.0)))
+    {
+        return Some("流量账本无法读取，请检查或恢复 telemetry.json 后重启".into());
+    }
     let today_utc = now_utc.format("%Y-%m-%d").to_string();
     if line.pause_on_traffic_limit
         && let Some(limit_mb) = line.daily_traffic_limit_mb.filter(|&m| m > 0)
@@ -4622,8 +4764,7 @@ fn check_daily_traffic_budgets(state: &Arc<AppState>) {
     let lines = state.config.read().lines.clone();
     let snapshots = state.gateway.snapshots();
     let mut events_to_fire: Vec<GuardEvent> = Vec::new();
-    let mut pause_targets: Vec<(String, String)> = Vec::new();
-    let mut rollover_unpause_ids: Vec<String> = Vec::new();
+    let mut reconcile = false;
     let mut dirty = false;
 
     {
@@ -4663,9 +4804,6 @@ fn check_daily_traffic_budgets(state: &Arc<AppState>) {
                                 "请及时排查耗流进程以"
                             }
                         );
-                        if line.pause_on_traffic_limit {
-                            pause_targets.push((line.id.clone(), msg.clone()));
-                        }
                         events_to_fire.push(GuardEvent {
                             id: Uuid::new_v4().to_string(),
                             ts: now_utc,
@@ -4739,9 +4877,6 @@ fn check_daily_traffic_budgets(state: &Arc<AppState>) {
                                 "请及时续费或扩容流量以"
                             }
                         );
-                        if line.pause_on_cycle_limit {
-                            pause_targets.push((line.id.clone(), msg.clone()));
-                        }
                         events_to_fire.push(GuardEvent {
                             id: Uuid::new_v4().to_string(),
                             ts: now_utc,
@@ -4773,72 +4908,41 @@ fn check_daily_traffic_budgets(state: &Arc<AppState>) {
             }
         }
 
-        // Check if any quota-paused line rolled over into a fresh UTC day / billing cycle (< 100% of both active pause limits)
+        // Notification deduplication flags do not control whether traffic may flow.
         for line in &lines {
-            if line.quota_paused
-                && !pause_targets.iter().any(|(pid, _)| pid == &line.id)
-                && active_quota_pause_violation(line, &tele, now_utc).is_none()
-            {
-                rollover_unpause_ids.push(line.id.clone());
+            if !line.standby && line.quota_paused != active_quota_pause_violation(line, &tele, now_utc).is_some() {
+                reconcile = true;
+                break;
             }
         }
-
         if dirty {
             telemetry::save_telemetry_store(&tele);
         }
     }
 
-    if !rollover_unpause_ids.is_empty() {
-        let mut resume_lines = Vec::new();
-        {
-            let mut cfg_guard = state.config.write();
-            let mut cfg_dirty = false;
-            for line_id in &rollover_unpause_ids {
-                if let Some(line) = cfg_guard.lines.iter_mut().find(|l| &l.id == line_id)
-                    && line.quota_paused
-                {
-                    line.quota_paused = false;
-                    cfg_dirty = true;
-                    if !line.manual_paused && !line.standby && line.enabled {
-                        resume_lines.push(line.clone());
-                    }
-                }
+    if reconcile {
+        let mut cfg = state.config.write();
+        let mut changed = false;
+        for line in cfg.lines.iter_mut().filter(|l| !l.standby) {
+            let reason = active_quota_pause_violation(line, &state.telemetry.read(), Utc::now());
+            if line.quota_paused == reason.is_some() {
+                continue;
             }
-            if cfg_dirty {
-                let _ = storage::save_config(&cfg_guard);
+            line.quota_paused = reason.is_some();
+            changed = true;
+            if state.gateway.gate_state_of(&line.id) == Some(LineGateState::PausedByLock) {
+                continue;
             }
-        }
-        for line in resume_lines {
-            if state.gateway.gate_state_of(&line.id) == Some(LineGateState::PausedManual) {
-                unpause_line_respecting_lock(
-                    state,
-                    &line,
-                    "配额周期重置前正在实测复核固定出口一致性…",
-                );
-            }
-        }
-    }
-
-    if !pause_targets.is_empty() {
-        let mut cfg_guard = state.config.write();
-        let mut cfg_dirty = false;
-        for (line_id, _) in &pause_targets {
-            if let Some(line) = cfg_guard.lines.iter_mut().find(|l| &l.id == line_id)
-                && !line.quota_paused
+            if let Some(reason) = reason {
+                state.gateway.pause_line(&line.id, LineGateState::PausedManual, reason);
+            } else if line.enabled && !line.manual_paused
+                && state.gateway.gate_state_of(&line.id) == Some(LineGateState::PausedManual)
             {
-                line.quota_paused = true;
-                cfg_dirty = true;
+                unpause_line_respecting_lock(state, line, "配额周期重置前正在实测复核固定出口一致性…");
             }
         }
-        if cfg_dirty {
-            let _ = storage::save_config(&cfg_guard);
-        }
-    }
-    for (line_id, reason) in pause_targets {
-        if state.gateway.gate_state_of(&line_id) != Some(LineGateState::PausedByLock) {
-            state
-                .gateway
-                .pause_line(&line_id, LineGateState::PausedManual, reason);
+        if changed {
+            let _ = storage::save_config(&cfg);
         }
     }
     for ev in events_to_fire {
@@ -4848,7 +4952,7 @@ fn check_daily_traffic_budgets(state: &Arc<AppState>) {
 }
 
 fn maybe_send_daily_digest(state: &Arc<AppState>) {
-    let cfg = state.config.read().clone();
+    let cfg = state.config.read();
     if !cfg.alerts.enabled || !cfg.alerts.daily_digest_enabled {
         return;
     }
@@ -4881,6 +4985,9 @@ fn maybe_send_daily_digest(state: &Arc<AppState>) {
     }
     *state.last_digest_attempt.write() = Some(Instant::now());
 
+    let lines = cfg.lines.clone();
+    let alerts_cfg = cfg.alerts.clone();
+    drop(cfg);
     let (total_today_mb, top_line) = {
         let ledger_snap = state.traffic_ledger.read().snapshot();
         let mut total_bytes: u64 = 0;
@@ -4888,7 +4995,7 @@ fn maybe_send_daily_digest(state: &Arc<AppState>) {
         for entry in &ledger_snap.daily.by_line {
             total_bytes = total_bytes.saturating_add(entry.total_bytes);
             if top.as_ref().is_none_or(|(_, b)| entry.total_bytes > *b)
-                && let Some(line) = cfg.lines.iter().find(|l| l.id == entry.key)
+                && let Some(line) = lines.iter().find(|l| l.id == entry.key)
             {
                 top = Some((line.name.clone(), entry.total_bytes));
             }
@@ -4908,10 +5015,9 @@ fn maybe_send_daily_digest(state: &Arc<AppState>) {
         .iter()
         .filter(|s| s.gate_state == LineGateState::PausedByLock)
         .count();
-    let standby_lines = cfg.lines.iter().filter(|l| l.standby).count();
+    let standby_lines = lines.iter().filter(|l| l.standby).count();
     let now_utc = Utc::now();
-    let expiring: Vec<String> = cfg
-        .lines
+    let expiring: Vec<String> = lines
         .iter()
         .filter_map(|l| {
             evaluate_expiry_alert(l, now_utc)
@@ -4927,7 +5033,6 @@ fn maybe_send_daily_digest(state: &Arc<AppState>) {
         &expiring,
         top_ref,
     );
-    let alerts_cfg = cfg.alerts;
     let upstream_fallbacks = alerts::collect_upstream_fallbacks(&state.gateway.upstream());
     let st = Arc::clone(state);
     tokio::spawn(async move {
@@ -5114,87 +5219,76 @@ fn block_domain_guard_host(
 }
 
 pub(crate) fn panic_pause_all_lines_inner(state: &Arc<AppState>) -> StudioConfig {
-    let (cfg, targets) = {
+    let cfg = {
         let mut guard = state.config.write();
-        let mut targets = Vec::new();
+        state.verification_epoch.fetch_add(1, Ordering::SeqCst);
         for line in &mut guard.lines {
             if line.enabled && !line.standby {
                 line.manual_paused = true;
-                targets.push(line.id.clone());
+                if state.gateway.gate_state_of(&line.id) != Some(LineGateState::PausedByLock) {
+                    state.gateway.pause_line(
+                        &line.id,
+                        LineGateState::PausedManual,
+                        "已通过紧急全部暂停开关停止转发".to_owned(),
+                    );
+                }
             }
         }
         let _ = storage::save_config(&guard);
-        (guard.clone(), targets)
+        guard.clone()
     };
     state.agent_leases.release_all(&state.gateway);
-    for id in targets {
-        if state.gateway.gate_state_of(&id) != Some(LineGateState::PausedByLock) {
-            state.gateway.pause_line(
-                &id,
-                LineGateState::PausedManual,
-                "已通过紧急全部暂停开关停止转发".to_owned(),
-            );
-        }
-    }
     tray::refresh_tray_if_changed(state);
     cfg
 }
 
 pub(crate) async fn resume_manual_paused_lines_inner(state: &Arc<AppState>) -> StudioConfig {
-    let tele_snapshot = state.telemetry.read().clone();
-    let now_utc = Utc::now();
-    let (cfg, to_resume, to_verify, keep_quota_paused) = {
+    let (cfg, verify) = {
         let mut guard = state.config.write();
-        let mut to_resume = Vec::new();
-        let mut to_verify = Vec::new();
-        let mut keep_quota_paused: Vec<(String, String)> = Vec::new();
-        for line in &mut guard.lines {
-            if line.enabled && !line.standby && line.manual_paused {
-                if state.gateway.gate_state_of(&line.id) == Some(LineGateState::PausedByLock) {
-                    // Never clear a Fail-Closed drift lock via manual resume!
-                    continue;
+        let mut next = guard.clone();
+        let mut verify = false;
+        let mut changes = Vec::new();
+        for line in next
+            .lines
+            .iter_mut()
+            .filter(|l| l.enabled && !l.standby && l.manual_paused)
+        {
+            if state.gateway.gate_state_of(&line.id) == Some(LineGateState::PausedByLock) {
+                continue;
+            }
+            let reason = active_quota_pause_violation(line, &state.telemetry.read(), Utc::now());
+            line.manual_paused = false;
+            line.quota_paused = reason.is_some();
+            changes.push((line.id.clone(), line.protection_mode, reason));
+        }
+        if storage::save_config(&next).is_err() {
+            return guard.clone();
+        }
+        *guard = next;
+        for (id, mode, reason) in changes {
+            if let Some(reason) = reason {
+                state
+                    .gateway
+                    .pause_line(&id, LineGateState::PausedManual, reason);
+            } else if mode == ProtectionMode::AlertOnly {
+                if guard
+                    .lines
+                    .iter()
+                    .any(|l| l.id == id && state.listener_matches(l))
+                {
+                    state.gateway.resume_line(&id);
                 }
-                if line.quota_paused {
-                    if let Some(q_err) =
-                        active_quota_pause_violation(line, &tele_snapshot, now_utc)
-                    {
-                        line.manual_paused = false;
-                        keep_quota_paused.push((line.id.clone(), q_err));
-                        continue;
-                    }
-                    line.quota_paused = false;
-                }
-                line.manual_paused = false;
-                if matches!(
-                    line.protection_mode,
-                    ProtectionMode::ExactIpLock | ProtectionMode::RegionLock
-                ) {
-                    to_verify.push(line.id.clone());
-                } else {
-                    to_resume.push(line.id.clone());
-                }
+            } else {
+                state.gateway.transition_manual_pause_to_verifying(
+                    &id,
+                    "恢复转发前正在复核固定出口一致性…".to_owned(),
+                );
+                verify = true;
             }
         }
-        let _ = storage::save_config(&guard);
-        (guard.clone(), to_resume, to_verify, keep_quota_paused)
+        (guard.clone(), verify)
     };
-    for (id, reason) in keep_quota_paused {
-        if state.gateway.gate_state_of(&id) != Some(LineGateState::PausedByLock) {
-            state
-                .gateway
-                .pause_line(&id, LineGateState::PausedManual, reason);
-        }
-    }
-    for id in to_resume {
-        state.gateway.resume_line(&id);
-    }
-    for id in &to_verify {
-        state.gateway.transition_manual_pause_to_verifying(
-            id,
-            "恢复转发前正在复核固定出口一致性…".to_owned(),
-        );
-    }
-    if !to_verify.is_empty() {
+    if verify {
         run_sentinel_checks(state).await;
     }
     tray::refresh_tray_if_changed(state);
@@ -5483,7 +5577,7 @@ pub(crate) fn validate_standby_promotion_report(
             standby_name
         ));
     }
-    if target_line.protection_mode == ProtectionMode::ExactIpLock && !report.dual_source_match {
+    if target_line.protection_mode != ProtectionMode::AlertOnly && !report.dual_source_match {
         return Err(format!(
             "热备 IP「{}」双源出口 IP 不一致（未通过严格锁定核验），已拒绝顶替并保持原专线保护状态不变",
             standby_name
@@ -5529,16 +5623,144 @@ async fn promote_standby_to_line(
     promote_standby_to_line_internal(&state, &target_line_id, &standby_line_id, false).await
 }
 
+fn still_needs_failover(state: &AppState, line: &FixedLineConfig) -> bool {
+    line.auto_failover_standby
+        && line.enabled
+        && !line.standby
+        && !line.manual_paused
+        && !line.quota_paused
+        && !matches!(
+            state.gateway.gate_state_of(&line.id),
+            Some(LineGateState::PausedManual | LineGateState::PausedByLock)
+        )
+        && state
+            .probes
+            .read()
+            .get(&line.id)
+            .is_some_and(|p| !p.ok && !p.lock_triggered)
+}
+
+fn commit_standby_promotion(
+    state: &AppState,
+    original: &FixedLineConfig,
+    standby: &FixedLineConfig,
+    report: &ProbeReport,
+    automatic: bool,
+    epoch: u64,
+) -> Result<StudioConfig, String> {
+    let mut guard = state.config.write();
+    let mut next = guard.clone();
+    if !next
+        .lines
+        .iter()
+        .any(|l| l.standby && same_probe_target(l, standby))
+    {
+        return Err("该热备 IP 已被修改或使用，请刷新后重试".into());
+    }
+    let slot = next
+        .lines
+        .iter_mut()
+        .find(|l| same_probe_target(l, original))
+        .ok_or_else(|| "目标专线已变化，请重新复测".to_owned())?;
+    // Selection happened before the network probe. An emergency stop wins over the entire operation.
+    if state.verification_epoch.load(Ordering::SeqCst) != epoch
+        || slot.manual_paused != original.manual_paused
+        || newer_drift(state, report)
+        || (automatic && !still_needs_failover(state, slot))
+    {
+        return Err("目标专线已恢复、暂停或策略已变化，已取消热备切换".into());
+    }
+    if automatic
+        && let Some(expected) = auto_failover::required_country(slot)
+        && report
+            .country_code
+            .as_deref()
+            .is_none_or(|cc| !cc.eq_ignore_ascii_case(&expected))
+    {
+        return Err("热备实测地区与目标专线不符，已取消自动切换".into());
+    }
+    slot.exit = standby.exit.clone();
+    slot.jump = standby.jump.clone();
+    slot.ssh_jump = standby.ssh_jump.clone();
+    slot.sticky_session = standby.sticky_session.clone();
+    slot.chain_mode = standby.chain_mode;
+    slot.enabled = true;
+    if slot.protection_mode != ProtectionMode::AlertOnly || slot.locked_ip.is_some() {
+        slot.locked_ip.clone_from(&report.exit_ip);
+    }
+    if report.country_code.is_some() {
+        slot.locked_country_code.clone_from(&report.country_code);
+    }
+    if standby.provider_name.is_some() {
+        slot.provider_name.clone_from(&standby.provider_name);
+    }
+    if standby.expires_at.is_some() {
+        slot.expires_at.clone_from(&standby.expires_at);
+    }
+    if standby.monthly_cost_usd.is_some() {
+        slot.monthly_cost_usd = standby.monthly_cost_usd;
+    }
+    next.lines.retain(|l| l.id != standby.id);
+    let mut proofs = state.probes.write();
+    let mut updated = proofs.clone();
+    updated.remove(&standby.id);
+    updated.insert(original.id.clone(), report.clone());
+    if let Err(err) = persist_config_and_probes(&guard, &next, &updated) {
+        state.gateway.pause_line(
+            &original.id,
+            LineGateState::PausedByLock,
+            "热备顶替写盘失败，保持熔断保护".into(),
+        );
+        return Err(err);
+    }
+    state
+        .gateway
+        .begin_verifying_line(&original.id, "切换热备，正在更新本地监听".into());
+    *guard = next;
+    *proofs = updated;
+    Ok(guard.clone())
+}
+
+// A listener restart may yield to a newer pause, drift decision or edit.
+fn resume_verified_swap(
+    state: &AppState,
+    expected: &FixedLineConfig,
+    epoch: u64,
+    allow_unlock: bool,
+) {
+    let cfg = state.config.write();
+    if state.verification_epoch.load(Ordering::SeqCst) == epoch
+        && state.listener_matches(expected)
+        && cfg.lines.iter().any(|l| {
+            same_probe_target(l, expected)
+                && l.enabled
+                && !l.standby
+                && !l.manual_paused
+                && !l.quota_paused
+        })
+        && (allow_unlock
+            || state.gateway.gate_state_of(&expected.id) != Some(LineGateState::PausedByLock))
+        && state
+            .probes
+            .read()
+            .get(&expected.id)
+            .is_some_and(|p| fresh_verified_probe(expected, p))
+    {
+        state.gateway.resume_line(&expected.id);
+    }
+}
+
 pub(crate) async fn promote_standby_to_line_internal(
     state: &Arc<AppState>,
     target_line_id: &str,
     standby_line_id: &str,
-    require_a_grade: bool,
+    automatic: bool,
 ) -> Result<(StudioConfig, ProbeReport), String> {
+    let epoch = state.verification_epoch.load(Ordering::SeqCst);
     if target_line_id == standby_line_id {
         return Err("目标专线与热备 IP 不能为同一条".to_owned());
     }
-    let (target_line, standby_line, upstream_settings, excluded_ports, peer_active_ips) = {
+    let (target_line, standby_line, peer_active_ips) = {
         let cfg = state.config.read();
         let target = cfg
             .lines
@@ -5567,8 +5789,6 @@ pub(crate) async fn promote_standby_to_line_internal(
         (
             target,
             standby,
-            cfg.upstream.clone(),
-            reserved_local_ports(&cfg),
             peers,
         )
     };
@@ -5583,8 +5803,7 @@ pub(crate) async fn promote_standby_to_line_internal(
     drop(listener);
 
     let temp_gw = GatewayManager::new();
-    let (_, effective_up) =
-        upstream::resolve_effective_upstream_with_exclusions(&upstream_settings, &excluded_ports);
+    let effective_up = state.gateway.upstream();
     temp_gw.set_upstream(effective_up);
     let (mut probe_line_cfg, _ephem_ssh) = state
         .resolve_effective_line_with_ephemeral_ssh(&standby_line)
@@ -5612,7 +5831,7 @@ pub(crate) async fn promote_standby_to_line_internal(
     temp_gw.shutdown_all();
     state.enrich_probe_report(&mut report).await;
 
-    if require_a_grade && !sticky::grade_meets_target(&report.grade, "A") {
+    if automatic && !sticky::grade_meets_target(&report.grade, "A") {
         return Err(format!(
             "热备候选「{}」纯净度为 {} ({}分)，低于自动接管 A 级门槛，已跳过",
             standby_line.name, report.grade, report.score
@@ -5653,73 +5872,9 @@ pub(crate) async fn promote_standby_to_line_internal(
     // Cancel any concurrent sticky roll on the target line before promoting standby
     state.sticky_rolls.cancel_line(&target_line.id);
 
-    // 2. Atomically promote standby exit onto target line while preserving target id & local_port
-    let cfg = {
-        let mut guard = state.config.write();
-        if !guard
-            .lines
-            .iter()
-            .any(|l| l.id == standby_line.id && l.standby)
-        {
-            return Err("该热备 IP 已被其他并发操作消耗，请刷新后重试".to_owned());
-        }
-        let Some(slot) = guard.lines.iter_mut().find(|l| l.id == target_line.id) else {
-            return Err("目标专线已不存在".to_owned());
-        };
-        let old_slot = slot.clone();
-        slot.exit = standby_line.exit.clone();
-        slot.jump = standby_line.jump.clone();
-        slot.ssh_jump = standby_line.ssh_jump.clone();
-        slot.sticky_session = standby_line.sticky_session.clone();
-        slot.chain_mode = standby_line.chain_mode;
-        slot.manual_paused = false;
-        slot.enabled = true;
-        if (slot.protection_mode != ProtectionMode::AlertOnly || slot.locked_ip.is_some())
-            && let Some(ip) = report.exit_ip.clone()
-        {
-            slot.locked_ip = Some(ip);
-        }
-        if report.country_code.is_some() {
-            slot.locked_country_code = report.country_code.clone();
-        }
-        if standby_line.provider_name.is_some() {
-            slot.provider_name = standby_line.provider_name.clone();
-        }
-        if standby_line.expires_at.is_some() {
-            slot.expires_at = standby_line.expires_at.clone();
-        }
-        if standby_line.monthly_cost_usd.is_some() {
-            slot.monthly_cost_usd = standby_line.monthly_cost_usd;
-        }
-
-        // Remove consumed standby entry
-        let backup_lines = guard.lines.clone();
-        guard.lines.retain(|l| l.id != standby_line.id);
-
-        if let Err(err) = storage::save_config(&guard) {
-            // Rollback in memory & keep Fail-Closed lock on disk write failure
-            guard.lines = backup_lines;
-            if let Some(s) = guard.lines.iter_mut().find(|l| l.id == target_line.id) {
-                *s = old_slot;
-            }
-            state.gateway.pause_line(
-                &target_line.id,
-                LineGateState::PausedByLock,
-                format!("热备顶替写盘失败，保持熔断保护：{err}"),
-            );
-            return Err(format!("写入配置失败：{err}"));
-        }
-        guard.clone()
-    };
-
+    let cfg = commit_standby_promotion(state, &target_line, &standby_line, &report, automatic, epoch)?;
     state.gateway.resume_line(&standby_line.id);
     state.record_probe_health(&report);
-    {
-        let mut probes_guard = state.probes.write();
-        probes_guard.remove(&standby_line.id);
-        probes_guard.insert(target_line.id.clone(), report.clone());
-        let _ = storage::save_probes(&probes_guard);
-    }
     {
         let mut site_guard = state.site_probes.write();
         site_guard.remove(&standby_line.id);
@@ -5738,13 +5893,8 @@ pub(crate) async fn promote_standby_to_line_internal(
         .sync_gateway_and_bridges()
         .await
         .map_err(|e| e.to_string())?;
-    if !cfg
-        .lines
-        .iter()
-        .find(|l| l.id == target_line.id)
-        .is_some_and(|l| l.quota_paused)
-    {
-        state.gateway.resume_line(&target_line.id);
+    if let Some(saved) = cfg.lines.iter().find(|l| l.id == target_line.id) {
+        resume_verified_swap(state, saved, epoch, !automatic && target_was_locked);
     }
     tray::refresh_tray_if_changed(state);
     maybe_auto_push_sync_dir(state);
@@ -5875,116 +6025,167 @@ pub(crate) fn maybe_auto_push_sync_dir(state: &Arc<AppState>) {
     });
 }
 
-async fn apply_pulled_sync_config(
+// Install gates and configuration together. No stale post-await snapshot is allowed to resume a line.
+fn commit_imported_config(
     state: &Arc<AppState>,
-    merged_cfg: StudioConfig,
-    needs_verify: &[String],
-) -> Result<bool, String> {
-    let valid_ids: std::collections::HashSet<String> =
-        merged_cfg.lines.iter().map(|l| l.id.clone()).collect();
-    let old_ids: Vec<String> = state
-        .config
-        .read()
-        .lines
-        .iter()
-        .map(|l| l.id.clone())
-        .collect();
-    for old_id in old_ids {
-        if !valid_ids.contains(&old_id) {
-            cleanup_removed_line_runtime(state, &old_id);
+    next: &mut StudioConfig,
+    sync_verifications: Option<&[String]>,
+) -> Result<Vec<String>, String> {
+    let mut current = state.config.write();
+    let previous: HashMap<_, _> = current.lines.iter().map(|l| (l.id.as_str(), l)).collect();
+    let mut cache = state.probes.read().clone();
+    let mut stale = std::collections::HashSet::new();
+    let mut removed = Vec::new();
+    let mut verify = Vec::new();
+    let now = Utc::now();
+    let tele = state.telemetry.read();
+    for line in &mut next.lines {
+        let old = previous.get(line.id.as_str()).copied();
+        let gate = state.gateway.gate_state_of(&line.id);
+        if let Some(old) = old {
+            line.manual_paused |= old.manual_paused;
+            if gate == Some(LineGateState::PausedByLock) {
+                // Only explicit confirmation may clear a local drift latch.
+                line.protection_mode = old.protection_mode;
+                line.locked_ip.clone_from(&old.locked_ip);
+                line.locked_country_code
+                    .clone_from(&old.locked_country_code);
+            }
         }
-    }
-    let valid_ws_ids: std::collections::HashSet<String> =
-        merged_cfg.workspaces.iter().map(|w| w.id.clone()).collect();
-    for lease_rec in state.agent_leases.list(&state.gateway) {
-        if !valid_ws_ids.contains(&lease_rec.workspace_id)
-            && matches!(
-                lease_rec.state,
-                agent_lease::AgentLeaseState::Active
-                    | agent_lease::AgentLeaseState::WaitingHuman
-                    | agent_lease::AgentLeaseState::Resumed
-            )
+        line.quota_paused =
+            !line.standby && active_quota_pause_violation(line, &tele, now).is_some();
+        let changed = old.is_none_or(|l| !same_probe_target(l, line))
+            || sync_verifications.is_none_or(|ids| ids.contains(&line.id));
+        if changed {
+            stale.insert(line.id.clone());
+        }
+        if gate == Some(LineGateState::PausedByLock) {
+            let proof = cache
+                .entry(line.id.clone())
+                .or_insert_with(|| probe::failed_report(line, "本地专线已锁定".into(), now).0);
+            proof.lock_triggered = true;
+            if changed {
+                proof.ok = false;
+            }
+        } else if changed {
+            cache.remove(&line.id);
+        }
+        if line.enabled
+            && !line.standby
+            && (changed
+                || matches!(
+                    gate,
+                    Some(LineGateState::PausedManual | LineGateState::Verifying)
+                )
+                || (line.protection_mode != ProtectionMode::AlertOnly
+                    && cache
+                        .get(&line.id)
+                        .is_none_or(|p| !fresh_verified_probe(line, p))))
         {
-            let _ = state.agent_leases.release(&lease_rec.lease_id, &state.gateway);
-            state.tracked_workspaces.write().remove(&lease_rec.workspace_id);
+            verify.push(line.id.clone());
         }
     }
-
-    let verify_set: std::collections::HashSet<&str> =
-        needs_verify.iter().map(String::as_str).collect();
-    // Invalidate stale local probes for any line whose exit or locked baseline changed across sync
-    // so swapped lines enter `Verifying` instead of permanently locking into `PausedByLock`!
-    let prev_lines_map: HashMap<String, FixedLineConfig> = state
-        .config
-        .read()
-        .lines
-        .iter()
-        .map(|l| (l.id.clone(), l.clone()))
-        .collect();
-    let stale_probe_ids: std::collections::HashSet<String> = merged_cfg
-        .lines
-        .iter()
-        .filter(|nl| {
-            verify_set.contains(nl.id.as_str())
-                || match prev_lines_map.get(&nl.id) {
-                    None => true,
-                    Some(ol) => {
-                        ol.exit.host != nl.exit.host
-                            || ol.exit.port != nl.exit.port
-                            || ol.exit.username != nl.exit.username
-                            || ol.locked_ip != nl.locked_ip
-                            || ol.locked_country_code != nl.locked_country_code
-                            || ol.chain_mode != nl.chain_mode
-                    }
-                }
-        })
-        .map(|l| l.id.clone())
-        .collect();
-
-    {
-        let mut probes = state.probes.write();
-        let before = probes.len();
-        probes.retain(|id, _| valid_ids.contains(id) && !stale_probe_ids.contains(id));
-        if probes.len() != before {
-            let _ = storage::save_probes(&probes);
+    drop(tele);
+    let valid: std::collections::HashSet<_> = next.lines.iter().map(|l| l.id.as_str()).collect();
+    cache.retain(|id, _| valid.contains(id.as_str()));
+    persist_config_and_probes(&current, next, &cache)?;
+    state.verification_epoch.fetch_add(1, Ordering::SeqCst);
+    for old in &current.lines {
+        if !valid.contains(old.id.as_str()) {
+            cleanup_removed_line_runtime(state, &old.id);
+            removed.push(old.id.clone());
         }
     }
+    for line in &next.lines {
+        if line.standby || !line.enabled {
+            if state.gateway.gate_state_of(&line.id).is_some() {
+                cleanup_removed_line_runtime(state, &line.id);
+            }
+        } else if let Some((gate, reason)) = should_restore_lock_pause(line, cache.get(&line.id)) {
+            state.gateway.pause_line(&line.id, gate, reason);
+        } else if verify.contains(&line.id) {
+            let reason = "载入配置，正在核验固定出口";
+            state
+                .gateway
+                .transition_manual_pause_to_verifying(&line.id, reason.into());
+            state.gateway.begin_verifying_line(&line.id, reason.into());
+        }
+    }
+    if sync_verifications.is_none() {
+        let excluded = reserved_local_ports(next);
+        let (_, effective) =
+            upstream::resolve_effective_upstream_with_exclusions(&next.upstream, &excluded);
+        state.gateway.set_upstream(effective.clone());
+        state.ssh_jump.set_upstream(effective);
+    }
+    *current = next.clone();
+    *state.probes.write() = cache;
     state
         .site_probes
         .write()
-        .retain(|id, _| valid_ids.contains(id) && !stale_probe_ids.contains(id));
+        .retain(|id, _| valid.contains(id.as_str()) && !stale.contains(id));
+    Ok(removed)
+}
 
-    let probes_snapshot = state.probes.read().clone();
-
-    // Pre-seed pause / verifying gates BEFORE saving & opening listeners so newly synced ports never leak
-    for line in &merged_cfg.lines {
-        if line.standby {
-            state.gateway.resume_line(&line.id);
-            continue;
-        }
-        if let Some((gate_state, reason)) =
-            should_restore_lock_pause(line, probes_snapshot.get(&line.id))
+fn forget_removed_gates(state: &AppState, removed: &[String]) {
+    let cfg = state.config.read();
+    for id in removed {
+        if !cfg.lines.iter().any(|l| l.id == *id)
+            && !state.gateway.snapshots().iter().any(|s| s.line_id == *id)
         {
-            state.gateway.pause_line(&line.id, gate_state, reason);
-        } else if line.enabled
-            && matches!(
-                line.protection_mode,
-                ProtectionMode::ExactIpLock | ProtectionMode::RegionLock
-            )
-            && (verify_set.contains(line.id.as_str())
-                || probes_snapshot.get(&line.id).is_none_or(|p| !p.ok))
-        {
-            state.gateway.begin_verifying_line(
-                &line.id,
-                "跨机同步拉取完成，正在实测核验固定出口…".to_owned(),
-            );
+            state.gateway.resume_line(id);
         }
     }
+}
 
-    {
-        let mut guard = state.config.write();
-        *guard = merged_cfg.clone();
-        storage::save_config(&guard).map_err(|e| e.to_string())?;
+fn finish_imported_config(state: &AppState, removed: &[String]) -> bool {
+    forget_removed_gates(state, removed);
+    let cfg = state.config.write();
+    let mut needs_probe = false;
+    for line in &cfg.lines {
+        if line.enabled
+            && !line.standby
+            && !line.manual_paused
+            && !line.quota_paused
+            && state.gateway.gate_state_of(&line.id) == Some(LineGateState::Verifying)
+        {
+            if line.protection_mode == ProtectionMode::AlertOnly {
+                if state.listener_matches(line) {
+                    state.gateway.complete_verifying_line(&line.id);
+                }
+            } else {
+                needs_probe = true;
+            }
+        }
+    }
+    needs_probe
+}
+
+async fn apply_pulled_sync_config(
+    state: &Arc<AppState>,
+    mut merged_cfg: StudioConfig,
+    needs_verify: &[String],
+) -> Result<bool, String> {
+    let removed = commit_imported_config(state, &mut merged_cfg, Some(needs_verify))?;
+    for lease_rec in state.agent_leases.list(&state.gateway) {
+        if !merged_cfg.workspaces.iter().any(|ws| {
+            ws.id == lease_rec.workspace_id
+                && ws.line_id == lease_rec.line_id
+                && ws.kind == model::WorkspaceKind::Browser
+        }) && matches!(
+            lease_rec.state,
+            agent_lease::AgentLeaseState::Active
+                | agent_lease::AgentLeaseState::WaitingHuman
+                | agent_lease::AgentLeaseState::Resumed
+        ) {
+            let _ = state
+                .agent_leases
+                .release(&lease_rec.lease_id, &state.gateway);
+            state
+                .tracked_workspaces
+                .write()
+                .remove(&lease_rec.workspace_id);
+        }
     }
 
     state.sync_domain_guard_to_gateway(&merged_cfg);
@@ -5994,39 +6195,7 @@ async fn apply_pulled_sync_config(
         .await
         .map_err(|e| e.to_string())?;
 
-    // Reconcile gates AFTER `sync_lines` so already-running listeners also reflect paused/resumed/verifying transitions
-    let mut any_verifying = false;
-    for line in &merged_cfg.lines {
-        if line.standby {
-            state.gateway.resume_line(&line.id);
-            continue;
-        }
-        if let Some((gate_state, reason)) =
-            should_restore_lock_pause(line, probes_snapshot.get(&line.id))
-        {
-            state.gateway.pause_line(&line.id, gate_state, reason);
-        } else if line.enabled
-            && matches!(
-                line.protection_mode,
-                ProtectionMode::ExactIpLock | ProtectionMode::RegionLock
-            )
-            && (verify_set.contains(line.id.as_str())
-                || state.gateway.gate_state_of(&line.id) == Some(LineGateState::Verifying)
-                || probes_snapshot.get(&line.id).is_none_or(|p| !p.ok))
-        {
-            state.gateway.begin_verifying_line(
-                &line.id,
-                "跨机同步拉取完成，正在实测核验固定出口…".to_owned(),
-            );
-            any_verifying = true;
-        } else if state.gateway.gate_state_of(&line.id) != Some(LineGateState::PausedByLock)
-            || line.protection_mode == ProtectionMode::AlertOnly
-            || verify_set.contains(line.id.as_str())
-        {
-            state.gateway.resume_line(&line.id);
-        }
-    }
-
+    let any_verifying = finish_imported_config(state, &removed);
     tray::refresh_tray_if_changed(state);
     Ok(any_verifying || !needs_verify.is_empty())
 }
@@ -6061,7 +6230,7 @@ async fn pull_config_from_sync_dir(
         return Ok((cfg, res));
     };
 
-    let should_spawn_verify = apply_pulled_sync_config(&state, merged_cfg.clone(), &needs_verify).await?;
+    let should_spawn_verify = apply_pulled_sync_config(&state, merged_cfg, &needs_verify).await?;
 
     if should_spawn_verify {
         let bg = Arc::clone(&state);
@@ -6070,7 +6239,7 @@ async fn pull_config_from_sync_dir(
         });
     }
 
-    Ok((merged_cfg, res))
+    Ok((state.config.read().clone(), res))
 }
 
 #[tauri::command]
@@ -6301,6 +6470,7 @@ async fn verify_target_route(
         return Err("请输入要核验的网站域名或网址（如 chatgpt.com、tiktok.com）".to_owned());
     }
 
+    let epoch = state.verification_epoch.load(Ordering::SeqCst);
     let (cfg, probes) = {
         let c = state.config.read().clone();
         let p = state.probes.read().clone();
@@ -6646,6 +6816,11 @@ async fn verify_target_route(
                 observed_exit_ip.as_deref().unwrap_or("—")
             )
         };
+        let current = state.config.write();
+        if state.verification_epoch.load(Ordering::SeqCst) != epoch
+            || !current.lines.iter().any(|l| same_probe_target(l, &line)) {
+            return Err("专线已变化，请重新核验走流".into());
+        }
         state.gateway.pause_line(
             &line.id,
             LineGateState::PausedByLock,
@@ -6654,7 +6829,11 @@ async fn verify_target_route(
         gate_state = "pausedByLock".to_owned();
         {
             let mut p_guard = state.probes.write();
-            if let Some(rep) = p_guard.get_mut(&line.id) {
+            {
+                let rep = p_guard.entry(line.id.clone()).or_insert_with(|| {
+                    probe::failed_report(&line, "走流核验触发漂移锁定".into(), Utc::now()).0
+                });
+                rep.sentinel_checked_at = Some(Utc::now());
                 rep.lock_triggered = true;
                 rep.lock_message = Some(mismatch_desc.clone());
                 if !witness_consistent {
@@ -6666,6 +6845,7 @@ async fn verify_target_route(
                 let _ = storage::save_probes(&p_guard);
             }
         }
+        drop(current);
         let ev = GuardEvent {
             id: Uuid::new_v4().to_string(),
             ts: Utc::now(),
@@ -7223,7 +7403,7 @@ pub fn try_handle_early_exit() -> Option<i32> {
 }
 
 fn try_wake_existing_instance() -> Option<i32> {
-    let cfg = storage::load_config();
+    let cfg = storage::load_config().ok()?;
     let port = if cfg.local_api_port == 0 {
         18199
     } else {
@@ -7284,7 +7464,10 @@ pub fn try_handle_cli_args() -> Option<i32> {
         return Some(1);
     }
 
-    let cfg = storage::load_config();
+    let Ok(cfg) = storage::load_config() else {
+        show_cli_block_notice(CONFIG_LOAD_ERROR);
+        return Some(1);
+    };
     let port = if cfg.local_api_port == 0 {
         18199
     } else {
@@ -7571,6 +7754,19 @@ async fn benchmark_line_quality(
     Ok(rep)
 }
 
+fn canonical_lease_domains(raw: &[String]) -> Result<Vec<String>, (u16, String)> {
+    let mut rules: Vec<_> = raw
+        .iter()
+        .map(|rule| anchor_gateway::domain_guard::normalize_rule_pattern(rule))
+        .collect();
+    if rules.iter().any(String::is_empty) {
+        return Err((400, "租借域名白名单含无效条目".to_owned()));
+    }
+    rules.sort_unstable();
+    rules.dedup();
+    Ok(rules)
+}
+
 pub(crate) async fn lease_workspace_internal(
     state: &Arc<AppState>,
     ws_id: &str,
@@ -7585,6 +7781,7 @@ pub(crate) async fn lease_workspace_internal(
         return Err((400, "workspaceId 不能为空".to_owned()));
     }
 
+    let epoch = state.verification_epoch.load(Ordering::SeqCst);
     let (cfg_mcp, all_workspaces, ws, line) = {
         let cfg = state.config.read();
         if from_mcp {
@@ -7690,26 +7887,44 @@ pub(crate) async fn lease_workspace_internal(
         }
     }
 
-    let norm_requested_domains: Vec<String> = allowed_domains
-        .iter()
-        .map(|r| anchor_gateway::domain_guard::normalize_rule_pattern(r))
-        .filter(|r| !r.is_empty())
-        .collect();
+    let allowed_domains = canonical_lease_domains(&allowed_domains)?;
+    let eff_budget_mb = budget_mb.unwrap_or(cfg_mcp.default_budget_mb).clamp(10, 50_000);
+    let budget_bytes = eff_budget_mb.saturating_mul(1024 * 1024);
+    let eff_ttl_mins = ttl_mins.unwrap_or(cfg_mcp.default_ttl_mins).clamp(5, 720);
 
-    // Idempotent reuse ONLY if this workspace has a live, non-exceeded active lease
-    // bound to the SAME currently active line and IDENTICAL `allowed_domains` sandbox.
-    if let Some(existing) = state
-        .agent_leases
-        .get_healthy_active_lease_for_workspace(&ws.id, &state.gateway)
-    {
-        if existing.line_id == line.id
-            && !is_verifying
-            && existing.allowed_domains == norm_requested_domains
+    let validate = |cfg: &StudioConfig, preflight: bool| -> Result<(), (u16, String)> {
+        if from_mcp && (!cfg.mcp_control.allow_browser_orchestration
+            || !cfg.mcp_control.allowed_workspace_ids.contains(&ws.id))
         {
-            return Ok(existing);
+            return Err((403, "MCP_WORKSPACE_NOT_ALLOWED: 租借授权已撤销".into()));
         }
-        let _ = state.agent_leases.release(&existing.lease_id, &state.gateway);
-        state.tracked_workspaces.write().remove(&ws.id);
+        if from_mcp && cfg.mcp_control != cfg_mcp {
+            return Err((409, "MCP 租借策略已变化，请重试".into()));
+        }
+        validate_workspace_launch(state, cfg, &ws, &line, epoch, preflight).map_err(|err| (409, err))
+    };
+
+    // Retries must not terminate a running browser, renew a TTL or silently reuse a different budget.
+    let reuse = || {
+        let existing = state.agent_leases.get_healthy_active_lease_for_workspace(&ws.id, &state.gateway)?;
+        let live = state.config.read();
+        if let Err(err) = validate(&live, false) {
+            return Some(Err(err));
+        }
+        if existing.line_id == line.id
+            && state.gateway.gate_state_of(&line.id) == Some(LineGateState::Active)
+            && state.gateway.lease_proxy_snapshot(&existing.lease_id).is_some()
+            && existing.allowed_domains == allowed_domains
+            && existing.budget_bytes == budget_bytes
+            && existing.expires_at - existing.created_at == chrono::Duration::minutes(eff_ttl_mins as i64)
+        {
+            Some(Ok(existing))
+        } else {
+            Some(Err((409, "LEASE_CONFLICT: 已有租借正在使用，请确认配置或显式释放后再试".to_owned())))
+        }
+    };
+    if let Some(result) = reuse() {
+        return result;
     }
 
     let profile_dir = launcher::workspace_profile_dir(&ws.id)
@@ -7722,10 +7937,7 @@ pub(crate) async fn lease_workspace_internal(
         ));
     }
 
-    let fresh = !is_verifying
-        && state.probes.read().get(&line.id).is_some_and(|p| {
-            p.ok && (Utc::now() - p.sentinel_checked_at.unwrap_or(p.probed_at)).num_seconds() < 120
-        });
+    let fresh = !is_verifying && has_fresh_preflight(state, &line);
     let must_preflight = ws.preflight_check || (from_mcp && cfg_mcp.require_preflight_pass);
     if is_verifying || (must_preflight && !fresh) {
         let report = probe_single_line_internal(state, &line.id)
@@ -7756,32 +7968,17 @@ pub(crate) async fn lease_workspace_internal(
         ));
     }
 
-    let eff_budget_mb = budget_mb
-        .unwrap_or(cfg_mcp.default_budget_mb)
-        .clamp(10, 50_000);
-    let budget_bytes = eff_budget_mb.saturating_mul(1024 * 1024);
-    let eff_ttl_mins = ttl_mins.unwrap_or(cfg_mcp.default_ttl_mins).clamp(5, 720);
     let lease_id = format!("lease_{}", &Uuid::new_v4().simple().to_string()[..10]);
-    let latest_probe = state.probes.read().get(&line.id).cloned();
-
     // Serialize lease allocation + CDP port reservation + browser spawn across all workspaces
     // so concurrent `POST /api/v1/agent/lease` requests can NEVER double-lease a workspace or
     // assign the same loopback CDP port to two different agents!
     let fs_lock = state.workspace_fs_lock(&ws.id);
-    let (cdp_port, lease_snap, rec) = {
+    let (cdp_port, lease_snap, rec, latest_probe) = {
         let _alloc_guard = state.lease_alloc_lock.lock().await;
-        if let Some(existing) = state
-            .agent_leases
-            .get_healthy_active_lease_for_workspace(&ws.id, &state.gateway)
-        {
-            if existing.line_id == line.id
-                && !is_verifying
-                && existing.allowed_domains == norm_requested_domains
-            {
-                return Ok(existing);
-            }
-            let _ = state.agent_leases.release(&existing.lease_id, &state.gateway);
-            state.tracked_workspaces.write().remove(&ws.id);
+        let _fs_guard = fs_lock.lock().await;
+        validate(&state.config.read(), false)?;
+        if let Some(result) = reuse() {
+            return result;
         }
         if state.is_workspace_running(&ws.id) || snapshots::has_browser_profile_lock(&profile_dir) {
             return Err((
@@ -7801,8 +7998,6 @@ pub(crate) async fn lease_workspace_internal(
                     &active_cdp,
                 )
             });
-
-        let _fs_guard = fs_lock.lock().await;
 
         // Best-effort automatic pre-lease clean snapshot (ignores brand-new empty profiles)
         if profile_dir.is_dir() {
@@ -7832,6 +8027,12 @@ pub(crate) async fn lease_workspace_internal(
             .await
             .map_err(|e| (500, format!("创建 AI 专属沙盒代理端口失败: {e}")))?;
 
+        let live = state.config.read();
+        if let Err(err) = validate(&live, is_verifying || must_preflight) {
+            state.gateway.close_lease_proxy(&lease_id);
+            return Err(err);
+        }
+        let latest_probe = state.probes.read().get(&line.id).cloned();
         let (spawned_pid, _msg) = match launcher::launch_workspace_with_overrides(
             &ws,
             &line,
@@ -7878,7 +8079,7 @@ pub(crate) async fn lease_workspace_internal(
             latest_probe.as_ref().and_then(|p| p.timezone.clone()),
             eff_ttl_mins,
         );
-        (cdp_port, lease_snap, rec)
+        (cdp_port, lease_snap, rec, latest_probe)
     };
 
     // Wait briefly (up to 4s) for loopback CDP endpoint readiness so MCP caller can attach immediately
@@ -7898,6 +8099,24 @@ pub(crate) async fn lease_workspace_internal(
         }
     }
 
+    let still_active = validate(&state.config.read(), false).and_then(|_| {
+        if state.agent_leases.has_active_lease_for_workspace(&ws.id)
+            .is_some_and(|active| active.lease_id == rec.lease_id)
+            && state.gateway.lease_proxy_snapshot(&rec.lease_id).is_some_and(|s| !s.budget_exceeded)
+        {
+            Ok(())
+        } else {
+            Err((409, "租借在浏览器启动期间已结束".to_owned()))
+        }
+    });
+    if let Err(err) = still_active {
+        if state.agent_leases.release(&rec.lease_id, &state.gateway).is_some() {
+            state.tracked_workspaces.write().retain(|id, entry| {
+                id != &ws.id || entry.4 != lease_snap.listen_port
+            });
+        }
+        return Err(err);
+    }
     let exit_ip = latest_probe
         .as_ref()
         .and_then(|p| p.exit_ip.as_deref())
@@ -7952,8 +8171,10 @@ fn save_mcp_control_settings(
         .retain(|id| valid_ids.contains(id));
     settings.allowed_workspace_ids.sort();
     settings.allowed_workspace_ids.dedup();
-    guard.mcp_control = settings;
-    storage::save_config(&guard).map_err(|e| e.to_string())?;
+    let mut next = guard.clone();
+    next.mcp_control = settings;
+    storage::save_config(&next).map_err(|e| e.to_string())?;
+    *guard = next;
     Ok(guard.clone())
 }
 
@@ -8535,6 +8756,11 @@ async fn maybe_run_auto_failover_after_probe(state: &Arc<AppState>) {
         {
             // Try each matching standby candidate in order so a bad/low-grade SB1 never starves SB2!
             for sb_id in cands {
+                if !state.config.read().lines.iter().any(|live| {
+                    same_probe_target(live, line) && still_needs_failover(state, live)
+                }) {
+                    break;
+                }
                 if let Ok((_, rep)) =
                     promote_standby_to_line_internal(state, &line.id, &sb_id, true).await
                 {
@@ -8590,7 +8816,8 @@ pub(crate) async fn roll_sticky_session_internal(
         line_id: line_id.to_owned(),
     };
 
-    let (line, sticky_cfg, other_active_ips, prev_exit_ip, upstream_settings, excluded_ports) = {
+    let epoch = state.verification_epoch.load(Ordering::SeqCst);
+    let (line, sticky_cfg, other_active_ips, prev_exit_ip) = {
         let cfg = state.config.read();
         let line = cfg
             .lines
@@ -8642,16 +8869,13 @@ pub(crate) async fn roll_sticky_session_internal(
             sticky_cfg,
             others,
             prev_ip,
-            cfg.upstream.clone(),
-            reserved_local_ports(&cfg),
         )
     };
 
     let max_attempts = sticky_cfg
         .max_roll_attempts
         .clamp(1, sticky::MAX_STICKY_ATTEMPTS);
-    let (_, effective_up) =
-        upstream::resolve_effective_upstream_with_exclusions(&upstream_settings, &excluded_ports);
+    let effective_up = state.gateway.upstream();
     let (base_eff_line, _ephem_ssh) = state
         .resolve_effective_line_with_ephemeral_ssh(&line)
         .await?;
@@ -8785,60 +9009,19 @@ pub(crate) async fn roll_sticky_session_internal(
         report.line_id = line.id.clone();
         let next_ip = report.exit_ip.clone();
         let next_grade = report.grade.clone();
-        {
-            let mut guard = state.config.write();
-            let Some(pos) = guard.lines.iter().position(|l| l.id == line.id) else {
-                return Err("原专线已不存在".to_owned());
-            };
-            if guard.lines[pos].exit.host != line.exit.host
-                || guard.lines[pos].exit.port != line.exit.port
-            {
-                return Err("该专线在淘金期间已被更换为其他代理出口，已放弃本次粘性会话提交".to_owned());
-            }
-            let old_slot = guard.lines[pos].clone();
-            {
-                let slot = &mut guard.lines[pos];
-                slot.exit.username = Some(next_user);
-                let mut next_sticky = sticky_cfg.clone();
-                next_sticky.enabled = true;
-                next_sticky.current_session_id = Some(sid.clone());
-                next_sticky.started_at = Some(now);
-                slot.sticky_session = Some(next_sticky);
-                if slot.protection_mode != ProtectionMode::AlertOnly || slot.locked_ip.is_some() {
-                    slot.locked_ip = next_ip.clone();
-                }
-                if report.country_code.is_some() {
-                    slot.locked_country_code = report.country_code.clone();
-                }
-            }
-            if let Err(err) = storage::save_config(&guard) {
-                guard.lines[pos] = old_slot;
-                return Err(format!("保存淘金配置失败（已回滚原专线）: {err}"));
-            }
-        }
+        let cfg = commit_verified_exit(state, &line, &report, epoch, false, |slot| {
+            slot.exit.username = Some(next_user);
+            let mut next_sticky = sticky_cfg.clone();
+            next_sticky.enabled = true;
+            next_sticky.current_session_id = Some(sid.clone());
+            next_sticky.started_at = Some(now);
+            slot.sticky_session = Some(next_sticky);
+        })?;
         state.sync_gateway_and_bridges().await.map_err(|e| e.to_string())?;
-        let should_stay_paused = state
-            .config
-            .read()
-            .lines
-            .iter()
-            .find(|l| l.id == line.id)
-            .is_some_and(|l| l.manual_paused || l.quota_paused);
-        if should_stay_paused {
-            state.gateway.pause_line(
-                &line.id,
-                LineGateState::PausedManual,
-                "专线处于手动或流量配额暂停状态".to_owned(),
-            );
-        } else if matches!(
-            state.gateway.gate_state_of(&line.id),
-            Some(LineGateState::PausedByLock | LineGateState::Verifying)
-        ) {
-            state.gateway.resume_line(&line.id);
+        if let Some(saved) = cfg.lines.iter().find(|l| l.id == line.id) {
+            resume_verified_swap(state, saved, epoch, false);
         }
         state.record_probe_health(&report);
-        state.probes.write().insert(line.id.clone(), report.clone());
-        let _ = storage::save_probes(&state.probes.read());
         state.push_event(GuardEvent {
             id: Uuid::new_v4().to_string(),
             ts: now,
@@ -9154,10 +9337,18 @@ fn save_panic_hotkey(
     Ok(registered)
 }
 
+const CONFIG_LOAD_ERROR: &str = "无法读取或解析 config.json。已停止启动，请检查权限或从备份恢复。\nCannot load config.json. Startup stopped. Check permissions or restore your backup.";
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app_state = Arc::new(AppState::new());
+    let Ok(state) = AppState::new() else {
+        show_cli_block_notice(CONFIG_LOAD_ERROR);
+        return;
+    };
+    let app_state = Arc::new(state);
     let start_hidden_flag = std::env::args().any(|a| a == "--minimized");
+    let hide_on_boot = start_hidden_flag || app_state.config.read().start_minimized;
+    let context = tray_idle::startup_context(tauri::generate_context!(), hide_on_boot);
 
     let close_state = Arc::clone(&app_state);
     let tray_state = Arc::clone(&app_state);
@@ -9165,13 +9356,28 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(Arc::clone(&app_state))
+        .on_page_load(|webview, payload| {
+            if webview.label() == "main"
+                && matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
+            {
+                tray_idle::notify_hidden(webview.app_handle());
+            }
+        })
         .on_window_event(move |window, event| {
+            if matches!(event, WindowEvent::Focused(true))
+                && window.label() == "main"
+                && let Some(w) = window.app_handle().get_webview_window("main")
+            {
+                tray_idle::restore(&w);
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if !close_state.quitting.load(Ordering::Acquire)
                     && close_state.config.read().minimize_to_tray
                 {
                     api.prevent_close();
-                    let _ = window.hide();
+                    if window.hide().is_ok() {
+                        tray_idle::hidden(window.app_handle());
+                    }
                 } else {
                     close_state.quitting.store(true, Ordering::Release);
                     close_state.harvest_and_flush_traffic_ledger();
@@ -9185,7 +9391,6 @@ pub fn run() {
         })
         .setup(move |app| {
             *app_state.app_handle.write() = Some(app.handle().clone());
-            let hide_on_boot = start_hidden_flag || app_state.config.read().start_minimized;
             if hide_on_boot
                 && let Some(w) = app.get_webview_window("main")
             {
@@ -9403,6 +9608,7 @@ pub fn run() {
                         // Zero-vacuum wake protection: hold locked lines in Fail-Closed Verifying BEFORE probing!
                         begin_verifying_locked_lines(
                             &startup_state,
+                            &startup_state.config.write(),
                             "休眠唤醒零真空复核中：确认固定出口一致后自动放行…",
                         );
                         startup_state.push_event(GuardEvent {
@@ -9601,6 +9807,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_dashboard_state,
+            tray_idle::suspend_hidden_window,
+            dashboard_delta::get_dashboard_delta,
             save_studio_settings,
             check_upstream_health,
             upsert_line,
@@ -9712,9 +9920,13 @@ pub fn run() {
             check_lan_firewall_status,
             download_and_install_update,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running AnchorIP Studio");
+        .build(context)
+        .expect("error while building AnchorIP Studio")
+        .run(tray_idle::handle_run_event);
 }
+
+#[cfg(test)]
+mod line_regressions;
 
 #[cfg(test)]
 mod tests {
@@ -9929,6 +10141,14 @@ mod tests {
         fresh_unlocked_line.locked_ip = None;
         assert!(apply_auto_lock_baseline(&mut fresh_unlocked_line, &spoofed).is_none());
         assert!(fresh_unlocked_line.locked_ip.is_none());
+        let mut single = matching;
+        single.witness_count = 1;
+        single.dual_source_match = false;
+        single.secondary_ip = None;
+        assert!(apply_auto_lock_baseline(&mut fresh_unlocked_line, &single).is_none());
+        fresh_unlocked_line.protection_mode = ProtectionMode::RegionLock;
+        fresh_unlocked_line.locked_country_code = None;
+        assert!(apply_auto_lock_baseline(&mut fresh_unlocked_line, &single).is_none());
     }
 
     #[tokio::test]
@@ -10343,7 +10563,7 @@ mod tests {
 
     #[tokio::test]
     async fn unpause_line_respecting_lock_enters_verifying_when_probe_missing() {
-        let state = Arc::new(AppState::new());
+        let state = Arc::new(AppState::new().unwrap());
         let line = FixedLineConfig {
             id: "l_quota_lock".to_owned(),
             name: "US Locked".to_owned(),
@@ -10399,7 +10619,7 @@ mod tests {
 
     #[tokio::test]
     async fn lease_workspace_internal_enforces_mcp_dual_gate_fail_closed() {
-        let state = Arc::new(AppState::new());
+        let state = Arc::new(AppState::new().unwrap());
         {
             let mut cfg = state.config.write();
             cfg.mcp_control.allow_browser_orchestration = false;

@@ -4,6 +4,7 @@ use crate::storage;
 use chrono::Utc;
 use hmac::{Hmac, Mac};
 use parking_lot::Mutex;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
@@ -233,7 +234,7 @@ pub fn render_pac_script_with_temp(
         }
     }
 
-    let now = Utc::now();
+    let now_ms = Utc::now().timestamp_millis();
     let mut has_ipwho_rule = bypass_set.contains("ipwho.is");
     let mut primary_active_pac_port: Option<u16> = None;
     let mut fallback_enabled_pac_port: Option<u16> = None;
@@ -241,7 +242,8 @@ pub fn render_pac_script_with_temp(
     // Temporary 15-min overrides from browser extension sit ABOVE bypass & permanent PAC rules
     // (100% aligned with Smart Router `:18100` precedence in `evaluate_smart_route`).
     for tr in temp_routes {
-        if tr.expires_at.is_some_and(|exp| exp <= now) {
+        let expires_ms = tr.expires_at.map(|exp| exp.timestamp_millis());
+        if expires_ms.is_some_and(|exp| exp <= now_ms) {
             continue;
         }
         let target = normalize_domain(&tr.pattern);
@@ -257,6 +259,12 @@ pub fn render_pac_script_with_temp(
             .filter(|&p| p > 0)
             .unwrap_or(9);
         let cond = pac_condition_for_rule(&target);
+        // Browsers may keep using this PAC while Studio is offline. Guard both the exact
+        // host and its subdomains so the cached override expires without a refresh.
+        let cond = match expires_ms {
+            Some(exp) => format!("Date.now() < {exp} && ({cond})"),
+            None => cond,
+        };
         rules_js.push(format!(
             "  if ({cond}) return 'PROXY 127.0.0.1:{target_port}'; // temp override"
         ));
@@ -737,23 +745,31 @@ async fn handle_http_request(
                     "expiresAt": serde_json::Value::Null,
                 })
             };
-            let conns = filter_observed_connections(
-                state
-                    .gateway
-                    .recent_connections(anchor_gateway::manager::MAX_RECENT_CONNECTIONS),
-                &domain,
-                since_ms,
-            );
-            let payload = serde_json::json!({
+            let recent = state
+                .gateway
+                .recent_connections(anchor_gateway::manager::MAX_RECENT_CONNECTIONS);
+            let observed_at = Utc::now().timestamp_millis();
+            let mut payload = serde_json::json!({
                 "domain": domain,
                 "matchedRule": effective_matched,
                 "tempOverride": matched_temp,
                 "ruleAttribution": rule_attribution,
                 "overriddenPacRule": bypassed_by.as_ref().and(underlying_pac_rule),
                 "bypassedBy": bypassed_by,
-                "connections": conns,
-                "observedAt": Utc::now().timestamp_millis(),
+                "observedAt": observed_at,
             });
+            if extract_query_param(query, "routeHits").as_deref() == Some("1") {
+                // Count before the legacy 16-row limit, without sending any per-connection data.
+                let line_id = matched_temp
+                    .as_ref()
+                    .map(|r| r.line_id.as_str())
+                    .or_else(|| effective_matched.map(|r| r.line_id.as_str()));
+                payload["routeHitCount"] =
+                    count_recent_route_hits(&recent, &domain, line_id, since_ms, observed_at).into();
+            } else {
+                payload["connections"] =
+                    serde_json::json!(filter_observed_connections(recent, &domain, since_ms));
+            }
             write_json(socket, 200, &payload, &cors_origin).await?;
         }
         ("POST", "/api/v1/temp-route") => {
@@ -785,15 +801,26 @@ async fn handle_http_request(
                 return Ok(());
             }
             let expires_at = Utc::now() + chrono::Duration::minutes(ttl_mins);
-            {
-                let mut guard = state.temp_routes.write();
-                guard.retain(|r| !r.pattern.eq_ignore_ascii_case(&domain));
-                guard.push(anchor_gateway::SmartRouteRule {
-                    pattern: domain.clone(),
-                    line_id,
-                    is_temp_override: true,
-                    expires_at: Some(expires_at),
-                });
+            let bound = {
+                let cfg = state.config.read();
+                let available = has_pac_line(&cfg, &line_id);
+                if available {
+                    let mut guard = state.temp_routes.write();
+                    guard.retain(|r| !r.pattern.eq_ignore_ascii_case(&domain));
+                    guard.push(anchor_gateway::SmartRouteRule {
+                        pattern: domain.clone(),
+                        line_id,
+                        is_temp_override: true,
+                        expires_at: Some(expires_at),
+                    });
+                }
+                available
+            };
+            if !bound {
+                write_json(socket, 409, &serde_json::json!({
+                    "ok": false, "error": "The selected line is no longer available."
+                }), &cors_origin).await?;
+                return Ok(());
             }
             state.sync_smart_router_rules_in_place();
             let cfg = state.config.read().clone();
@@ -922,70 +949,71 @@ async fn handle_http_request(
                 }
             }
         }
-        ("POST", "/api/v1/pac-rules/batch") => {
+        ("POST", "/api/v1/pac-rules" | "/api/v1/pac-rules/batch") => {
             let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
-            let line_id = parsed
-                .get("lineId")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_owned();
-            let note = parsed
-                .get("note")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Via Browser Extension Bundle")
-                .to_owned();
-            let domains: Vec<String> = parsed
-                .get("domains")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str())
-                        .map(normalize_domain)
-                        .filter(|d| !d.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let batch = path.ends_with("/batch");
+            let line_id = parsed["lineId"].as_str().unwrap_or_default().trim();
+            let domains: Vec<String> = if batch {
+                parsed["domains"].as_array().into_iter().flatten()
+                    .filter_map(|v| v.as_str()).map(normalize_domain)
+                    .filter(|d| !d.is_empty()).collect()
+            } else {
+                parsed["domain"].as_str().map(normalize_domain)
+                    .filter(|d| !d.is_empty()).into_iter().collect()
+            };
             if domains.is_empty() || line_id.is_empty() {
                 write_json(
                     socket,
                     400,
-                    &serde_json::json!({ "error": "domains and lineId are required" }),
+                    &serde_json::json!({ "error": "A domain and lineId are required" }),
                     &cors_origin,
                 )
                 .await?;
                 return Ok(());
             }
-            let (count, pac_rules, pac_script) = {
+            let note = if batch {
+                parsed["note"].as_str().unwrap_or("Via Browser Extension Bundle")
+            } else {
+                "Via Browser Extension"
+            };
+            let count = domains.len();
+            let result = {
                 let mut guard = state.config.write();
-                let mut applied = 0usize;
-                for domain in domains {
-                    applied += 1;
-                    if let Some(existing) = guard
-                        .pac_rules
-                        .iter_mut()
-                        .find(|r| r.domain.eq_ignore_ascii_case(&domain))
-                    {
-                        existing.line_id = line_id.clone();
-                        existing.enabled = true;
-                        existing.note = note.clone();
-                    } else {
-                        guard.pac_rules.push(PacRule {
-                            id: format!("pac_{}", &Uuid::new_v4().simple().to_string()[..8]),
-                            domain,
-                            line_id: line_id.clone(),
-                            enabled: true,
-                            note: note.clone(),
-                        });
+                if !has_pac_line(&guard, line_id) {
+                    Err((409, "The selected line is no longer available."))
+                } else {
+                    let mut next = guard.pac_rules.clone();
+                    for domain in domains {
+                        if let Some(existing) = next.iter_mut()
+                            .find(|r| r.domain.eq_ignore_ascii_case(&domain))
+                        {
+                            existing.line_id = line_id.to_owned();
+                            existing.enabled = true;
+                            if batch {
+                                existing.note = note.to_owned();
+                            }
+                        } else {
+                            next.push(PacRule {
+                                id: format!("pac_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                                domain,
+                                line_id: line_id.to_owned(),
+                                enabled: true,
+                                note: note.to_owned(),
+                            });
+                        }
                     }
+                    persist_pac_rules(&mut guard, next, storage::save_config).map(|()| {
+                        let active_temp = state.active_temp_routes();
+                        (guard.pac_rules.clone(), render_pac_script_with_temp(&guard, &active_temp))
+                    })
                 }
-                let _ = storage::save_config(&guard);
-                let active_temp = state.active_temp_routes();
-                (
-                    applied,
-                    guard.pac_rules.clone(),
-                    render_pac_script_with_temp(&guard, &active_temp),
-                )
+            };
+            let (pac_rules, pac_script) = match result {
+                Ok(updated) => updated,
+                Err((status, message)) => {
+                    write_json(socket, status, &serde_json::json!({ "ok": false, "error": message }), &cors_origin).await?;
+                    return Ok(());
+                }
             };
             state.sync_smart_router_rules_in_place();
             crate::maybe_auto_push_sync_dir(&state);
@@ -1005,106 +1033,30 @@ async fn handle_http_request(
             )
             .await?;
         }
-        ("POST", "/api/v1/pac-rules") => {
-            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
-            let domain = parsed
-                .get("domain")
-                .and_then(|v| v.as_str())
-                .map(normalize_domain)
-                .unwrap_or_default();
-            let line_id = parsed
-                .get("lineId")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_owned();
-            if domain.is_empty() || line_id.is_empty() {
-                write_json(
-                    socket,
-                    400,
-                    &serde_json::json!({ "error": "domain and lineId are required" }),
-                    &cors_origin,
-                )
-                .await?;
-                return Ok(());
-            }
-            let (pac_rules, pac_script) = {
-                let mut guard = state.config.write();
-                if let Some(existing) = guard
-                    .pac_rules
-                    .iter_mut()
-                    .find(|r| r.domain.eq_ignore_ascii_case(&domain))
-                {
-                    existing.line_id = line_id;
-                    existing.enabled = true;
-                } else {
-                    guard.pac_rules.push(PacRule {
-                        id: format!("pac_{}", &Uuid::new_v4().simple().to_string()[..8]),
-                        domain,
-                        line_id,
-                        enabled: true,
-                        note: "Via Browser Extension".to_owned(),
-                    });
-                }
-                let _ = storage::save_config(&guard);
-                let active_temp = state.active_temp_routes();
-                (
-                    guard.pac_rules.clone(),
-                    render_pac_script_with_temp(&guard, &active_temp),
-                )
-            };
-            state.sync_smart_router_rules_in_place();
-            crate::maybe_auto_push_sync_dir(&state);
-            let pac_hash = pac_script_hash(&pac_script);
-            write_json(
-                socket,
-                200,
-                &serde_json::json!({
-                    "ok": true,
-                    "appliedAt": Utc::now().timestamp_millis(),
-                    "pacRules": pac_rules,
-                    "pacScript": pac_script,
-                    "pacHash": pac_hash,
-                }),
-                &cors_origin,
-            )
-            .await?;
-        }
         ("DELETE", "/api/v1/pac-rules") => {
-            let mut targets: std::collections::HashSet<String> = std::collections::HashSet::new();
-            if let Some(d) = extract_query_param(query, "domain") {
-                let clean = normalize_domain(&d);
-                if !clean.is_empty() {
-                    targets.insert(clean);
-                }
-            }
-            if let Some(multi) = extract_query_param(query, "domains") {
-                for raw in multi.split(',') {
-                    let clean = normalize_domain(raw);
-                    if !clean.is_empty() {
-                        targets.insert(clean);
-                    }
-                }
-            }
-            let (pac_rules, pac_script, did_change) = {
+            let result = {
                 let mut guard = state.config.write();
-                let mut changed = false;
-                if !targets.is_empty() {
-                    let before = guard.pac_rules.len();
-                    guard
-                        .pac_rules
-                        .retain(|r| !targets.contains(&normalize_domain(&r.domain)));
-                    if guard.pac_rules.len() != before {
-                        let _ = storage::save_config(&guard);
-                        changed = true;
-                    }
+                delete_pac_rules(&mut guard, query, storage::save_config).map(|changed| {
+                    let active_temp = state.active_temp_routes();
+                    (
+                        guard.pac_rules.clone(),
+                        render_pac_script_with_temp(&guard, &active_temp),
+                        changed,
+                    )
+                })
+            };
+            let (pac_rules, pac_script, did_change) = match result {
+                Ok(updated) => updated,
+                Err((status, message)) => {
+                    write_json(
+                        socket,
+                        status,
+                        &serde_json::json!({ "ok": false, "error": message }),
+                        &cors_origin,
+                    )
+                    .await?;
+                    return Ok(());
                 }
-                let active_temp = state.active_temp_routes();
-                (
-                    guard.pac_rules.clone(),
-                    render_pac_script_with_temp(&guard, &active_temp),
-                    changed,
-                )
             };
             if did_change {
                 state.sync_smart_router_rules_in_place();
@@ -1221,24 +1173,37 @@ async fn handle_http_request(
                 .unwrap_or("MCP Agent Task")
                 .trim()
                 .to_owned();
-            let budget_mb = parse_u64_or_ceil_float(parsed.get("budgetMb"));
-            let ttl_mins = parse_u64_or_ceil_float(parsed.get("ttlMins"));
-            let allowed_domains: Vec<String> = parsed
+            let budget_mb = parsed.get("budgetMb").and_then(serde_json::Value::as_u64);
+            let ttl_mins = parsed.get("ttlMins").and_then(serde_json::Value::as_u64);
+            if (parsed.get("budgetMb").is_some() && !matches!(budget_mb, Some(10..=50_000)))
+                || (parsed.get("ttlMins").is_some() && !matches!(ttl_mins, Some(5..=720)))
+            {
+                write_json(socket, 400, &serde_json::json!({
+                    "error": "budgetMb (10-50000) and ttlMins (5-720) must be integers when supplied"
+                }), &cors_origin).await?;
+                return Ok(());
+            }
+            let Ok(allowed_domains) = parsed
                 .get("allowedDomains")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
+                .map(Vec::<String>::deserialize)
+                .transpose()
+            else {
+                write_json(
+                    socket,
+                    400,
+                    &serde_json::json!({ "error": "allowedDomains must be an array of strings" }),
+                    &cors_origin,
+                )
+                .await?;
+                return Ok(());
+            };
 
             match crate::lease_workspace_internal(
                 &state,
                 &ws_id,
                 purpose,
                 budget_mb,
-                allowed_domains,
+                allowed_domains.unwrap_or_default(),
                 ttl_mins,
                 true,
             )
@@ -1501,6 +1466,30 @@ async fn handle_http_request(
     }
 
     Ok(())
+}
+
+fn count_recent_route_hits(
+    recent: &[anchor_gateway::ConnectionRecord],
+    domain: &str,
+    line_id: Option<&str>,
+    since_ms: i64,
+    now_ms: i64,
+) -> usize {
+    let Some(line_id) = line_id.filter(|id| !id.is_empty() && !domain.is_empty()) else {
+        return 0;
+    };
+    let window = since_ms.max(now_ms - 5 * 60_000)..=now_ms;
+    recent
+        .iter()
+        .filter(|c| {
+            c.line_id == line_id
+                && c.error.as_deref().is_none_or(str::is_empty)
+                && !c.inbound_protocol.ends_with("blocked")
+                && (c.bytes_up > 0 || c.bytes_down > 0)
+                && window.contains(&c.started_at.timestamp_millis())
+                && anchor_gateway::domain_guard::normalize_target_host(&c.target_host) == domain
+        })
+        .count()
 }
 
 fn filter_observed_connections(
@@ -1992,13 +1981,69 @@ fn redact_upstream_health_for_status(
     Some(up)
 }
 
-fn parse_u64_or_ceil_float(val: Option<&serde_json::Value>) -> Option<u64> {
-    let v = val?;
-    v.as_u64().or_else(|| {
-        v.as_f64()
-            .filter(|f| f.is_finite() && *f > 0.0)
-            .map(|f| f.ceil() as u64)
-    })
+fn has_pac_line(config: &StudioConfig, id: &str) -> bool {
+    config.lines.iter().any(|line| line.id == id && !line.standby && line.local_port > 0)
+}
+
+fn delete_pac_rules(
+    config: &mut StudioConfig,
+    query: &str,
+    save: impl FnOnce(&StudioConfig) -> anyhow::Result<()>,
+) -> Result<bool, (u16, &'static str)> {
+    let mut next = config.pac_rules.clone();
+    let count = |key: &str| {
+        query.split('&').filter(|p| p.split('=').next() == Some(key)).count()
+    };
+    if count("ruleId") > 0 || count("lineId") > 0 {
+        // Never downgrade a stale or incomplete popup selection to a bulk domain delete.
+        let conflict = (409, "PAC rule changed. Refresh the current binding.");
+        if count("domains") > 0 || ["ruleId", "lineId", "domain"].iter().any(|k| count(k) != 1) {
+            return Err(conflict);
+        }
+        let required = |key| {
+            extract_query_param(query, key)
+                .filter(|v| !v.trim().is_empty())
+                .ok_or(conflict)
+        };
+        let id = required("ruleId")?;
+        let line_id = required("lineId")?;
+        let domain = required("domain")?;
+        let mut matches = next.iter().enumerate().filter(|(_, r)| r.id == id);
+        let (index, rule) = matches.next().ok_or(conflict)?;
+        if matches.next().is_some() || !rule.enabled || rule.line_id != line_id || rule.domain != domain
+        {
+            return Err(conflict);
+        }
+        next.remove(index);
+    } else {
+        let mut targets = std::collections::HashSet::new();
+        if let Some(domain) = extract_query_param(query, "domain") {
+            targets.insert(normalize_domain(&domain));
+        }
+        if let Some(domains) = extract_query_param(query, "domains") {
+            targets.extend(domains.split(',').map(normalize_domain));
+        }
+        targets.remove("");
+        next.retain(|r| !targets.contains(&normalize_domain(&r.domain)));
+    }
+    if next.len() == config.pac_rules.len() {
+        return Ok(false);
+    }
+    persist_pac_rules(config, next, save)?;
+    Ok(true)
+}
+
+fn persist_pac_rules(
+    config: &mut StudioConfig,
+    next: Vec<PacRule>,
+    save: impl FnOnce(&StudioConfig) -> anyhow::Result<()>,
+) -> Result<(), (u16, &'static str)> {
+    let previous = std::mem::replace(&mut config.pac_rules, next);
+    if save(config).is_err() {
+        config.pac_rules = previous;
+        return Err((500, "Could not save PAC rules."));
+    }
+    Ok(())
 }
 
 fn extract_query_param(query: &str, key: &str) -> Option<String> {
@@ -2037,6 +2082,7 @@ async fn write_response(
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
+        500 => "Internal Server Error",
         _ => "Error",
     };
     let mut headers = format!(
@@ -2067,6 +2113,206 @@ mod tests {
     use super::*;
     use crate::model::ProtectionMode;
     use anchor_gateway::{ChainMode, ProxyEndpoint, ProxyProtocol};
+
+    #[test]
+    fn popup_delete_checks_exact_rule_and_preserves_sibling_bindings() {
+        let make_rule = |id: &str, line: &str, domain: &str| PacRule {
+            id: id.to_owned(),
+            domain: domain.to_owned(),
+            line_id: line.to_owned(),
+            enabled: true,
+            note: String::new(),
+        };
+        let mut cfg = StudioConfig {
+            pac_rules: vec![
+                make_rule("r1", "a", "app.test"),
+                make_rule("r2", "b", "app.test"),
+                make_rule("r3", "a", "cdn.app.test"),
+                make_rule("r4", "a", "asset.test"),
+            ],
+            ..StudioConfig::default()
+        };
+        let original = serde_json::to_value(&cfg.pac_rules).unwrap();
+        for stale in [
+            "ruleId=missing&lineId=a&domain=app.test",
+            "ruleId=r1&lineId=b&domain=app.test",
+            "ruleId=r1&lineId=a&domain=cdn.app.test",
+            "ruleId=r1&domain=app.test",
+            "lineId=a&domain=app.test",
+            "ruleId=r1&lineId=a&domain=app.test&domains=asset.test",
+            "ruleId=r1&lineId=a&domain=app.test&domain=asset.test",
+        ] {
+            let err = delete_pac_rules(&mut cfg, stale, |_| panic!("stale selection")).unwrap_err();
+            assert_eq!(err.0, 409);
+            assert_eq!(serde_json::to_value(&cfg.pac_rules).unwrap(), original);
+        }
+        let exact = "ruleId=r1&lineId=a&domain=app.test";
+        let err = delete_pac_rules(&mut cfg, exact, |_| anyhow::bail!("disk full")).unwrap_err();
+        assert_eq!(err.0, 500);
+        assert_eq!(serde_json::to_value(&cfg.pac_rules).unwrap(), original);
+        assert!(delete_pac_rules(&mut cfg, exact, |_| Ok(())).unwrap());
+        let remaining: Vec<_> = cfg.pac_rules.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(remaining, ["r2", "r3", "r4"]);
+        let legacy = "domain=cdn.app.test&domains=APP.test%2Casset.test";
+        assert!(delete_pac_rules(&mut cfg, legacy, |_| Ok(())).unwrap());
+        assert!(cfg.pac_rules.is_empty());
+    }
+
+    async fn loopback_request(
+        state: &Arc<AppState>,
+        action: &str,
+        body: &str,
+        status: u16,
+    ) -> serde_json::Value {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let token = state.config.read().api_token.clone();
+        let request = format!(
+            "{action} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len(),
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        handle_http_request(&mut server, Arc::clone(state)).await.unwrap();
+        drop(server);
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")));
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+
+    #[tokio::test]
+    async fn extension_bindings_are_atomic_when_configuration_cannot_be_saved() {
+        let state = Arc::new(AppState::new().unwrap());
+        let mut line = storage::parse_batch_proxy_lines("127.0.0.1:9000", &[], ChainMode::Direct, false)
+            .pop().unwrap().1;
+        line.id = "live".to_owned();
+        state.config.write().lines.push(line);
+        let single = ("POST /api/v1/pac-rules", r#"{"domain":"app.test","lineId":"live"}"#);
+        let batch = ("POST /api/v1/pac-rules/batch", r#"{"domains":["app.test","cdn.test"],"lineId":"live"}"#);
+        // The test-only profile is isolated. A directory at the destination reliably blocks rename.
+        let path = storage::data_dir().unwrap().join("config.json");
+        let backup = path.with_extension("backup");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        for (action, body) in [single, batch] {
+            let result = loopback_request(&state, action, body, 500).await;
+            assert_eq!(result["ok"], false);
+            assert!(state.config.read().pac_rules.is_empty());
+        }
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&backup, &path).unwrap();
+        for (action, body) in [single, batch] {
+            let result = loopback_request(&state, action, body, 200).await;
+            assert_eq!(result["ok"], true);
+        }
+        assert_eq!(storage::load_config().unwrap().pac_rules.len(), 2);
+        state.config.write().lines.clear();
+        for (action, body) in [single, batch, ("POST /api/v1/temp-route", single.1)] {
+            loopback_request(&state, action, body, 409).await;
+        }
+        assert!(state.active_temp_routes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn lease_never_substitutes_defaults_for_invalid_explicit_limits() {
+        let state = Arc::new(AppState::new().unwrap());
+        state.config.write().mcp_control.allow_browser_orchestration = false;
+        let action = "POST /api/v1/agent/lease";
+        for (field, invalid) in [("budgetMb", ["null", "9", "50001", "11.2", r#""10""#]),
+            ("ttlMins", ["false", "4", "721", "5.2", r#""5""#])] {
+            for value in invalid {
+                let body = format!(r#"{{"workspaceId":"ws","{field}":{value}}}"#);
+                let rejected = loopback_request(&state, action, &body, 400).await;
+                assert!(rejected["error"].as_str().unwrap().contains(field));
+            }
+        }
+        let valid = r#"{"workspaceId":"ws","budgetMb":10,"ttlMins":720}"#;
+        loopback_request(&state, action, valid, 403).await;
+    }
+
+    #[tokio::test]
+    async fn lease_rejects_malformed_domain_lists_before_authorization() {
+        let state = Arc::new(AppState::new().unwrap());
+        state.config.write().mcp_control.allow_browser_orchestration = false;
+        let action = "POST /api/v1/agent/lease";
+        for invalid in [r#""app.test""#, "null", "{}", r#"["app.test",7]"#, "[false]"] {
+            let body = format!(r#"{{"workspaceId":"ws","allowedDomains":{invalid}}}"#);
+            let rejected = loopback_request(&state, action, &body, 400).await;
+            assert!(rejected["error"].as_str().unwrap().contains("allowedDomains"));
+        }
+        for valid in [
+            r#"{"workspaceId":"ws"}"#,
+            r#"{"workspaceId":"ws","allowedDomains":[]}"#,
+            r#"{"workspaceId":"ws","allowedDomains":["app.test"]}"#,
+        ] {
+            let denied = loopback_request(&state, action, valid, 403).await;
+            assert!(denied["error"].as_str().unwrap().contains("MCP_CONTROL_DISABLED"));
+        }
+    }
+
+    #[tokio::test]
+    async fn observed_binding_conflicts_after_reassignment_over_loopback() {
+        async fn request(state: &Arc<AppState>, action: &str, status: u16) -> serde_json::Value {
+            loopback_request(state, action, "", status).await
+        }
+
+        let state = Arc::new(AppState::new().unwrap());
+        state.config.write().pac_rules = vec![PacRule {
+            id: "test_rule".into(),
+            line_id: "first".into(),
+            domain: "app.test".into(),
+            enabled: true,
+            note: String::new(),
+        }];
+        let obs = request(&state, "GET /api/v1/observe?domain=api.app.test&since=1", 200).await;
+        let selected = &obs["matchedRule"];
+        assert_eq!(selected["id"], "test_rule");
+        assert_eq!(selected["lineId"], "first");
+        assert_eq!(selected["domain"], "app.test");
+        assert!(obs["connections"].is_array());
+        assert!(obs.get("routeHitCount").is_none());
+        let summary = request(&state, "GET /api/v1/observe?domain=api.app.test&routeHits=1", 200).await;
+        assert_eq!(summary["matchedRule"], *selected);
+        assert_eq!(summary["routeHitCount"], 0);
+        assert!(summary.get("connections").is_none());
+        state.config.write().pac_rules[0].line_id = "second".into();
+        let stale = "DELETE /api/v1/pac-rules?ruleId=test_rule&lineId=first&domain=app.test";
+        assert_eq!(request(&state, stale, 409).await["ok"], false);
+        assert_eq!(state.config.read().pac_rules[0].line_id, "second");
+        let current = stale.replace("lineId=first", "lineId=second");
+        assert_eq!(request(&state, &current, 200).await["ok"], true);
+        assert!(storage::load_config().unwrap().pac_rules.is_empty());
+    }
+
+    #[test]
+    fn cached_pac_expires_temp_override_before_falling_through_to_bypass() {
+        let cfg = StudioConfig {
+            bypass_domains: vec!["app.test".to_owned()],
+            ..StudioConfig::default()
+        };
+        let now = Utc::now();
+        let expires = now + chrono::Duration::minutes(15);
+        let route = |pattern: &str, expires_at| anchor_gateway::SmartRouteRule {
+            pattern: pattern.to_owned(),
+            line_id: "missing".to_owned(),
+            is_temp_override: true,
+            expires_at,
+        };
+        let script = render_pac_script_with_temp(&cfg, &[
+            route("app.test", Some(expires)),
+            route("expired.test", Some(now - chrono::Duration::seconds(1))),
+            route("unlimited.test", None),
+        ]);
+        let condition = format!(
+            "if (Date.now() < {} && (host === 'app.test' || dnsDomainIs(host, '.app.test'))) return 'PROXY 127.0.0.1:9';",
+            expires.timestamp_millis()
+        );
+        let fallback = "if (host === 'app.test' || dnsDomainIs(host, '.app.test')) return 'DIRECT';";
+        assert!(script.find(&condition).unwrap() < script.find(fallback).unwrap());
+        assert!(!script.contains("expired.test"));
+        assert!(script.contains("if (host === 'unlimited.test' || dnsDomainIs(host, '.unlimited.test')) return 'PROXY 127.0.0.1:9';"));
+    }
 
     #[test]
     fn renders_pac_for_domains_exact_ips_ipv4_cidrs_and_fails_closed_when_disabled() {
@@ -2232,9 +2478,8 @@ mod tests {
         assert!(!obj.contains_key("clientVersion"));
     }
 
-    #[test]
-    fn observe_never_dumps_cross_site_connections_on_empty_domain_and_pac_ignores_standby() {
-        let sample_conn = anchor_gateway::ConnectionRecord {
+    fn sample_connection() -> anchor_gateway::ConnectionRecord {
+        anchor_gateway::ConnectionRecord {
             id: "c1".to_owned(),
             line_id: "l1".to_owned(),
             line_name: "US".to_owned(),
@@ -2252,15 +2497,57 @@ mod tests {
             active: true,
             via_upstream: None,
             error: None,
-        };
+        }
+    }
+
+    #[test]
+    fn observed_route_hits_include_exact_successes_beyond_the_legacy_sample() {
+        let hit = sample_connection();
+        let now = hit.started_at.timestamp_millis();
+        let host = &hit.target_host;
+        let mut child = hit.clone();
+        child.target_host = format!("cdn.{host}");
+        let mut recent = vec![child; 16];
+        recent.extend([
+            anchor_gateway::ConnectionRecord { line_id: "l2".into(), ..hit.clone() },
+            anchor_gateway::ConnectionRecord { error: Some("failed".into()), ..hit.clone() },
+            anchor_gateway::ConnectionRecord { inbound_protocol: "guard-blocked".into(), ..hit.clone() },
+            anchor_gateway::ConnectionRecord { bytes_up: 0, bytes_down: 0, ..hit.clone() },
+            hit.clone(),
+        ]);
+        for offset in [-1, 300_000, 300_001] {
+            let mut record = hit.clone();
+            record.started_at -= chrono::Duration::milliseconds(offset);
+            recent.push(record);
+        }
+        let sample = filter_observed_connections(recent.clone(), host, 0);
+        assert_eq!(sample.len(), 16);
+        assert!(sample.iter().all(|c| c.target_host != *host));
+        assert_eq!(count_recent_route_hits(&recent, host, Some("l1"), 0, now), 2);
+        assert_eq!(count_recent_route_hits(&recent, host, Some("l1"), now, now), 1);
+        assert_eq!(count_recent_route_hits(&recent, host, None, 0, now), 0);
+        assert_eq!(count_recent_route_hits(&recent, "", Some("l1"), 0, now), 0);
+    }
+
+    #[test]
+    fn observe_never_dumps_cross_site_connections_on_empty_domain_and_pac_ignores_standby() {
+        let sample_conn = sample_connection();
         assert!(
             filter_observed_connections(vec![sample_conn.clone()], "", 0).is_empty(),
             "empty domain MUST return empty connections array"
         );
-        assert_eq!(
-            filter_observed_connections(vec![sample_conn], "claude.ai", 0).len(),
-            1
-        );
+        let since = sample_conn.started_at.timestamp_millis();
+        let mut stale = sample_conn.clone();
+        stale.started_at -= chrono::Duration::milliseconds(1);
+        let observed = filter_observed_connections(vec![stale, sample_conn], "claude.ai", since);
+        assert_eq!(observed.len(), 1);
+        let record = serde_json::to_value(&observed[0]).unwrap();
+        assert_eq!(record["lineId"], "l1");
+        assert_eq!(record["targetHost"], "claude.ai");
+        assert_eq!(record["inboundProtocol"], "https-connect");
+        assert_eq!(record["bytesUp"], 100);
+        assert_eq!(record["bytesDown"], 200);
+        assert!(record["startedAt"].is_string());
 
         // PAC rules bound to a standby line MUST fail closed to `:9` and never emit `:0` or witness
         let mut cfg = StudioConfig::default();

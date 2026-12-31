@@ -14,6 +14,7 @@ import {
   findProjectConfig,
   inspectLocalEnvConflicts,
   launchWorkspaceViaApi,
+  parseAnchorYaml,
   parsePairingInput,
   verifyLineForRun,
 } from '../lib/core.mjs'
@@ -246,6 +247,61 @@ test('Fail-Closed refuses run when target line is pausedByLock, missing snapshot
       }),
     (err) => err.exitCode === 2 && /零真空复核中/.test(err.message),
   )
+})
+
+test('project line IDs survive port changes but never follow a reused port or name', async () => {
+  const project = parseAnchorYaml('line: "Dev"\nline_id: "A"\nlocal_port: 18101\nstrict_mode: true')
+  const status = (id, localPort, gateState = 'active') => ({
+    lines: [{ id, localPort, name: 'Dev', enabled: true, protectionMode: 'exactIpLock' }],
+    snapshots: [{ lineId: id, localPort, listening: true, gateState }],
+    probes: { [id]: { ok: true } },
+  })
+  const verify = (...responses) => verifyLineForRun({
+    port: 18199,
+    token: 'mock',
+    targetLineId: project.lineId,
+    targetLocalPort: project.localPort,
+    targetLineName: project.line,
+    strictMode: project.strictMode,
+    retryDelayMs: 0,
+    fetchImpl: async () => ({ ok: true, json: async () => responses.shift() }),
+  })
+  const verifying = status('A', 18101, 'verifying')
+  const replacement = status('B', 18101)
+  await assert.rejects(verify(replacement), { exitCode: 2 })
+  await assert.rejects(verify(verifying, replacement), { exitCode: 2 })
+  const moved = status('A', 18102)
+  const result = await verify(verifying, moved)
+  assert.equal(result.line.id, 'A')
+  assert.equal(result.envPatch.HTTP_PROXY, 'http://127.0.0.1:18102')
+  await assert.rejects(verify({ ...moved, snapshots: status('A', 18101).snapshots }), { exitCode: 2 })
+})
+
+test('invalid or ambiguous selectors never auto-pick the first available account', async () => {
+  const lines = ['a', 'b'].map((id, index) => ({
+    id, name: 'Account', localPort: 18101 + index, enabled: true,
+  }))
+  const snapshots = lines.map(({ id, localPort }) => ({ lineId: id, localPort, listening: true, gateState: 'active' }))
+  const verify = opts => verifyLineForRun({
+    ...opts, port: 18199, token: 'mock',
+    fetchImpl: async () => ({ ok: true, json: async () => ({ lines, snapshots }) }),
+  })
+  for (const targetLineName of ['Account', 'Acc', '   ']) {
+    await assert.rejects(verify({ targetLineName }), { exitCode: 2 })
+  }
+  await assert.rejects(verify({ targetLocalPort: 0 }), { exitCode: 2 })
+  assert.equal((await verify({ targetLineId: 'b' })).line.id, 'b')
+  assert.equal((await verify({ targetLocalPort: 18102 })).line.id, 'b')
+  for (const entry of ['local_port: 0', 'local_port: bad', 'line_id: ""']) {
+    assert.throws(() => parseAnchorYaml(entry), { exitCode: 2 })
+  }
+  for (const args of [['--line='], ['--line'], ['--line', '0'], ['--line', ':65536']]) {
+    const { status, stderr } = await runCliAsync(['check', ...args], {
+      ...process.env, ANCHORIP_STUDIO_TOKEN: 'mock', ANCHORIP_STUDIO_PORT: '9',
+    })
+    assert.equal(status, 2)
+    assert.match(stderr, /--line/)
+  }
 })
 
 function runCliAsync(args, env) {

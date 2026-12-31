@@ -828,13 +828,11 @@ export function evaluateSitePresetStatus(
   if (matched.length === 0) {
     return { state: 'unchecked', otherLineId: null, matchedCount: 0 }
   }
-  if (matched.length < preset.domains.length) {
-    return { state: 'partial', otherLineId: matched[0].lineId, matchedCount: matched.length }
-  }
   const firstLine = matched[0].lineId
   const allSameLine = matched.every((m) => m.lineId === firstLine)
-  if (!allSameLine) {
-    return { state: 'partial', otherLineId: firstLine, matchedCount: matched.length }
+  if (!allSameLine || matched.length < preset.domains.length) {
+    // A split bundle has no single destination for automatic completion.
+    return { state: 'partial', otherLineId: allSameLine ? firstLine : null, matchedCount: matched.length }
   }
   if (!targetLineId || firstLine === targetLineId) {
     return { state: 'checked', otherLineId: null, matchedCount: matched.length }

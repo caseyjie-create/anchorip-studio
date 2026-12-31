@@ -147,6 +147,9 @@ pub struct ProviderQualityBucket {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TelemetryStore {
+    // An unreadable quota ledger is not evidence of zero usage.
+    #[serde(skip)]
+    pub ledger_unreadable: bool,
     #[serde(default = "default_today_utc")]
     pub install_cohort_date: String,
     #[serde(default = "default_random_id")]
@@ -182,6 +185,7 @@ pub struct TelemetryStore {
 impl Default for TelemetryStore {
     fn default() -> Self {
         Self {
+            ledger_unreadable: false,
             install_cohort_date: default_today_utc(),
             fallback_salt_id: default_random_id(),
             device_id_mode: Some("v3_install_stamp".to_owned()),
@@ -271,15 +275,25 @@ fn telemetry_store_path() -> Option<PathBuf> {
 }
 
 pub fn load_telemetry_store() -> TelemetryStore {
+    let unreadable = || TelemetryStore {
+        ledger_unreadable: true,
+        ..TelemetryStore::default()
+    };
     let Some(path) = telemetry_store_path() else {
-        return TelemetryStore::default();
+        return unreadable();
     };
-    let Ok(raw) = fs::read_to_string(&path) else {
-        let initial = TelemetryStore::default();
-        save_telemetry_store(&initial);
-        return initial;
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let initial = TelemetryStore::default();
+            save_telemetry_store(&initial);
+            return initial;
+        }
+        Err(_) => return unreadable(),
     };
-    let mut store: TelemetryStore = serde_json::from_str(&raw).unwrap_or_default();
+    let Ok(mut store) = serde_json::from_str::<TelemetryStore>(&raw) else {
+        return unreadable();
+    };
     if store.fallback_salt_id.trim().is_empty() {
         store.fallback_salt_id = default_random_id();
     }
@@ -290,18 +304,8 @@ pub fn load_telemetry_store() -> TelemetryStore {
 }
 
 pub fn save_telemetry_store(store: &TelemetryStore) {
-    let Some(path) = telemetry_store_path() else {
-        return;
-    };
-    let Ok(text) = serde_json::to_string_pretty(store) else {
-        return;
-    };
-    let tmp = path.with_extension("json.tmp");
-    if fs::write(&tmp, text).is_ok() {
-        if path.exists() {
-            let _ = fs::remove_file(&path);
-        }
-        let _ = fs::rename(&tmp, &path);
+    if !store.ledger_unreadable && let Some(path) = telemetry_store_path() {
+        let _ = crate::storage::atomic_write_json(&path, store);
     }
 }
 

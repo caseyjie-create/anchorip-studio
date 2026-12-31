@@ -170,7 +170,7 @@ export function WorkspacesView({
   onClearCache: (id: string) => void
   onOpenProfileDir: (id: string) => void
   onUpsertPacRule: (domain: string, lineId: string, note?: string) => Promise<void>
-  onBatchUpsertPacRules: (domains: string[], lineId: string, note?: string) => Promise<void>
+  onBatchUpsertPacRules: (domains: string[], lineId: string, note?: string, onlyMissing?: boolean) => Promise<void>
   onBatchDeletePacRules: (domains: string[], label?: string) => Promise<void>
   onDeletePacRule: (ruleId: string) => Promise<void>
   onWriteProjectEnv: (projectDir: string, lineId: string) => Promise<void>
@@ -384,25 +384,23 @@ export function WorkspacesView({
     [sitePresets, pacByDomain],
   )
 
+  const configuredDomains = useMemo(
+    () => new Set(config.pacRules.map((r) => r.domain.trim().toLowerCase())),
+    [config.pacRules],
+  )
   const partialSitePresets = useMemo(
-    () =>
-      sitePresets
-        .map((preset) => ({
-          preset,
-          status: evaluateSitePresetStatus(preset, pacByDomain),
-        }))
-        .filter((x) => x.status.state === 'partial'),
-    [sitePresets, pacByDomain],
+    () => sitePresets.flatMap((preset) => {
+      const { state, otherLineId } = evaluateSitePresetStatus(preset, pacByDomain)
+      if (state !== 'partial' || !otherLineId || !activeLines.some((l) => l.id === otherLineId)) return []
+      const missing = preset.domains.filter((d) => !configuredDomains.has(d.toLowerCase()))
+      return missing.length ? [{ preset, missing, lineId: otherLineId }] : []
+    }),
+    [sitePresets, pacByDomain, activeLines, configuredDomains],
   )
 
   const handleCompleteAllPartialPresets = async () => {
-    for (const { preset, status } of partialSitePresets) {
-      const validOther = status.otherLineId
-        ? activeLines.find((l) => l.id === status.otherLineId)?.id
-        : undefined
-      const targetLine = validOther || effectivePacLine
-      if (!targetLine) continue
-      await onBatchUpsertPacRules(preset.domains, targetLine, bi(preset.nameZh, preset.nameEn))
+    for (const { preset, missing, lineId } of partialSitePresets) {
+      await onBatchUpsertPacRules(missing, lineId, bi(preset.nameZh, preset.nameEn), true)
     }
   }
 
@@ -453,14 +451,16 @@ export function WorkspacesView({
     if (status.state === 'checked') {
       // Uncheck: remove all companion domains of this preset
       await onBatchDeletePacRules(preset.domains, bi(preset.nameZh, preset.nameEn))
-    } else {
-      // Check, complete partial domains, or reassign from another line to current line
-      await onBatchUpsertPacRules(
-        preset.domains,
-        effectivePacLine,
-        bi(preset.nameZh, preset.nameEn),
-      )
+      return
     }
+    const missing = preset.domains.filter((d) => !configuredDomains.has(d.toLowerCase()))
+    const complete = status.state === 'partial' && missing.length > 0
+    await onBatchUpsertPacRules(
+      complete ? missing : preset.domains,
+      effectivePacLine,
+      bi(preset.nameZh, preset.nameEn),
+      complete,
+    )
   }
 
   // Desktop App preset state lookup
@@ -1081,6 +1081,7 @@ export function WorkspacesView({
                   const isCurrentLine = status.state === 'checked'
                   const isOtherLine = status.state === 'other-line'
                   const isPartial = status.state === 'partial'
+                  const canComplete = isPartial && preset.domains.some((d) => !configuredDomains.has(d.toLowerCase()))
                   const otherLineName = status.otherLineId
                     ? config.lines.find((l) => l.id === status.otherLineId)?.name ?? ''
                     : ''
@@ -1120,14 +1121,16 @@ export function WorkspacesView({
                           </span>
                         </div>
                         <div className="muted" style={{ fontSize: 10.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {isPartial
+                          {canComplete
                             ? bi(
-                                `已绑 ${status.matchedCount}/${preset.domains.length} 域（点击补全）`,
-                                `${status.matchedCount}/${preset.domains.length} domains (complete)`,
+                                `已绑 ${status.matchedCount}/${preset.domains.length} 域（仅补缺失）`,
+                                `${status.matchedCount}/${preset.domains.length} domains (add missing only)`,
                               )
-                            : isOtherLine
-                              ? bi(`当前走：${otherLineName}`, `On: ${otherLineName}`)
-                              : bi(preset.descZh, preset.descEn)}
+                            : isPartial
+                              ? bi('绑定不一致（点击统一改绑）', 'Mixed rules (click to reassign all)')
+                              : isOtherLine
+                                ? bi(`当前走：${otherLineName}`, `On: ${otherLineName}`)
+                                : bi(preset.descZh, preset.descEn)}
                         </div>
                       </div>
                     </button>

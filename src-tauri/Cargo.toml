@@ -28,7 +28,7 @@ reqwest.workspace = true
 ring.workspace = true
 russh.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-opener = "2"
@@ -38,12 +38,21 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows-core = "0.62"
 winreg = "0.55"
 windows-sys = { version = "0.59", features = [
+  "Wdk_System_Threading",
   "Win32_Foundation",
   "Win32_Security_Cryptography",
+  "Win32_System_Kernel",
+  "Win32_System_ProcessStatus",
+  "Win32_System_SystemInformation",
   "Win32_System_Threading",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

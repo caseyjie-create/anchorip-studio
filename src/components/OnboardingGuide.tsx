@@ -33,6 +33,7 @@ import type {
   ProxyProtocol,
   WorkspaceConfig,
 } from '../types'
+import { meetsLineProtection } from '../utils/line-verification'
 import { ChainModePicker, parseQuickProxy, recommendChainMode } from './ChainModePicker'
 
 const QUICK_SCENARIO_IDS = ['claude-web', 'chatgpt', 'gemini', 'tiktok', 'amazon', 'stripe']
@@ -69,7 +70,7 @@ export function OnboardingGuide({
   ) => Promise<{ line: FixedLineConfig; report: ProbeReport | null } | null>
   onCreateWorkspace: (ws: WorkspaceConfig) => Promise<WorkspaceConfig | null>
   onLaunchWorkspace: (id: string) => void
-  onBatchUpsertPacRules: (domains: string[], lineId: string, note?: string) => Promise<void>
+  onBatchUpsertPacRules: (domains: string[], lineId: string, note?: string, onlyMissing?: boolean) => Promise<void>
   onBatchDeletePacRules: (domains: string[], label?: string) => Promise<void>
   onToggleLaunchAtLogin?: (enabled: boolean) => Promise<void>
   onCopyText: (text: string, label: string) => void
@@ -101,7 +102,7 @@ export function OnboardingGuide({
   const [jumpUser, setJumpUser] = useState('')
   const [jumpPass, setJumpPass] = useState('')
   const [createdLineId, setCreatedLineId] = useState<string | null>(null)
-  const [createdWsId, setCreatedWsId] = useState<string | null>(config.workspaces[0]?.id ?? null)
+  const [createdWsId, setCreatedWsId] = useState<string | null>(null)
   const [step2Issue, setStep2Issue] = useState<string | null>(null)
 
   // Standalone step-by-step IP / Port / Credentials dialog state for beginners
@@ -117,13 +118,11 @@ export function OnboardingGuide({
   const parsed = useMemo(() => parseQuickProxy(rawProxy), [rawProxy])
 
   const openManualDialog = () => {
-    if (parsed) {
-      setMProto(parsed.protocol)
-      setMHost(parsed.host)
-      setMPort(parsed.port)
-      setMUser(parsed.username)
-      setMPass(parsed.password)
-    }
+    setMProto(parsed?.protocol ?? 'socks5')
+    setMHost(parsed?.host ?? '')
+    setMPort(parsed?.port ?? '12321')
+    setMUser(parsed?.username ?? '')
+    setMPass(parsed?.password ?? '')
     setMName(lineName || parsed?.label || '')
     setShowMPass(false)
     setManualDialogOpen(true)
@@ -136,8 +135,8 @@ export function OnboardingGuide({
       setMProto(maybeFull.protocol)
       setMHost(maybeFull.host)
       setMPort(maybeFull.port)
-      if (maybeFull.username) setMUser(maybeFull.username)
-      if (maybeFull.password) setMPass(maybeFull.password)
+      setMUser(maybeFull.username)
+      setMPass(maybeFull.password)
       if (maybeFull.label && !mName.trim()) setMName(maybeFull.label)
       return
     }
@@ -177,11 +176,14 @@ export function OnboardingGuide({
     if (!chainTouched) setChainMode(recommended)
   }, [recommended, chainTouched])
 
-  const activeLine =
-    activePoolLines.find((l) => l.id === createdLineId) ?? activePoolLines[0] ?? null
+  const activeLine = createdLineId
+    ? activePoolLines.find((l) => l.id === createdLineId)
+    : activePoolLines[0]
   const activeProbe = activeLine ? probes[activeLine.id] : undefined
-  const activeWs =
-    config.workspaces.find((w) => w.id === createdWsId) ?? config.workspaces[0] ?? null
+  const probeIssue = Boolean(activeLine && !meetsLineProtection(activeLine, activeProbe))
+  const activeWs = activeLine && config.workspaces.find((w) =>
+    w.kind === 'browser' && w.lineId === activeLine.id && (!createdWsId || w.id === createdWsId),
+  )
 
   const quickPresets = useMemo(
     () =>
@@ -209,13 +211,21 @@ export function OnboardingGuide({
     [config.pacRules],
   )
 
+  const configuredDomains = useMemo(
+    () => new Set(config.pacRules.map((r) => r.domain.trim().toLowerCase())),
+    [config.pacRules],
+  )
   const handleToggleQuickSite = async (site: SiteRoutingPreset) => {
     if (!activeLine) return
     const status = evaluateSitePresetStatus(site, pacByDomain, activeLine.id)
     if (status.state === 'checked') {
       await onBatchDeletePacRules(site.domains, bi(site.nameZh, site.nameEn))
     } else {
-      await onBatchUpsertPacRules(site.domains, activeLine.id, bi(site.nameZh, site.nameEn))
+      const missing = site.domains.filter((d) => !configuredDomains.has(d.toLowerCase()))
+      const complete = missing.length > 0 && missing.length < site.domains.length
+      await onBatchUpsertPacRules(
+        complete ? missing : site.domains, activeLine.id, bi(site.nameZh, site.nameEn), complete,
+      )
     }
   }
 
@@ -226,6 +236,10 @@ export function OnboardingGuide({
     setStep2Issue(null)
     const existingDraft =
       createdLineId ? config.lines.find((l) => l.id === createdLineId) : undefined
+    if (createdLineId && !existingDraft) {
+      setStep2Issue(bi('未找到刚保存的专线，请在固定 IP 池检查。', 'Saved line not found. Check the Fixed IP Pool.'))
+      return
+    }
     const res = await onCreateAndProbeLine({
       ...(existingDraft ?? {}),
       id: existingDraft?.id ?? '',
@@ -258,7 +272,7 @@ export function OnboardingGuide({
       lanShare: existingDraft?.lanShare ?? false,
       lanUsername: existingDraft?.lanUsername ?? null,
       lanPassword: existingDraft?.lanPassword ?? null,
-      protectionMode: autoLock ? 'exactIpLock' : 'alertOnly',
+      protectionMode: existingDraft?.protectionMode ?? (autoLock ? 'exactIpLock' : 'alertOnly'),
       lockedIp: existingDraft?.lockedIp ?? null,
       lockedCountryCode: existingDraft?.lockedCountryCode ?? null,
       providerName: existingDraft?.providerName ?? null,
@@ -269,7 +283,7 @@ export function OnboardingGuide({
     if (res?.line) {
       setCreatedLineId(res.line.id)
       const rep = res.report
-      if (rep?.ok && !rep.lockTriggered && !rep.rotationDetected) {
+      if (meetsLineProtection(res.line, rep)) {
         setStep2Issue(null)
         if (enableAutostartOnSave && !config.launchAtLogin && onToggleLaunchAtLogin) {
           try {
@@ -283,10 +297,15 @@ export function OnboardingGuide({
         setStep2Issue(
           rep?.lockMessage ||
             rep?.error ||
-            bi(
-              '当前代理尚未连通或未通过静态出口核验：请核对连接方式（国内网络请选常规两跳）与账号密码后重新点击验货锁定。',
-              'Verification failed — check connection mode and proxy credentials, then retry.',
-            ),
+            (rep?.ok && !rep.dualSourceMatch && !rep.rotationDetected
+              ? bi(
+                  '专线已保存，尚未完成多源核验。请重试后再启用锁定。',
+                  'Line saved. Retest to confirm the exit with multiple sources before locking.',
+                )
+              : bi(
+                  '当前代理尚未连通或未通过静态出口核验：请核对连接方式（国内网络请选常规两跳）与账号密码后重新点击验货锁定。',
+                  'Verification failed — check connection mode and proxy credentials, then retry.',
+                )),
         )
       }
     }
@@ -369,7 +388,7 @@ export function OnboardingGuide({
             type="button"
             className={`onboarding-step ${step === num ? 'active' : step > num ? 'done' : ''}`}
             onClick={() => {
-              if (num === 3 && !activeLine) return
+              if (num === 3 && (!activeLine || (createdLineId && probeIssue))) return
               setStep(num)
             }}
           >
@@ -607,10 +626,16 @@ export function OnboardingGuide({
 
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 7, cursor: 'pointer', fontSize: 12.5 }}>
-                <input type="checkbox" checked={autoLock} onChange={(e) => setAutoLock(e.target.checked)} />
-                <strong>{bi('添加后立即检测真伪，并自动开启「IP 变动断网保护」', 'Verify immediately & auto-enable IP Drift Kill-Switch')}</strong>
-              </label>
+              {createdLineId ? (
+                <span className="muted">
+                  {bi('重试将保留已保存的保护模式，可在固定 IP 池调整。', 'Retry keeps the saved protection mode. Change it in the Fixed IP Pool.')}
+                </span>
+              ) : (
+                <label style={{ display: 'flex', alignItems: 'center', gap: 7, cursor: 'pointer', fontSize: 12.5 }}>
+                  <input type="checkbox" checked={autoLock} onChange={(e) => setAutoLock(e.target.checked)} />
+                  <strong>{bi('添加后立即检测真伪，并自动开启「IP 变动断网保护」', 'Verify immediately & auto-enable IP Drift Kill-Switch')}</strong>
+                </label>
+              )}
               {!config.launchAtLogin && onToggleLaunchAtLogin && (
                 <label style={{ display: 'flex', alignItems: 'center', gap: 7, cursor: 'pointer', fontSize: 12 }}>
                   <input
@@ -803,10 +828,6 @@ export function OnboardingGuide({
         <div className="onboarding-body">
           {activeLine &&
             (() => {
-              const probeIssue = Boolean(
-                activeProbe &&
-                  (!activeProbe.ok || activeProbe.lockTriggered || activeProbe.rotationDetected),
-              )
               return (
                 <div
                   style={{
@@ -839,7 +860,9 @@ export function OnboardingGuide({
                           ? bi('检出轮换跳变 · 已防漏拦截', 'Rotating Exit · Blocked')
                           : activeProbe?.lockTriggered
                             ? bi('出口变动 · 已防漂移拦截', 'Drift Locked')
-                            : bi('待排查连通性', 'Probe Failed')}
+                            : activeProbe?.ok
+                              ? bi('锁定条件未满足，请复测', 'Lock unconfirmed. Retest.')
+                              : bi('待核验连通性', 'Verification pending')}
                       </span>
                     ) : activeProbe?.ok && activeProbe.exitIp ? (
                       <span className="pill pill-ok mono">
@@ -935,6 +958,7 @@ export function OnboardingGuide({
                 const st = evaluateSitePresetStatus(site, pacByDomain, activeLine?.id)
                 const checked = st.state === 'checked'
                 const onOther = st.state === 'other-line' || st.state === 'partial'
+                const configured = site.domains.filter((d) => configuredDomains.has(d.toLowerCase())).length
                 return (
                   <button
                     key={site.id}
@@ -955,7 +979,13 @@ export function OnboardingGuide({
                     )}
                     <div style={{ minWidth: 0 }}>
                       <div style={{ fontWeight: 700, fontSize: 12.5 }}>{bi(site.nameZh, site.nameEn)}</div>
-                      <div className="muted" style={{ fontSize: 11 }}>{site.domains.length}{bi(' 个关联域名', ' domains')}</div>
+                      <div className="muted" style={{ fontSize: 11 }}>
+                        {!checked && configured > 0
+                          ? configured < site.domains.length
+                            ? bi('仅补缺失域名', 'Add missing only')
+                            : bi('点击统一改绑', 'Reassign all')
+                          : bi(`${site.domains.length} 个关联域名`, `${site.domains.length} domains`)}
+                      </div>
                     </div>
                   </button>
                 )

@@ -101,7 +101,7 @@ export function buildReleaseNotesMarkdown({
     '',
     '## Quick Install / 快速安装',
     '',
-    `- **Windows x64 (NSIS, WebView2 Embedded)**: [AnchorIP-Studio_${cleanVer}_x64-setup.exe](${REPO_URL}/releases/download/v${cleanVer}/AnchorIP-Studio_${cleanVer}_x64-setup.exe) · [国内高速直下](https://dl.anchor-ip.cc/releases/${cleanVer}/AnchorIP-Studio_${cleanVer}_x64-setup.exe)`,
+    `- **Windows x64 (NSIS, WebView2 bootstrapper included)** · [AnchorIP-Studio_${cleanVer}_x64-setup.exe](${REPO_URL}/releases/download/v${cleanVer}/AnchorIP-Studio_${cleanVer}_x64-setup.exe)`,
     `- **macOS (Homebrew — Apple Silicon & Intel)**: \`brew install --cask caseyjie-create/tap/anchorip-studio\``,
     `- **macOS Apple Silicon (M1–M4)**: [AnchorIP-Studio_${cleanVer}_aarch64.dmg](${REPO_URL}/releases/download/v${cleanVer}/AnchorIP-Studio_${cleanVer}_aarch64.dmg)`,
     `- **macOS Intel (x64)**: [AnchorIP-Studio_${cleanVer}_x64.dmg](${REPO_URL}/releases/download/v${cleanVer}/AnchorIP-Studio_${cleanVer}_x64.dmg)`,

@@ -277,7 +277,8 @@ let currentTabId = null
 let currentDomain = ''
 let currentRootDomain = ''
 let currentTempPattern = null
-let currentMatchedRuleDomain = null
+let currentMatchedRule = null
+let refreshVersion = 0
 let currentBundle = null
 let latestStatus = null
 let pendingSuggestion = null
@@ -356,9 +357,9 @@ function findActiveTempRoute(hostname, status) {
   return (
     status.tempRoutes.find((r) => {
       if (!r?.pattern || !r?.lineId) return false
-      if (r.expiresAt) {
+      if (r.expiresAt != null) {
         const exp = Date.parse(r.expiresAt)
-        if (Number.isFinite(exp) && exp <= now) return false
+        if (!(exp > now)) return false
       }
       return domainMatches(hostname, r.pattern)
     }) || null
@@ -641,6 +642,13 @@ function updatePacBadge() {
 }
 
 async function refreshAll() {
+  const version = ++refreshVersion
+  const unbindBtn = $('unbind-btn')
+  unbindBtn.disabled = true
+  unbindBtn.title = ''
+  currentMatchedRule = null
+  currentTempPattern = null
+  $('temp-clear-btn')?.classList.add('hidden')
   updatePacBadge()
   const offlineBanner = $('offline-banner')
   const retryBtn = $('retry-connect')
@@ -660,6 +668,7 @@ async function refreshAll() {
       getProxySovereignty(),
       getWebrtcPolicy(),
     ])
+    if (version !== refreshVersion) return
     const status = sanitizeStatus(rawStatus)
     latestStatus = status
     offlineBanner?.classList.add('hidden')
@@ -670,6 +679,7 @@ async function refreshAll() {
       proxySovereignty: sovereignty,
       studioOnline: true,
     })
+    if (version !== refreshVersion) return
     $('pair-box').classList.add('hidden')
     $('main-box').classList.remove('hidden')
     $('status-sub').textContent = IS_EN
@@ -717,10 +727,8 @@ async function refreshAll() {
 
     const rootBtn = $('bind-root-btn')
     const subBtn = $('bind-btn')
-    const unbindBtn = $('unbind-btn')
     rootBtn.disabled = !currentDomain
     subBtn.disabled = !currentDomain
-    unbindBtn.disabled = !currentDomain
     if (currentRootDomain && currentRootDomain !== currentDomain) {
       rootBtn.textContent = IS_EN
         ? `Route site (*.${currentRootDomain})`
@@ -765,20 +773,24 @@ async function refreshAll() {
     verdictCard.className = 'card verdict-neutral'
 
     if (!currentDomain) {
-      currentTempPattern = null
-      currentMatchedRuleDomain = null
       $('cur-match').textContent = IS_EN
         ? '⚪ Built-in browser or loopback page (not proxied)'
         : '⚪ 当前为浏览器内置页或本地回环页（不走外部代理）'
       if ($('cur-attribution')) $('cur-attribution').textContent = ''
       $('cur-observe').textContent = ''
     } else {
-      const obs = await apiFetch(`/api/v1/observe?domain=${encodeURIComponent(currentDomain)}`)
+      const since = Date.now() - globalThis.AnchorPacBuilder.OBSERVE_WINDOW_MS
+      const obs = await apiFetch(`/api/v1/observe?domain=${encodeURIComponent(currentDomain)}&since=${since}&routeHits=1`)
+      if (version !== refreshVersion) return
       currentTempPattern = obs.tempOverride?.pattern || null
-      currentMatchedRuleDomain = obs.matchedRule?.domain || null
+      currentMatchedRule = !currentTempPattern && !obs.bypassedBy ? obs.matchedRule : null
+      unbindBtn.disabled = !(currentMatchedRule?.id && currentMatchedRule.lineId && currentMatchedRule.domain)
+      if (!unbindBtn.disabled) unbindBtn.title = currentMatchedRule.domain
       const matched = obs.tempOverride
         ? { domain: obs.tempOverride.pattern, lineId: obs.tempOverride.lineId, isTemp: true, expiresAt: obs.tempOverride.expiresAt }
         : obs.matchedRule
+      const hitCount = globalThis.AnchorPacBuilder.recentRouteHitCount(obs, currentDomain, matched?.lineId)
+      const hitLineName = obs.ruleAttribution?.lineName || activeLines.find((l) => l.id === matched?.lineId)?.name || matched?.lineId
       const attrEl = $('cur-attribution')
       const tempClearBtn = $('temp-clear-btn')
       if (tempClearBtn) {
@@ -834,7 +846,6 @@ async function refreshAll() {
         const line = activeLines.find((l) => l.id === matched.lineId)
         const probe = line ? status.probes?.[line.id] : null
         const snap = line ? (status.snapshots || []).find((s) => s.lineId === line.id) : null
-        const conns = obs.connections || []
         const probeRawTs = probe?.sentinelCheckedAt || probe?.probedAt
         const ageSecs = probeRawTs ? Math.max(0, Math.floor((Date.now() - Date.parse(probeRawTs)) / 1000)) : Infinity
         if (line) select.value = matched.lineId
@@ -893,11 +904,11 @@ async function refreshAll() {
           $('cur-match').textContent = IS_EN
             ? `🟡 Needs re-verify (${formatProbeAge(probe)}): ${probe?.exitIp || line.lockedIp || '—'} · ${line.name}`
             : `🟡 待复核（${formatProbeAge(probe)}）：${probe?.exitIp || line.lockedIp || '—'} · ${line.name}`
-        } else if (conns.length > 0) {
+        } else if (hitCount > 0) {
           verdictCard.className = 'card verdict-ok'
           $('cur-match').textContent = IS_EN
-            ? `🟢 Gateway verified: ${probe.exitIp || line.lockedIp} [${probe.countryCode || 'IP'}] · ${formatProbeAge(probe)}`
-            : `🟢 网关已实证：${probe.exitIp || line.lockedIp} [${probe.countryCode || 'IP'}] · ${formatProbeAge(probe)}`
+            ? `🟢 Recent gateway traffic via ${line.name} · ${probe.exitIp || line.lockedIp} [${probe.countryCode || 'IP'}] · ${formatProbeAge(probe)}`
+            : `🟢 网关近期命中「${line.name}」· ${probe.exitIp || line.lockedIp} [${probe.countryCode || 'IP'}] · ${formatProbeAge(probe)}`
         } else {
           verdictCard.className = 'card verdict-ok'
           $('cur-match').textContent = IS_EN
@@ -909,11 +920,10 @@ async function refreshAll() {
           ? '⚪ Not bound to a fixed line (default network)'
           : '⚪ 未绑定固定专线（沿用原网络）'
       }
-      const conns = obs.connections || []
-      $('cur-observe').textContent = conns.length
+      $('cur-observe').textContent = hitCount
         ? IS_EN
-          ? `Recent hits: ${conns.length} request(s) via ${conns[0].lineName}`
-          : `实测走流记录：最近 ${conns.length} 条请求已通过 ${conns[0].lineName} 转发`
+          ? `Last 5 minutes: ${hitCount} connection(s) via ${hitLineName}`
+          : `近 5 分钟内有 ${hitCount} 条连接通过 ${hitLineName} 转发`
         : IS_EN
           ? 'Reload this tab to see live requests hit the fixed port.'
           : '刷新网页后这里将实时显示命中该端口的连接数'
@@ -921,6 +931,7 @@ async function refreshAll() {
     await refreshSubdomainSniffer()
     notifyBackground('UPDATE_BADGE')
   } catch (err) {
+    if (version !== refreshVersion) return
     await chrome.storage.local.set({ studioOnline: false })
     notifyBackground('UPDATE_BADGE')
     $('pair-box').classList.remove('hidden')
@@ -1275,7 +1286,7 @@ $('temp-route-btn')?.addEventListener('click', async () => {
 })
 
 $('temp-clear-btn')?.addEventListener('click', async () => {
-  const target = currentTempPattern || currentRootDomain || currentDomain
+  const target = currentTempPattern
   if (!target) return
   try {
     await apiFetch(`/api/v1/temp-route?domain=${encodeURIComponent(target)}`, {
@@ -1315,36 +1326,24 @@ $('bundle-btn').addEventListener('click', async () => {
 })
 
 $('unbind-btn').addEventListener('click', async () => {
-  if (!currentDomain) return
+  const rule = currentMatchedRule
+  if (!rule?.id || !rule.lineId || !rule.domain || currentTempPattern) return
   try {
-    const targets = new Set([currentDomain])
-    if (currentRootDomain) targets.add(currentRootDomain)
-    if (currentMatchedRuleDomain) targets.add(currentMatchedRuleDomain)
-    if (currentBundle && Array.isArray(latestStatus?.pacRules)) {
-      for (const bd of currentBundle.domains) {
-        if (latestStatus.pacRules.some((r) => domainMatches(bd, r.domain) || domainMatches(r.domain, bd))) {
-          targets.add(bd)
-        }
-      }
-    }
-    const list = Array.from(targets)
-    const query =
-      list.length > 1
-        ? `domains=${encodeURIComponent(list.join(','))}`
-        : `domain=${encodeURIComponent(currentDomain)}`
+    // Related domains can be independently bound. Only remove the exact rule shown in this popup.
+    const query = new URLSearchParams({ ruleId: rule.id, lineId: rule.lineId, domain: rule.domain })
     await apiFetch(`/api/v1/pac-rules?${query}`, {
       method: 'DELETE',
     })
-    if (currentTempPattern) {
-      await apiFetch(`/api/v1/temp-route?domain=${encodeURIComponent(currentTempPattern)}`, {
-        method: 'DELETE',
-      })
-    }
     await syncAndApplyLocalPac(cfg.pacEnabled)
-    showMsg(IS_EN ? `Unbound ${currentRootDomain || currentDomain}` : `已解绑 ${currentRootDomain || currentDomain}`)
+    showMsg(IS_EN ? `Unbound ${rule.domain}` : `已解绑 ${rule.domain}`)
     await refreshAll()
   } catch (err) {
-    showMsg(err.message, true)
+    if (err.status === 409) {
+      await refreshAll()
+      showMsg(IS_EN ? 'The rule changed. Review the updated binding.' : '规则已变更，请核对最新绑定。', true)
+    } else {
+      showMsg(err.message, true)
+    }
   }
 })
 

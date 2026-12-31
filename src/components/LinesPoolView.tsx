@@ -29,7 +29,7 @@ import {
   Wifi,
   X,
 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   checkLanFirewallStatus,
   detectAntidetectBrowsers,
@@ -59,6 +59,7 @@ import type {
   SiteCheckResult,
   SshAuthMethod,
 } from '../types'
+import { canInitializeBaseline } from '../utils/line-verification'
 import { encodeQrMatrix } from '../utils/qrcode'
 import { AntidetectAuditPanel } from './AntidetectAuditPanel'
 import { BatchVerifyModal } from './BatchVerifyModal'
@@ -114,7 +115,7 @@ export function LinesPoolView({
   masked?: boolean
   focusLineId?: string | null
   onConsumeFocusLine?: () => void
-  onUpsertLine: (line: FixedLineConfig) => Promise<void>
+  onUpsertLine: (line: FixedLineConfig, expected?: FixedLineConfig) => Promise<void>
   onCreateAndProbeLine: (
     line: FixedLineConfig,
   ) => Promise<{ line: FixedLineConfig; report: ProbeReport | null } | null>
@@ -165,6 +166,10 @@ export function LinesPoolView({
   const [lineModalOpen, setLineModalOpen] = useState(false)
   const [lineModalTab, setLineModalTab] = useState<'basic' | 'security' | 'billing' | 'automation'>('basic')
   const [editingLine, setEditingLine] = useState<FixedLineConfig | null>(null)
+  const editorRevision = useRef(0)
+  const stickyRevision = useRef(0)
+  const latestLines = useRef(config.lines)
+  useEffect(() => { latestLines.current = config.lines }, [config.lines])
   const [batchOpen, setBatchOpen] = useState(false)
   const [batchVerifyOpen, setBatchVerifyOpen] = useState(false)
   const [selectedTag, setSelectedTag] = useState<string>('all')
@@ -188,6 +193,7 @@ export function LinesPoolView({
   const [adhocSites, setAdhocSites] = useState<SiteCheckResult[] | undefined>(undefined)
   const [adhocBusy, setAdhocBusy] = useState(false)
   const [adhocSiteBusy, setAdhocSiteBusy] = useState(false)
+  const adhocRevision = useRef(0)
 
   // Pool filter, multi-format export, safe delete guard, LAN Share modal & More action menus
   const [searchQuery, setSearchQuery] = useState('')
@@ -596,7 +602,14 @@ export function LinesPoolView({
 
   const upstreamOk = Boolean(state.upstreamHealth?.reachable)
 
+  const closeLineModal = () => {
+    editorRevision.current += 1
+    stickyRevision.current += 1
+    setLineModalOpen(false)
+  }
+
   const openAddModal = () => {
+    editorRevision.current += 1
     setEditingLine(null)
     setLineModalTab('basic')
     setQuickPaste('')
@@ -651,6 +664,7 @@ export function LinesPoolView({
   }
 
   const openEditModal = (line: FixedLineConfig) => {
+    editorRevision.current += 1
     setEditingLine(line)
     setLineModalTab('basic')
     setQuickPaste('')
@@ -712,8 +726,15 @@ export function LinesPoolView({
   }
 
   const handleQuickPasteChange = (val: string) => {
+    const request = ++stickyRevision.current
     setQuickPaste(val)
     const parsed = parseQuickProxy(val)
+    if (!parsed && parseQuickProxy(quickPaste)) {
+      setHost('')
+      setPort('')
+      setUsername('')
+      setPassword('')
+    }
     if (parsed) {
       setProtocol(parsed.protocol)
       setHost(parsed.host)
@@ -729,22 +750,36 @@ export function LinesPoolView({
           setStickyEnabled(false)
           setStickyTemplate('')
         } else if (stickyEnabled || stickyTemplate.trim()) {
+          setStickyTemplate('')
           void detectStickyTemplate(parsed.username.trim()).then((det) => {
+            if (request !== stickyRevision.current) return
             if (det) {
               setStickyTemplate(det.templateUsername)
             } else {
               setStickyEnabled(false)
               setStickyTemplate('')
             }
+          }).catch((err) => {
+            if (request === stickyRevision.current) onNotify('error', String(err))
           })
         }
       }
     }
   }
 
+  // Retesting the same input must also invalidate pending site checks and previous lock baselines.
+  const resetAdhocResults = () => {
+    adhocRevision.current += 1
+    setAdhocReport(null)
+    setAdhocSites(undefined)
+    setAdhocBusy(false)
+    setAdhocSiteBusy(false)
+  }
+
   const handleSaveAdhocToPool = async () => {
     const parsed = parseQuickProxy(adhocInput)
-    if (!parsed || !adhocReport?.ok || adhocReport.rotationDetected) return
+    if (adhocBusy || !parsed || !adhocReport || !canInitializeBaseline(adhocReport)) return
+    const revision = adhocRevision.current
     const res = await onCreateAndProbeLine({
       id: '',
       name:
@@ -774,31 +809,32 @@ export function LinesPoolView({
       monthlyCostUsd: null,
       note: '',
     })
-    if (res?.line) {
+    if (res?.line && revision === adhocRevision.current) {
       setAdhocOpen(false)
       setAdhocInput('')
-      setAdhocReport(null)
-      setAdhocSites(undefined)
+      resetAdhocResults()
       setExpandedLineId(res.line.id)
     }
   }
 
   const handleRunAdhoc = async () => {
     if (!adhocInput.trim()) return
+    resetAdhocResults()
+    const revision = adhocRevision.current
     setAdhocBusy(true)
-    setAdhocSites(undefined)
     try {
       const report = await onProbeAdhoc(adhocInput, adhocChainMode)
-      setAdhocReport(report)
+      if (revision === adhocRevision.current) setAdhocReport(report)
     } catch (err) {
-      onNotify('error', String(err))
+      if (revision === adhocRevision.current) onNotify('error', String(err))
     } finally {
-      setAdhocBusy(false)
+      if (revision === adhocRevision.current) setAdhocBusy(false)
     }
   }
 
   const handleRunAdhocSites = async (suite: string, customUrl?: string) => {
-    if (!adhocInput.trim()) return
+    if (!adhocInput.trim() || !adhocReport?.ok || adhocBusy || adhocSiteBusy) return
+    const revision = adhocRevision.current
     setAdhocSiteBusy(true)
     try {
       const fresh = await onProbeAdhocSites({
@@ -807,22 +843,17 @@ export function LinesPoolView({
         suite,
         customUrls: customUrl ? [customUrl] : null,
       })
+      if (revision !== adhocRevision.current) return
       const isSingle = suite.trim().toLowerCase().startsWith('single:')
-      let nextList = fresh
-      setAdhocSites((prev) => {
-        if (!isSingle || !prev || prev.length === 0) {
-          nextList = fresh
-          return fresh
-        }
-        const copy = [...prev]
+      const nextList = isSingle ? [...(adhocSites ?? [])] : fresh
+      if (isSingle) {
         for (const item of fresh) {
-          const idx = copy.findIndex((x) => x.id === item.id)
-          if (idx >= 0) copy[idx] = item
-          else copy.push(item)
+          const idx = nextList.findIndex((x) => x.id === item.id)
+          if (idx >= 0) nextList[idx] = item
+          else nextList.push(item)
         }
-        nextList = copy
-        return copy
-      })
+      }
+      setAdhocSites(nextList)
       const okCount = nextList.filter((r) => r.status === 'reachable').length
       onNotify(
         'ok',
@@ -832,9 +863,9 @@ export function LinesPoolView({
         ),
       )
     } catch (err) {
-      onNotify('error', String(err))
+      if (revision === adhocRevision.current) onNotify('error', String(err))
     } finally {
-      setAdhocSiteBusy(false)
+      if (revision === adhocRevision.current) setAdhocSiteBusy(false)
     }
   }
 
@@ -908,6 +939,15 @@ export function LinesPoolView({
   }
 
   const handleSaveLine = async () => {
+    const revision = editorRevision.current
+    if (quickPaste.trim() && !parseQuickProxy(quickPaste)) {
+      setLineModalTab('basic')
+      onNotify('error', bi(
+        '粘贴的代理格式不完整，请更正或清空后手动填写。',
+        'Complete the pasted proxy or clear it to enter the details manually.',
+      ))
+      return
+    }
     const parsedPort = Number(port)
     if (!host.trim() || !Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
       setLineModalTab('basic')
@@ -982,7 +1022,9 @@ export function LinesPoolView({
 
     let resolvedStickyTemplate = stickyTemplate.trim()
     if (stickyEnabled && !resolvedStickyTemplate) {
-      const det = username.trim() ? await detectStickyTemplate(username.trim()) : null
+      const request = ++stickyRevision.current
+      const det = username.trim() ? await detectStickyTemplate(username.trim()).catch(() => null) : null
+      if (revision !== editorRevision.current || request !== stickyRevision.current) return
       if (det?.templateUsername) {
         resolvedStickyTemplate = det.templateUsername
         setStickyTemplate(det.templateUsername)
@@ -1002,6 +1044,23 @@ export function LinesPoolView({
       Boolean(resolvedStickyTemplate) &&
       resolvedStickyTemplate === (editingLine?.stickySession?.templateUsername ?? '').trim()
 
+    // Tray and remote actions can update protection while the edit dialog remains open.
+    const currentLine = editingLine && latestLines.current.find((l) => l.id === editingLine.id)
+    if (editingLine && !currentLine) {
+      onNotify('error', bi('该专线已被移除，请关闭编辑窗口', 'This line was removed. Close the editor.'))
+      return
+    }
+    // A failover can replace the endpoint while keeping the line ID and port.
+    const route = (l: FixedLineConfig) => JSON.stringify([
+      l.exit, l.chainMode, l.jump, l.sshJump, l.enabled, l.standby, l.localPort,
+    ])
+    if (editingLine && currentLine && route(editingLine) !== route(currentLine)) {
+      onNotify('error', bi(
+        '专线连接配置已变化，请重新打开编辑窗口核对后再保存。',
+        'Line routing changed. Reopen the editor to review the new connection before saving.',
+      ))
+      return
+    }
     const parsedLocal = standby ? 0 : Number(localPort)
     const payload: FixedLineConfig = {
       id: editingLine?.id ?? '',
@@ -1050,15 +1109,15 @@ export function LinesPoolView({
       lanShare: standby ? false : editingLine?.lanShare ?? false,
       lanUsername: editingLine?.lanUsername ?? null,
       lanPassword: editingLine?.lanPassword ?? null,
-      manualPaused: editingLine?.manualPaused ?? false,
-      quotaPaused: editingLine?.quotaPaused ?? false,
-      protectionMode: editingLine
-        ? editingLine.protectionMode
+      manualPaused: currentLine?.manualPaused ?? false,
+      quotaPaused: currentLine?.quotaPaused ?? false,
+      protectionMode: currentLine
+        ? currentLine.protectionMode
         : autoLockOnAdd
           ? 'exactIpLock'
           : 'alertOnly',
-      lockedIp: editingLine?.lockedIp ?? null,
-      lockedCountryCode: editingLine?.lockedCountryCode ?? null,
+      lockedIp: currentLine?.lockedIp ?? null,
+      lockedCountryCode: currentLine?.lockedCountryCode ?? null,
       providerName: providerName.trim() || null,
       expiresAt: expiresAt.trim() || null,
       monthlyCostUsd: parsedMonthlyCost,
@@ -1105,13 +1164,13 @@ export function LinesPoolView({
     }
     try {
       if (editingLine) {
-        await onUpsertLine(payload)
-        setLineModalOpen(false)
+        await onUpsertLine(payload, editingLine)
+        if (revision === editorRevision.current) closeLineModal()
       } else {
         const res = await onCreateAndProbeLine(payload)
-        if (res?.line) {
+        if (res?.line && revision === editorRevision.current) {
           setExpandedLineId(res.line.id)
-          setLineModalOpen(false)
+          closeLineModal()
         }
       }
     } catch {
@@ -1378,8 +1437,7 @@ export function LinesPoolView({
                 value={adhocInput}
                 onChange={(e) => {
                   setAdhocInput(e.target.value)
-                  if (adhocReport) setAdhocReport(null)
-                  if (adhocSites) setAdhocSites(undefined)
+                  resetAdhocResults()
                 }}
                 placeholder={bi(
                   'socks5://user:pass@203.0.113.18:12321 或 ip:port:user:pass',
@@ -1391,8 +1449,7 @@ export function LinesPoolView({
                 value={adhocChainMode}
                 onChange={(e) => {
                   setAdhocChainMode(e.target.value as ChainMode)
-                  if (adhocReport) setAdhocReport(null)
-                  if (adhocSites) setAdhocSites(undefined)
+                  resetAdhocResults()
                 }}
               >
                 <option value="upstreamChain">{bi('经由本机上游两跳测试', 'Test via Local Upstream')}</option>
@@ -1432,6 +1489,13 @@ export function LinesPoolView({
                             `Failed Acceptance: Multiple exit IPs detected (${(adhocReport.witnessIps ?? []).map((x) => maskIpDisplay(x, masked)).join(' / ')}) — rotating proxy! Export Refund Evidence below.`,
                           )}
                         </span>
+                      </div>
+                    ) : !canInitializeBaseline(adhocReport) ? (
+                      <div className="pill pill-warn">
+                        {bi(
+                          '多源核验未通过，暂不能存入并锁定。请重新验收。',
+                          'Multiple sources have not confirmed the exit. Retest before saving and locking.',
+                        )}
                       </div>
                     ) : adhocReport.grade === 'C' || adhocReport.grade === 'D' ? (
                       <div
@@ -1934,11 +1998,12 @@ export function LinesPoolView({
                           value={line.protectionMode}
                           onChange={(e) => {
                             const nextMode = e.target.value as ProtectionMode
+                            const baseline = canInitializeBaseline(probe) ? probe : null
                             void onSetLock(
                               line.id,
                               nextMode,
-                              line.lockedIp ?? probe?.exitIp ?? null,
-                              line.lockedCountryCode ?? probe?.countryCode ?? null,
+                              line.lockedIp ?? baseline?.exitIp ?? null,
+                              line.lockedCountryCode ?? baseline?.countryCode ?? null,
                             )
                           }}
                         >
@@ -2815,7 +2880,7 @@ export function LinesPoolView({
 
       {/* Add / Edit Line Modal (Clean 4-Tab Architecture: Basic & Chain | Security | Quota & Billing | Automation) */}
       {lineModalOpen && (
-        <div className="modal-backdrop" onClick={() => setLineModalOpen(false)}>
+        <div className="modal-backdrop" onClick={closeLineModal}>
           <div
             className="modal"
             style={{ width: 'min(660px, 94vw)', maxHeight: '88vh', overflowY: 'auto' }}
@@ -2827,7 +2892,7 @@ export function LinesPoolView({
                   ? bi(`编辑固定专线 · ${editingLine.name}`, `Edit Fixed Line · ${editingLine.name}`)
                   : bi('添加固定住宅 IP（粘贴即用）', 'Add Fixed Residential IP')}
               </h3>
-              <button type="button" className="btn btn-sm btn-ghost" onClick={() => setLineModalOpen(false)}>
+              <button type="button" className="btn btn-sm btn-ghost" onClick={closeLineModal}>
                 <X size={14} />
               </button>
             </div>
@@ -3208,7 +3273,10 @@ export function LinesPoolView({
                   </div>
                   <div className="field">
                     <label>{bi('账号（可选）', 'Username')}</label>
-                    <input className="input mono" value={username} onChange={(e) => setUsername(e.target.value)} />
+                    <input className="input mono" value={username} onChange={(e) => {
+                      stickyRevision.current += 1
+                      setUsername(e.target.value)
+                    }} />
                   </div>
                   <div className="field">
                     <label>{bi('密码（可选）', 'Password')}</label>
@@ -3455,7 +3523,10 @@ export function LinesPoolView({
                       <input
                         type="checkbox"
                         checked={stickyEnabled}
-                        onChange={(e) => setStickyEnabled(e.target.checked)}
+                        onChange={(e) => {
+                          stickyRevision.current += 1
+                          setStickyEnabled(e.target.checked)
+                        }}
                       />
                       <span>{bi('启用动态粘性会话淘金模板 (自动抽 A/A+ 纯净出口)', 'Enable Sticky Session Auto-Roll Template')}</span>
                     </label>
@@ -3465,7 +3536,9 @@ export function LinesPoolView({
                         className="btn btn-sm"
                         style={{ height: 22, fontSize: 11, padding: '0 7px' }}
                         onClick={() => {
+                          const request = ++stickyRevision.current
                           void detectStickyTemplate(username.trim()).then((det) => {
+                            if (request !== stickyRevision.current) return
                             if (det) {
                               setStickyEnabled(true)
                               setStickyTemplate(det.templateUsername)
@@ -3485,6 +3558,8 @@ export function LinesPoolView({
                                 ),
                               )
                             }
+                          }).catch((err) => {
+                            if (request === stickyRevision.current) onNotify('error', String(err))
                           })
                         }}
                       >
@@ -3499,7 +3574,10 @@ export function LinesPoolView({
                         <input
                           className="input mono"
                           value={stickyTemplate}
-                          onChange={(e) => setStickyTemplate(e.target.value)}
+                          onChange={(e) => {
+                            stickyRevision.current += 1
+                            setStickyTemplate(e.target.value)
+                          }}
                           placeholder="user123-region-us-session-{session}-sessTime-30"
                         />
                       </div>
@@ -3572,7 +3650,7 @@ export function LinesPoolView({
             )}
 
             <div className="row-actions" style={{ justifyContent: 'flex-end' }}>
-              <button type="button" className="btn" onClick={() => setLineModalOpen(false)}>
+              <button type="button" className="btn" onClick={closeLineModal}>
                 {bi('取消', 'Cancel')}
               </button>
               <button
@@ -4496,7 +4574,7 @@ export function LinesPoolView({
                     const nextMode = doctorReport.suggestedChainMode!
                     setDoctorReport(null)
                     if (target) {
-                      void onUpsertLine({ ...target, chainMode: nextMode })
+                      void onUpsertLine({ ...target, chainMode: nextMode }, target)
                         .then(() => onProbeLine(target.id))
                         .catch(() => {})
                     }

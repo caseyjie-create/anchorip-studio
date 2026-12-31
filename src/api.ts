@@ -1,4 +1,5 @@
-import { invoke } from '@tauri-apps/api/core'
+import { invoke as tauriInvoke, type InvokeArgs, type InvokeOptions } from '@tauri-apps/api/core'
+import { canInitializeBaseline } from './utils/line-verification'
 import { listen } from '@tauri-apps/api/event'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import type {
@@ -70,6 +71,21 @@ import type {
 export const isTauri = () =>
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
+let pendingActions = 0
+
+export function getPendingActionCount() {
+  return pendingActions
+}
+
+async function invoke<T>(cmd: string, args?: InvokeArgs, options?: InvokeOptions): Promise<T> {
+  pendingActions += 1
+  try {
+    return await tauriInvoke<T>(cmd, args, options)
+  } finally {
+    pendingActions -= 1
+  }
+}
+
 export async function openExternal(url: string) {
   if (isTauri()) {
     await openUrl(url)
@@ -78,9 +94,29 @@ export async function openExternal(url: string) {
   }
 }
 
-export async function getDashboardState(): Promise<DashboardState> {
+// Only snapshots received from the delta endpoint carry a revision. UI overlays,
+// preview data and one-shot reads cannot accidentally become a patch base.
+const dashboardRevisions = new WeakMap<DashboardState, string>()
+
+interface DashboardDelta {
+  revision: string
+  full: boolean
+  changes: Partial<DashboardState>
+}
+
+export async function getDashboardState(previous?: DashboardState | null): Promise<DashboardState> {
   if (!isTauri()) return previewState
-  return invoke<DashboardState>('get_dashboard_state')
+  if (previous === undefined) return invoke<DashboardState>('get_dashboard_state')
+  const revision = previous && dashboardRevisions.get(previous)
+  const delta = await tauriInvoke<DashboardDelta>('get_dashboard_delta', { revision: revision ?? null })
+  if (!delta.full && (!previous || !revision)) return getDashboardState()
+  const next = delta.full
+    ? delta.changes as DashboardState
+    : Object.keys(delta.changes).length === 0
+      ? previous!
+      : { ...previous!, ...delta.changes }
+  dashboardRevisions.set(next, delta.revision)
+  return next
 }
 
 export async function saveStudioSettings(patch: {
@@ -131,9 +167,16 @@ export async function checkUpstreamHealth(): Promise<UpstreamHealth> {
   return invoke<UpstreamHealth>('check_upstream_health')
 }
 
-export async function upsertLine(line: FixedLineConfig): Promise<StudioConfig> {
+export async function upsertLine(line: FixedLineConfig, expected?: FixedLineConfig): Promise<StudioConfig> {
   if (!isTauri()) {
     const idx = previewState.config.lines.findIndex((l) => l.id === line.id)
+    const current = previewState.config.lines[idx]
+    if (expected) {
+      const route = (l: FixedLineConfig) => JSON.stringify([
+        l.id, l.localPort, l.enabled, l.standby, l.chainMode, l.exit, l.jump, l.sshJump,
+      ])
+      if (!current || route(current) !== route(expected)) throw new Error('Line changed. Reopen the editor.')
+    }
     let localPort = line.standby ? 0 : line.localPort
     if (!line.standby && !localPort) {
       const used = new Set(
@@ -147,6 +190,10 @@ export async function upsertLine(line: FixedLineConfig): Promise<StudioConfig> {
     const next: FixedLineConfig = {
       ...line,
       id: line.id || `line_${Date.now().toString(36)}`,
+      manualPaused: current?.manualPaused ?? line.manualPaused,
+      protectionMode: current?.protectionMode ?? line.protectionMode,
+      lockedIp: current ? current.lockedIp : line.lockedIp,
+      lockedCountryCode: current ? current.lockedCountryCode : line.lockedCountryCode,
       localPort,
     }
     const lines = [...previewState.config.lines]
@@ -155,7 +202,7 @@ export async function upsertLine(line: FixedLineConfig): Promise<StudioConfig> {
     previewState = { ...previewState, config: { ...previewState.config, lines } }
     return previewState.config
   }
-  return invoke<StudioConfig>('upsert_line', { line })
+  return invoke<StudioConfig>('upsert_line', { line, expected })
 }
 
 export async function replaceLineExit(params: {
@@ -234,9 +281,9 @@ export async function batchImportLines(
         chainMode,
         exit: { protocol: 'socks5', host: '203.0.113.50', port: 1080 },
         lanShare: false,
-        protectionMode: rep?.ok && rep.dualSourceMatch && !rep.rotationDetected ? 'exactIpLock' : 'alertOnly',
-        lockedIp: rep?.exitIp ?? null,
-        lockedCountryCode: rep?.countryCode ?? null,
+        protectionMode: canInitializeBaseline(rep) ? 'exactIpLock' : 'alertOnly',
+        lockedIp: canInitializeBaseline(rep) ? rep?.exitIp ?? null : null,
+        lockedCountryCode: canInitializeBaseline(rep) ? rep?.countryCode ?? null : null,
         note: '',
       })
       if (rep) {
@@ -290,7 +337,7 @@ export async function probeLine(lineId: string): Promise<ProbeReport> {
       config: {
         ...previewState.config,
         lines: previewState.config.lines.map((l) =>
-          l.id === lineId && l.protectionMode === 'exactIpLock' && !l.lockedIp
+          l.id === lineId && l.protectionMode === 'exactIpLock' && !l.lockedIp && canInitializeBaseline(report)
             ? { ...l, lockedIp: report.exitIp ?? null, lockedCountryCode: report.countryCode ?? null }
             : l,
         ),
@@ -348,12 +395,16 @@ export async function batchSetLinesLock(
   protectionMode: ProtectionMode,
 ): Promise<[number, StudioConfig]> {
   if (!isTauri()) {
-    const lines = previewState.config.lines.map((l) => ({
-      ...l,
-      protectionMode,
-      lockedIp: l.lockedIp ?? previewState.probes[l.id]?.exitIp ?? null,
-      lockedCountryCode: l.lockedCountryCode ?? previewState.probes[l.id]?.countryCode ?? null,
-    }))
+    const lines = previewState.config.lines.map((l) => {
+      const report = previewState.probes[l.id]
+      const baseline = canInitializeBaseline(report) ? report : null
+      return {
+        ...l,
+        protectionMode,
+        lockedIp: l.lockedIp ?? baseline?.exitIp ?? null,
+        lockedCountryCode: l.lockedCountryCode ?? baseline?.countryCode ?? null,
+      }
+    })
     previewState = { ...previewState, config: { ...previewState.config, lines } }
     return [lines.length, previewState.config]
   }
@@ -371,6 +422,7 @@ export async function batchUpsertPacRules(params: {
   domains: string[]
   lineId: string
   note?: string | null
+  onlyMissing?: boolean
 }): Promise<[number, StudioConfig]> {
   if (!isTauri()) {
     const next = [...previewState.config.pacRules]
@@ -378,8 +430,9 @@ export async function batchUpsertPacRules(params: {
     for (const raw of params.domains) {
       const clean = normalizePreviewTarget(raw)
       if (!clean) continue
-      added += 1
       const idx = next.findIndex((r) => r.domain.toLowerCase() === clean)
+      if (idx >= 0 && params.onlyMissing) continue
+      added += 1
       if (idx >= 0) next[idx] = { ...next[idx], lineId: params.lineId, enabled: true, note: params.note ?? next[idx].note }
       else next.push({ id: `pac_${Date.now().toString(36)}_${added}`, domain: clean, lineId: params.lineId, enabled: true, note: params.note ?? '' })
     }
@@ -656,7 +709,7 @@ export async function previewTelemetryPayload(): Promise<L2TelemetryPayload> {
       schemaVersion: 2,
       deviceHash: '9f84c2a17e0d5b31a6c8e412',
       installCohortDate: '2026-12-25',
-      appVersion: '1.3.3',
+      appVersion: '1.3.4',
       buildChannel: 'official',
       os: 'windows',
       arch: 'x86_64',
@@ -935,7 +988,7 @@ export async function pollGatewayConnectionsSince(
         (!scoped || c.lineId === scoped),
     )
   }
-  return invoke<ConnectionRecord[]>('poll_gateway_connections_since', {
+  return tauriInvoke<ConnectionRecord[]>('poll_gateway_connections_since', {
     sinceMs,
     lineId: lineId ?? null,
   })
@@ -1769,7 +1822,7 @@ export async function generateDiagnosticReport(): Promise<string> {
     return JSON.stringify(
       {
         app: 'AnchorIP Studio',
-        version: '1.3.3',
+        version: '1.3.4',
         privacyNote: 'Redacted: zero passwords, tokens, webhook URLs, or full IPs included.',
         lines: previewState.config.lines.length,
         workspaces: previewState.config.workspaces.length,

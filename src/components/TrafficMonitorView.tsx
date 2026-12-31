@@ -322,6 +322,7 @@ function maskTextIps(text: string | null | undefined, masked: boolean): string {
 
 export function TrafficMonitorView({
   state,
+  trafficSample,
   sitePresets = SITE_ROUTING_PRESETS,
   bi,
   busy,
@@ -342,6 +343,7 @@ export function TrafficMonitorView({
   onCopyText,
 }: {
   state: DashboardState
+  trafficSample?: { elapsedMs: number }
   sitePresets?: SiteRoutingPreset[]
   bi: (zh: string, en: string) => string
   busy: string | null
@@ -398,11 +400,13 @@ export function TrafficMonitorView({
   useEffect(() => {
     const now = Date.now()
     const prev = prevRef.current
-    if (prev && now > prev.ts) {
-      if (now - prev.ts < 800 && totalUp === prev.up && totalDown === prev.down) {
+    if (prev && trafficSample?.elapsedMs === 0) {
+      setRates({ upBps: 0, downBps: 0 })
+    } else if (prev && now > prev.ts) {
+      if (!trafficSample && now - prev.ts < 800 && totalUp === prev.up && totalDown === prev.down) {
         return
       }
-      const dt = Math.max(0.5, (now - prev.ts) / 1000)
+      const dt = Math.max(0.5, (trafficSample?.elapsedMs ?? now - prev.ts) / 1000)
       const upBps = Math.max(0, Math.round((totalUp - prev.up) / dt))
       const downBps = Math.max(0, Math.round((totalDown - prev.down) / dt))
       if (upBps + downBps > 0 || activeConns > 0 || prev.lastRateSum > 0) {
@@ -414,7 +418,7 @@ export function TrafficMonitorView({
       return
     }
     prevRef.current = { ts: now, up: totalUp, down: totalDown, lastRateSum: 0 }
-  }, [snapshots, totalUp, totalDown, activeConns])
+  }, [snapshots, totalUp, totalDown, activeConns, trafficSample])
 
   // "Am I walking the right IP?" 4-in-1 route verifier + OS process bypass auditor
   const [verifyDomain, setVerifyDomain] = useState<string>('claude.ai')

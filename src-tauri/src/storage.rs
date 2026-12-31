@@ -1,11 +1,25 @@
 use crate::model::{FixedLineConfig, GuardEvent, ProbeReport, ProtectionMode, StudioConfig};
 use anchor_gateway::{ChainMode, ProxyEndpoint, ProxyProtocol};
-use anyhow::{Context, Result};
+#[cfg(not(test))]
+use anyhow::Context;
+use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use uuid::Uuid;
 
+#[cfg(test)]
+pub fn data_dir() -> Result<PathBuf> {
+    // Unit tests must never load, overwrite or migrate the installed application's profile.
+    thread_local! {
+        static ROOT: PathBuf = std::env::temp_dir().join(format!("anchorip-test-{}", Uuid::new_v4()));
+    }
+    let dir = ROOT.with(Clone::clone);
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+#[cfg(not(test))]
 pub fn data_dir() -> Result<PathBuf> {
     #[cfg(windows)]
     let base = std::env::var_os("APPDATA")
@@ -32,45 +46,41 @@ pub fn profiles_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn atomic_write_json<T: serde::Serialize>(path: &PathBuf, value: &T) -> Result<()> {
-    let tmp = path.with_extension("json.tmp");
+pub(crate) fn atomic_write_json<T: serde::Serialize>(path: &std::path::Path, value: &T) -> Result<()> {
+    // A failed replacement must leave the last good file in place, including on Windows.
+    let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
     let text = serde_json::to_string_pretty(value)?;
-    fs::write(&tmp, text)?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
+    let result = fs::write(&tmp, text).and_then(|_| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
     }
-    fs::rename(&tmp, path)?;
+    result?;
     Ok(())
 }
 
-pub fn load_config() -> StudioConfig {
-    let Ok(dir) = data_dir() else {
-        return StudioConfig::default();
+pub fn load_config() -> Result<StudioConfig> {
+    let path = data_dir()?.join("config.json");
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let cfg = StudioConfig::default();
+            atomic_write_json(&path, &crate::secrets::seal_config_for_disk(&cfg)?)?;
+            return Ok(cfg);
+        }
+        Err(err) => return Err(err.into()),
     };
-    let path = dir.join("config.json");
-    let Ok(raw) = fs::read_to_string(&path) else {
-        let cfg = StudioConfig::default();
-        let sealed = crate::secrets::seal_config_for_disk(&cfg);
-        let _ = atomic_write_json(&path, &sealed);
-        return cfg;
-    };
-    let parsed: StudioConfig = serde_json::from_str(&raw).unwrap_or_default();
-    let raw_token = parsed.api_token.clone();
-    let unsealed = crate::secrets::unseal_config_from_disk(parsed);
-    // Persist regenerated token if original token was missing or undecryptable
-    if raw_token.trim().is_empty()
-        || ((raw_token.starts_with("enc:dpapi:") || raw_token.starts_with("enc:local:"))
-            && crate::secrets::unseal_secret(&raw_token).is_empty())
-    {
-        let sealed = crate::secrets::seal_config_for_disk(&unsealed);
-        let _ = atomic_write_json(&path, &sealed);
+    let parsed: StudioConfig = serde_json::from_str(&raw)?;
+    let blank_token = parsed.api_token.trim().is_empty();
+    let unsealed = crate::secrets::unseal_config_from_disk(parsed)?;
+    if blank_token {
+        atomic_write_json(&path, &crate::secrets::seal_config_for_disk(&unsealed)?)?;
     }
-    unsealed
+    Ok(unsealed)
 }
 
 pub fn save_config(cfg: &StudioConfig) -> Result<()> {
     let path = data_dir()?.join("config.json");
-    let sealed = crate::secrets::seal_config_for_disk(cfg);
+    let sealed = crate::secrets::seal_config_for_disk(cfg)?;
     atomic_write_json(&path, &sealed)
 }
 
@@ -382,6 +392,78 @@ pub fn parse_single_proxy(raw: &str) -> Option<(ProxyEndpoint, Option<String>)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corrupt_or_unreadable_config_is_never_replaced_with_defaults() {
+        let dir = data_dir().unwrap();
+        let path = dir.join("config.json");
+        for raw in [r#"{"theme":"dark","localApiPort":70000}"#.as_bytes(), b"{", &[0xff]] {
+            fs::write(&path, raw).unwrap();
+            assert!(load_config().is_err());
+            assert_eq!(fs::read(&path).unwrap(), raw);
+        }
+        fs::remove_file(&path).unwrap();
+        let mut fresh = load_config().unwrap();
+        fresh.telemetry_enabled = false;
+        save_config(&fresh).unwrap();
+        assert!(!load_config().unwrap().telemetry_enabled);
+    }
+
+    #[test]
+    fn unreadable_credentials_abort_loading_before_any_token_repair() {
+        let path = data_dir().unwrap().join("config.json");
+        for raw in [
+            r#"{"apiToken":"enc:dpapi:AA=="}"#,
+            r#"{"apiToken":"enc:local:AA=="}"#,
+            r#"{"apiToken":"","smartRouter":{"lanPassword":"enc:dpapi:AA=="}}"#,
+            r#"{"apiToken":"legacy","ipqsApiKey":"enc:local:AA=="}"#,
+        ] {
+            fs::write(&path, raw).unwrap();
+            let err = load_config().expect_err("unreadable credential must fail the entire load");
+            assert!(err.to_string().contains("无法解密配置凭据"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        }
+    }
+
+    #[test]
+    fn missing_token_field_is_repaired_once_for_older_profiles() {
+        let path = data_dir().unwrap().join("config.json");
+        fs::write(&path, r#"{"roiBaselineAt":"2025-01-01T00:00:00Z"}"#).unwrap();
+        let first = load_config().unwrap();
+        assert!(!first.api_token.is_empty());
+        assert!(first.api_token == load_config().unwrap().api_token);
+        assert!(!fs::read_to_string(path).unwrap().contains(&first.api_token));
+    }
+
+    #[test]
+    fn blank_token_repair_preserves_legacy_credentials_and_persists_once() {
+        let path = data_dir().unwrap().join("config.json");
+        fs::write(&path, r#"{"apiToken":"","ipqsApiKey":"legacy"}"#).unwrap();
+        let cfg = load_config().unwrap();
+        assert!(!cfg.api_token.is_empty());
+        assert_eq!(cfg.ipqs_api_key.as_deref(), Some("legacy"));
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("legacy") && !saved.contains(&cfg.api_token));
+        let reloaded = load_config().unwrap();
+        assert!(reloaded.api_token == cfg.api_token);
+        assert!(reloaded.ipqs_api_key == cfg.ipqs_api_key);
+        assert!(fs::read_to_string(&path).unwrap() == saved);
+    }
+
+    #[test]
+    fn literal_credential_prefixes_still_roundtrip_as_user_input() {
+        let cfg = StudioConfig {
+            ipqs_api_key: Some("enc:local:literal".to_owned()),
+            proxycheck_api_key: Some("enc:dpapi:literal".to_owned()),
+            ..StudioConfig::default()
+        };
+        save_config(&cfg).unwrap();
+        let raw = fs::read_to_string(data_dir().unwrap().join("config.json")).unwrap();
+        assert!(!raw.contains("literal"));
+        let restored = load_config().unwrap();
+        assert!(restored.ipqs_api_key == cfg.ipqs_api_key);
+        assert!(restored.proxycheck_api_key == cfg.proxycheck_api_key);
+    }
 
     #[test]
     fn parses_passwords_with_hash_at_colon_and_percent_encoding() {

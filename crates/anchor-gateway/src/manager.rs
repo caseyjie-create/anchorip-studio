@@ -269,6 +269,16 @@ pub(crate) struct RunningLine {
     task: JoinHandle<()>,
 }
 
+impl RunningLine {
+    fn stop(&self) {
+        self.runtime.listening.store(false, Ordering::Relaxed);
+        self.runtime.gate.store(LineGateState::Stopped.as_u8(), Ordering::Release);
+        self.runtime.tunnel_cancel.read().cancel();
+        self.listener_cancel.cancel();
+        self.task.abort();
+    }
+}
+
 pub struct GatewayManager {
     sync_lock: tokio::sync::Mutex<()>,
     upstream: Arc<RwLock<UpstreamConfig>>,
@@ -320,7 +330,17 @@ impl GatewayManager {
         &self,
         policy: crate::smart_router::SmartRouterPolicy,
     ) -> Result<()> {
-        *self.smart_router_policy.write() = policy;
+        {
+            let mut current = self.smart_router_policy.write();
+            if current.fallback_mode != policy.fallback_mode
+                && policy.fallback_mode == crate::smart_router::SmartFallbackMode::FailClosedBlock
+            {
+                // Revoke the old generation before publishing strict mode, even if a second
+                // settings change arrives while listener reconciliation is waiting.
+                self.smart_router.rotate_fallback_cancel();
+            }
+            *current = policy;
+        }
         crate::smart_router::spawn_or_reconcile_smart_router(
             Arc::clone(&self.smart_router),
             Arc::clone(&self.smart_router_policy),
@@ -472,6 +492,9 @@ impl GatewayManager {
                     Some(next) if guard.get(&id).is_some_and(|r| r.spec == *next) => {}
                     _ => {
                         if let Some(removed) = guard.remove(&id) {
+                            // Revoke every removed listener before the first await. Dropping
+                            // a pending reconciliation would otherwise detach the remaining tasks.
+                            removed.stop();
                             to_stop.push(removed);
                         }
                     }
@@ -486,11 +509,6 @@ impl GatewayManager {
         }
 
         for old in to_stop {
-            old.runtime.listening.store(false, Ordering::Relaxed);
-            old.runtime.gate.store(LineGateState::Stopped.as_u8(), Ordering::Release);
-            old.runtime.tunnel_cancel.read().cancel();
-            old.listener_cancel.cancel();
-            old.task.abort();
             let _ = tokio::time::timeout(std::time::Duration::from_millis(500), old.task).await;
             self.cleanup_stopped_line_tunnels(&old.spec.id);
         }
@@ -745,6 +763,18 @@ impl GatewayManager {
         }
     }
 
+    /// Check the bound route independently of its gate, including while verifying a replacement.
+    pub fn listener_matches(&self, expected: &LineSpec) -> bool {
+        expected.enabled && self.lines.read().get(&expected.id).is_some_and(|running| {
+            running.runtime.listening.load(Ordering::Acquire)
+                && !running.task.is_finished()
+                && running.spec.local_port == expected.local_port
+                && running.spec.exit == expected.exit
+                && running.spec.chain_mode == expected.chain_mode
+                && running.spec.jump == expected.jump
+        })
+    }
+
     pub fn gate_state_of(&self, line_id: &str) -> Option<LineGateState> {
         {
             let lines = self.lines.read();
@@ -882,14 +912,7 @@ impl GatewayManager {
         {
             let mut guard = self.lines.write();
             for (id, running) in guard.drain() {
-                running.runtime.listening.store(false, Ordering::Relaxed);
-                running
-                    .runtime
-                    .gate
-                    .store(LineGateState::Stopped.as_u8(), Ordering::Release);
-                running.runtime.tunnel_cancel.read().cancel();
-                running.listener_cancel.cancel();
-                running.task.abort();
+                running.stop();
                 stopped_ids.push(id);
             }
         }
@@ -911,15 +934,9 @@ mod tests {
     use super::*;
     use crate::types::{ChainMode, ProxyEndpoint, ProxyProtocol};
 
-    #[tokio::test]
-    async fn transition_manual_pause_unlatches_manual_without_weakening_lock() {
-        let mgr = GatewayManager::new();
-        let port = {
-            let l = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-            l.local_addr().unwrap().port()
-        };
-        let spec = LineSpec {
-            id: "line-gate-test".to_owned(),
+    fn test_line(id: &str, port: u16) -> LineSpec {
+        LineSpec {
+            id: id.to_owned(),
             name: "Gate Test".to_owned(),
             local_port: port,
             enabled: true,
@@ -927,7 +944,7 @@ mod tests {
             jump: None,
             exit: ProxyEndpoint {
                 protocol: ProxyProtocol::Socks5,
-                host: "203.0.113.10".to_owned(),
+                host: "127.0.0.1".to_owned(),
                 port: 1080,
                 username: None,
                 password: None,
@@ -935,7 +952,76 @@ mod tests {
             lan_share: false,
             lan_username: None,
             lan_password: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn listener_matches_checks_bound_route_through_a_paused_replacement() {
+        let manager = GatewayManager::new();
+        let port = TcpListener::bind(("127.0.0.1", 0)).await.unwrap().local_addr().unwrap().port();
+        let original = test_line("route", port);
+        assert!(!manager.listener_matches(&original));
+        manager.sync_lines(vec![original.clone()]).await.unwrap();
+        manager.pause_line("route", LineGateState::PausedManual, "paused".into());
+        let mut next = original.clone();
+        next.name = "renamed".into();
+        assert!(manager.listener_matches(&next));
+        next.local_port = 0;
+        assert!(!manager.listener_matches(&next));
+        next.local_port = port;
+        next.chain_mode = ChainMode::UpstreamChain;
+        assert!(!manager.listener_matches(&next));
+        next.chain_mode = original.chain_mode;
+        next.jump = Some(original.exit.clone());
+        assert!(!manager.listener_matches(&next));
+        next.jump = None;
+        next.exit.port += 1;
+        assert!(!manager.listener_matches(&next));
+        manager.sync_lines(vec![next.clone()]).await.unwrap();
+        assert!(!manager.listener_matches(&original));
+        assert!(manager.listener_matches(&next));
+        assert_eq!(manager.gate_state_of("route"), Some(LineGateState::PausedManual));
+        manager.shutdown_all();
+        assert!(!manager.listener_matches(&next));
+    }
+
+    #[tokio::test]
+    async fn cancelling_rebind_cannot_leave_removed_listeners_forwarding() {
+        let manager = GatewayManager::new();
+        let first = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let second = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let lines = vec![
+            test_line("first", first.local_addr().unwrap().port()),
+            test_line("second", second.local_addr().unwrap().port()),
+        ];
+        drop((first, second));
+        manager.sync_lines(lines.clone()).await.unwrap();
+        let old: Vec<_> = manager.lines.read().values().map(|r| Arc::clone(&r.runtime)).collect();
+        // Drop the reconciliation at its first await, before the old listeners can run.
+        tokio::select! {
+            biased;
+            res = manager.sync_lines(Vec::new()) => res.unwrap(),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(manager.snapshots().is_empty());
+        for runtime in old {
+            assert_eq!(runtime.gate_state(), LineGateState::Stopped);
+            assert!(runtime.tunnel_cancel.read().is_cancelled());
+        }
+        tokio::task::yield_now().await;
+        manager.pause_line("second", LineGateState::PausedByLock, "drift".into());
+        manager.sync_lines(lines).await.unwrap();
+        assert_eq!(manager.gate_state_of("second"), Some(LineGateState::PausedByLock));
+    }
+
+    #[tokio::test]
+    async fn transition_manual_pause_unlatches_manual_without_weakening_lock() {
+        let mgr = GatewayManager::new();
+        let port = {
+            let l = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            l.local_addr().unwrap().port()
         };
+        let spec = test_line("line-gate-test", port);
         mgr.sync_lines(vec![spec]).await.unwrap();
 
         // 1. PausedManual -> Verifying succeeds

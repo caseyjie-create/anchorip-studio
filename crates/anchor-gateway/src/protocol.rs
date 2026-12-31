@@ -10,14 +10,37 @@ use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub(crate) const INBOUND_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+// A dial can finish concurrently with a pause or lease release. These writes precede
+// tunnel registration, so the relay's cancellation and idle watchdogs cannot cover them.
+pub(crate) async fn write_before_relay(
+    stream: &mut (impl AsyncWrite + Unpin),
+    bytes: &[u8],
+    gate: &CancellationToken,
+    extra: Option<&CancellationToken>,
+) -> Result<()> {
+    let revoked = async {
+        match extra {
+            Some(token) => token.cancelled().await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = gate.cancelled() => bail!("line paused before relay"),
+        _ = revoked => bail!("request cancelled before relay"),
+        result = timeout(INBOUND_HANDSHAKE_TIMEOUT, stream.write_all(bytes)) => result??,
+    }
+    Ok(())
+}
 
 pub async fn handle_inbound_client(
     client: TcpStream,
@@ -395,6 +418,7 @@ async fn handle_socks5(
     let started_at = Utc::now();
 
     let dial_res = tokio::select! {
+        biased;
         _ = tunnel_cancel.cancelled() => {
             let _ = client.write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
             return Ok(());
@@ -436,9 +460,9 @@ async fn handle_socks5(
     *runtime.last_error.write() = None;
     *runtime.active_upstream.write() = outcome.via_upstream.clone();
 
-    client
-        .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-        .await?;
+    write_before_relay(
+        &mut client, &[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0], &tunnel_cancel, None,
+    ).await?;
 
     relay_and_track(
         client,
@@ -567,6 +591,7 @@ async fn handle_http(
     let started_at = Utc::now();
 
     let dial_res = tokio::select! {
+        biased;
         _ = tunnel_cancel.cancelled() => {
             let _ = client
                 .write_all(b"HTTP/1.1 503 Service Unavailable\r\nX-AnchorIP-Block: lock-paused\r\nContent-Length: 0\r\n\r\n")
@@ -612,12 +637,12 @@ async fn handle_http(
 
     let mut initial_up = 0u64;
     if is_connect {
-        client
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await?;
+        write_before_relay(
+            &mut client, b"HTTP/1.1 200 Connection Established\r\n\r\n", &tunnel_cancel, None,
+        ).await?;
     } else if let Some(req_bytes) = rewritten_req {
         initial_up = req_bytes.len() as u64;
-        outcome.stream.write_all(req_bytes.as_bytes()).await?;
+        write_before_relay(&mut outcome.stream, req_bytes.as_bytes(), &tunnel_cancel, None).await?;
     }
 
     relay_and_track_with_options(
@@ -761,45 +786,26 @@ pub(crate) async fn relay_and_track_with_options(
     let hc_down = half_closed.clone();
     let act_down = Arc::clone(&last_activity);
 
+    // A ready socket can serve multiple chunks in one poll before the outer select runs again.
+    let cancelled = || {
+        tunnel_cancel.is_cancelled()
+            || conn_cancel.is_cancelled()
+            || peer_abort.is_cancelled()
+            || extra_cancel.as_ref().is_some_and(CancellationToken::is_cancelled)
+    };
     let c2u = async move {
         let mut buf = [0u8; 16 * 1024];
         loop {
-            let wait = if hc_up.is_cancelled() {
-                HALF_CLOSE_DRAIN_TIMEOUT
-            } else {
-                IDLE_POLL_INTERVAL
-            };
-            let n = tokio::select! {
-                _ = pa_up.cancelled() => break,
-                res = timeout(wait, cr.read(&mut buf)) => match res {
-                    Ok(Ok(n)) => n,
-                    Ok(Err(_)) => {
-                        hc_up.cancel();
-                        let _ = uw.shutdown().await;
-                        break;
-                    }
-                    Err(_) => {
-                        if hc_up.is_cancelled()
-                            || started
-                                .elapsed()
-                                .as_secs()
-                                .saturating_sub(act_up.load(Ordering::Relaxed))
-                                >= BIDIRECTIONAL_IDLE_TIMEOUT_SECS
-                        {
-                            pa_up.cancel();
-                            let _ = uw.shutdown().await;
-                            break;
-                        }
-                        continue;
-                    }
-                },
-            };
+            let n = cr.read(&mut buf).await.unwrap_or(0);
             if n == 0 {
                 hc_up.cancel();
                 let _ = uw.shutdown().await;
                 break;
             }
-            act_up.store(started.elapsed().as_secs(), Ordering::Relaxed);
+            if cancelled() {
+                break;
+            }
+            act_up.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
             if uw.write_all(&buf[..n]).await.is_err() {
                 pa_up.cancel();
                 let _ = uw.shutdown().await;
@@ -821,42 +827,16 @@ pub(crate) async fn relay_and_track_with_options(
     let u2c = async move {
         let mut buf = [0u8; 16 * 1024];
         loop {
-            let wait = if hc_down.is_cancelled() {
-                HALF_CLOSE_DRAIN_TIMEOUT
-            } else {
-                IDLE_POLL_INTERVAL
-            };
-            let n = tokio::select! {
-                _ = pa_down.cancelled() => break,
-                res = timeout(wait, ur.read(&mut buf)) => match res {
-                    Ok(Ok(n)) => n,
-                    Ok(Err(_)) => {
-                        hc_down.cancel();
-                        let _ = cw.shutdown().await;
-                        break;
-                    }
-                    Err(_) => {
-                        if hc_down.is_cancelled()
-                            || started
-                                .elapsed()
-                                .as_secs()
-                                .saturating_sub(act_down.load(Ordering::Relaxed))
-                                >= BIDIRECTIONAL_IDLE_TIMEOUT_SECS
-                        {
-                            pa_down.cancel();
-                            let _ = cw.shutdown().await;
-                            break;
-                        }
-                        continue;
-                    }
-                },
-            };
+            let n = ur.read(&mut buf).await.unwrap_or(0);
             if n == 0 {
                 hc_down.cancel();
                 let _ = cw.shutdown().await;
                 break;
             }
-            act_down.store(started.elapsed().as_secs(), Ordering::Relaxed);
+            if cancelled() {
+                break;
+            }
+            act_down.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
             if cw.write_all(&buf[..n]).await.is_err() {
                 pa_down.cancel();
                 let _ = cw.shutdown().await;
@@ -881,8 +861,8 @@ pub(crate) async fn relay_and_track_with_options(
         ManualClosed,
     }
 
-    let extra_cancel_fut = async move {
-        if let Some(tok) = extra_cancel {
+    let extra_cancel_fut = async {
+        if let Some(tok) = &extra_cancel {
             tok.cancelled().await;
         } else {
             std::future::pending::<()>().await;
@@ -890,9 +870,12 @@ pub(crate) async fn relay_and_track_with_options(
     };
 
     let exit_kind = tokio::select! {
+        biased;
         _ = tunnel_cancel.cancelled() => TunnelExit::GateKilled,
         _ = conn_cancel.cancelled() => TunnelExit::ManualClosed,
         _ = extra_cancel_fut => TunnelExit::ManualClosed,
+        _ = peer_abort.cancelled() => TunnelExit::Natural,
+        _ = relay_deadline(&half_closed, started, &last_activity) => TunnelExit::Natural,
         _ = async {
             let _ = tokio::join!(c2u, u2c);
         } => TunnelExit::Natural,
@@ -924,8 +907,28 @@ pub(crate) async fn relay_and_track_with_options(
 }
 
 const HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
-const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(300);
 const BIDIRECTIONAL_IDLE_TIMEOUT_SECS: u64 = 1800;
+
+// Keep deadlines outside both pumps: either direction may already be blocked on a write.
+async fn relay_deadline(half_closed: &CancellationToken, started: Instant, last_activity: &AtomicU64) {
+    let idle = Duration::from_secs(BIDIRECTIONAL_IDLE_TIMEOUT_SECS);
+    loop {
+        let last = started + Duration::from_millis(last_activity.load(Ordering::Relaxed));
+        tokio::select! {
+            biased;
+            _ = half_closed.cancelled() => {
+                tokio::time::sleep(HALF_CLOSE_DRAIN_TIMEOUT).await;
+                return;
+            }
+            _ = tokio::time::sleep_until(last + idle) => {
+                let latest = Duration::from_millis(last_activity.load(Ordering::Relaxed));
+                if started.elapsed().saturating_sub(latest) >= idle {
+                    return;
+                }
+            }
+        }
+    }
+}
 
 /// Relays two arbitrary async streams with write-error peer abort, bounded half-close drain (60s),
 /// and bidirectional idle timeout (30 min) so dead/half-closed tunnels never leak sockets or SSH channels.
@@ -942,47 +945,22 @@ where
     let last_activity = Arc::new(AtomicU64::new(0));
 
     let pa1 = peer_abort.clone();
+    let tunnel_gate = &cancel;
     let hc1 = half_closed.clone();
     let act1 = Arc::clone(&last_activity);
     let a2b = async move {
         let mut buf = [0u8; 16 * 1024];
         loop {
-            let wait = if hc1.is_cancelled() {
-                HALF_CLOSE_DRAIN_TIMEOUT
-            } else {
-                IDLE_POLL_INTERVAL
-            };
-            let n = tokio::select! {
-                _ = pa1.cancelled() => break,
-                res = timeout(wait, ar.read(&mut buf)) => match res {
-                    Ok(Ok(n)) => n,
-                    Ok(Err(_)) => {
-                        hc1.cancel();
-                        let _ = bw.shutdown().await;
-                        break;
-                    }
-                    Err(_) => {
-                        if hc1.is_cancelled()
-                            || started
-                                .elapsed()
-                                .as_secs()
-                                .saturating_sub(act1.load(Ordering::Relaxed))
-                                >= BIDIRECTIONAL_IDLE_TIMEOUT_SECS
-                        {
-                            pa1.cancel();
-                            let _ = bw.shutdown().await;
-                            break;
-                        }
-                        continue;
-                    }
-                },
-            };
+            let n = ar.read(&mut buf).await.unwrap_or(0);
             if n == 0 {
                 hc1.cancel();
                 let _ = bw.shutdown().await;
                 break;
             }
-            act1.store(started.elapsed().as_secs(), Ordering::Relaxed);
+            if tunnel_gate.is_cancelled() || pa1.is_cancelled() {
+                break;
+            }
+            act1.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
             if bw.write_all(&buf[..n]).await.is_err() {
                 pa1.cancel();
                 let _ = bw.shutdown().await;
@@ -997,42 +975,16 @@ where
     let b2a = async move {
         let mut buf = [0u8; 16 * 1024];
         loop {
-            let wait = if hc2.is_cancelled() {
-                HALF_CLOSE_DRAIN_TIMEOUT
-            } else {
-                IDLE_POLL_INTERVAL
-            };
-            let n = tokio::select! {
-                _ = pa2.cancelled() => break,
-                res = timeout(wait, br.read(&mut buf)) => match res {
-                    Ok(Ok(n)) => n,
-                    Ok(Err(_)) => {
-                        hc2.cancel();
-                        let _ = aw.shutdown().await;
-                        break;
-                    }
-                    Err(_) => {
-                        if hc2.is_cancelled()
-                            || started
-                                .elapsed()
-                                .as_secs()
-                                .saturating_sub(act2.load(Ordering::Relaxed))
-                                >= BIDIRECTIONAL_IDLE_TIMEOUT_SECS
-                        {
-                            pa2.cancel();
-                            let _ = aw.shutdown().await;
-                            break;
-                        }
-                        continue;
-                    }
-                },
-            };
+            let n = br.read(&mut buf).await.unwrap_or(0);
             if n == 0 {
                 hc2.cancel();
                 let _ = aw.shutdown().await;
                 break;
             }
-            act2.store(started.elapsed().as_secs(), Ordering::Relaxed);
+            if tunnel_gate.is_cancelled() || pa2.is_cancelled() {
+                break;
+            }
+            act2.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
             if aw.write_all(&buf[..n]).await.is_err() {
                 pa2.cancel();
                 let _ = aw.shutdown().await;
@@ -1042,7 +994,10 @@ where
     };
 
     tokio::select! {
+        biased;
         _ = cancel.cancelled() => {}
+        _ = peer_abort.cancelled() => {}
+        _ = relay_deadline(&half_closed, started, &last_activity) => {}
         _ = async {
             let _ = tokio::join!(a2b, b2a);
         } => {}
@@ -1150,6 +1105,73 @@ pub(crate) fn parse_http_url(target: &str) -> Result<(String, u16, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn pause_or_lease_release_cancels_initial_writes_before_registration() {
+        let (mut writer, mut peer) = tokio::io::duplex(1);
+        let gate = CancellationToken::new();
+        let lease = CancellationToken::new();
+        let blocked = write_before_relay(&mut writer, b"xy", &gate, Some(&lease));
+        let revoke = async {
+            tokio::task::yield_now().await;
+            lease.cancel();
+        };
+        let started = Instant::now();
+        assert!(tokio::join!(blocked, revoke).0.is_err());
+        assert!(started.elapsed() < INBOUND_HANDSHAKE_TIMEOUT);
+        assert_eq!(peer.read_u8().await.unwrap(), b'x');
+        gate.cancel();
+        assert!(write_before_relay(&mut writer, b"z", &gate, None).await.is_err());
+        drop(writer);
+        assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn traffic_in_either_direction_renews_the_shared_idle_deadline() {
+        let (mut client, inbound) = tokio::io::duplex(1);
+        let (outbound, mut server) = tokio::io::duplex(1);
+        let relay = tokio::spawn(relay_streams_bounded(inbound, outbound, CancellationToken::new()));
+        let almost_idle = Duration::from_secs(BIDIRECTIONAL_IDLE_TIMEOUT_SECS - 1);
+        client.write_all(b"a").await.unwrap();
+        assert_eq!(server.read_u8().await.unwrap(), b'a');
+        tokio::time::advance(almost_idle).await;
+        server.write_all(b"b").await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), b'b');
+        tokio::time::advance(almost_idle).await;
+        client.write_all(b"c").await.unwrap();
+        assert_eq!(server.read_u8().await.unwrap(), b'c');
+        let started = Instant::now();
+        relay.await.unwrap();
+        assert_eq!(started.elapsed().as_secs(), BIDIRECTIONAL_IDLE_TIMEOUT_SECS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_timeout_reclaims_a_relay_when_both_writers_are_blocked() {
+        let (mut client, inbound) = tokio::io::duplex(1);
+        let (outbound, mut server) = tokio::io::duplex(1);
+        let relay = tokio::spawn(relay_streams_bounded(inbound, outbound, CancellationToken::new()));
+        // Neither peer reads. Fill both write buffers, then stall both pumps on their next writes.
+        client.write_all(b"ab").await.unwrap();
+        server.write_all(b"cd").await.unwrap();
+        tokio::task::yield_now().await;
+        timeout(Duration::from_secs(BIDIRECTIONAL_IDLE_TIMEOUT_SECS + 1), relay)
+            .await.expect("blocked writes should not prevent idle expiry").unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn half_close_starts_drain_while_peer_read_is_already_pending() {
+        let (mut client, inbound) = tokio::io::duplex(64);
+        let (outbound, mut server) = tokio::io::duplex(64);
+        let relay = tokio::spawn(relay_streams_bounded(inbound, outbound, CancellationToken::new()));
+        client.write_all(b"x").await.unwrap();
+        assert_eq!(server.read_u8().await.unwrap(), b'x');
+        tokio::time::advance(Duration::from_secs(3)).await;
+        client.shutdown().await.unwrap();
+        assert_eq!(server.read(&mut [0; 1]).await.unwrap(), 0);
+        let started = tokio::time::Instant::now();
+        relay.await.unwrap();
+        assert_eq!(started.elapsed(), HALF_CLOSE_DRAIN_TIMEOUT);
+    }
 
     #[test]
     fn parse_host_port_rejects_userinfo_query_slashes_and_empty_hosts() {

@@ -44,6 +44,8 @@ jobs:
       - run: node --test scripts/audit-routing-presets.test.mjs
       - run: node --test scripts/generate-homebrew-cask.test.mjs
       - run: node --test scripts/pac-builder.test.mjs
+      - run: node --test scripts/ui-regressions.test.mjs
+      - run: node --test scripts/dashboard-delta.test.mjs scripts/recorder-session.test.mjs scripts/tray-idle.test.mjs
       - run: node --test scripts/extract-release-notes.test.mjs
       - run: node scripts/pack-chrome-store.mjs
       - run: node scripts/pack-firefox-amo.mjs

@@ -8,15 +8,17 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { pollGatewayConnectionsSince } from '../api'
 import { maskIpDisplay } from '../data/geo-places'
 import type { ConnectionRecord, FixedLineConfig, StudioConfig } from '../types'
 import {
   type RecordedDomainCategory,
   sanitizeShareableRecordedDomain,
-  summarizeRecordedMap,
 } from '../utils/rule-recorder'
+import { RecorderSession, RECORDING_GROUP_LIMIT } from '../utils/recorder-session'
+
+const PAGE_SIZE = 100
 
 function formatBytesShort(n: number): string {
   if (n < 1024) return `${n} B`
@@ -67,45 +69,37 @@ export function RuleRecorderModal({
   const [ruleNote, setRuleNote] = useState('')
   const [saving, setSaving] = useState(false)
 
-  interface ScopedBucketEntry {
-    lineId: string
-    process: string
-    host: string
-    hits: number
-    bytes: number
-  }
   const [bucketVersion, setBucketVersion] = useState(0)
   const [selected, setSelected] = useState<Record<string, boolean>>({})
   const [widenParent, setWidenParent] = useState<Record<string, boolean>>({})
-  const bucketsRef = useRef<Map<string, ScopedBucketEntry>>(new Map())
-  const seenConnBytesRef = useRef<Map<string, number>>(new Map())
-  const ingestedConnIdsRef = useRef<Set<string>>(new Set())
-  const startedAtMsRef = useRef<number>(Date.now())
-  const wasOpenRef = useRef<boolean>(false)
+  const [page, setPage] = useState(0)
+  const [pollError, setPollError] = useState(false)
+  const [importing, setImporting] = useState(false)
+  const sessionRef = useRef<RecorderSession | null>(null)
 
-  // Reset recorder session ONLY when modal transitions closed -> open (never on 3s state poll)
-  useEffect(() => {
-    if (!open) {
-      wasOpenRef.current = false
-      return
-    }
-    if (wasOpenRef.current) {
-      if (!targetLineId && activeLines[0]?.id) {
-        setTargetLineId(activeLines[0].id)
-      }
-      return
-    }
-    wasOpenRef.current = true
-    startedAtMsRef.current = Date.now()
-    bucketsRef.current = new Map()
-    seenConnBytesRef.current = new Map()
-    ingestedConnIdsRef.current = new Set()
-    setRecording(true)
-    setElapsedSec(0)
-    setScopeLineId('all')
-    setBucketVersion(0)
+  const replaceSession = useCallback((next: RecorderSession | null, resume = true) => {
+    sessionRef.current = next
+    setBucketVersion((v) => v + 1)
     setSelected({})
     setWidenParent({})
+    setPage(0)
+    setPollError(false)
+    setImporting(false)
+    setElapsedSec(0)
+    setRecording(resume)
+  }, [])
+
+  useEffect(() => {
+    if (!open) {
+      if (sessionRef.current) replaceSession(null)
+      return
+    }
+    if (sessionRef.current) {
+      if (!targetLineId && activeLines[0]?.id) setTargetLineId(activeLines[0].id)
+      return
+    }
+    replaceSession(new RecorderSession(Date.now()))
+    setScopeLineId('all')
     setAlsoAddWhitelist(false)
     setProcessFilter('all')
     const picked =
@@ -113,166 +107,65 @@ export function RuleRecorderModal({
       activeLines[0]?.id ??
       ''
     setTargetLineId(picked)
-  }, [open, defaultLineId, activeLines, targetLineId])
+  }, [open, defaultLineId, activeLines, targetLineId, replaceSession])
 
-  // Pure ref-first ingestion outside React state updaters so <StrictMode> double-invocation
-  // and React 19 deferred batching never drop domains or skip auto-selection.
-  const ingestConnections = (batch: ConnectionRecord[], includePreExistingIdle = false) => {
-    let changed = false
-    const newlyDiscovered = new Set<string>()
-
-    for (const c of batch) {
-      if (
-        !c.targetHost ||
-        c.targetHost.startsWith('(') ||
-        c.inboundProtocol === 'blocked' ||
-        c.inboundProtocol === 'guard-blocked'
-      ) {
-        continue
-      }
-      const proc = (c.clientProcess || 'local').trim() || 'local'
-      const host = c.targetHost.trim().toLowerCase().replace(/\.+$/, '')
-      const curTotal = c.bytesDown + c.bytesUp
-      const prevBytes = seenConnBytesRef.current.get(c.id)
-      const wasIngested = ingestedConnIdsRef.current.has(c.id)
-      const startedMs = new Date(c.startedAt).getTime()
-      const startedBeforeSession =
-        !includePreExistingIdle &&
-        Number.isFinite(startedMs) &&
-        startedMs < startedAtMsRef.current - 1500
-
-      if (prevBytes === undefined && startedBeforeSession) {
-        // Baseline pre-existing persistent socket; record later if new bytes flow or user clicks "Import Recent"
-        seenConnBytesRef.current.set(c.id, curTotal)
-        continue
-      }
-
-      const isFirstIngest = !wasIngested
-      const byteDelta =
-        prevBytes === undefined
-          ? curTotal
-          : isFirstIngest && includePreExistingIdle
-            ? Math.max(curTotal, curTotal - prevBytes)
-            : Math.max(0, curTotal - prevBytes)
-
-      if (!isFirstIngest && byteDelta === 0) continue
-
-      seenConnBytesRef.current.set(c.id, curTotal)
-      ingestedConnIdsRef.current.add(c.id)
-
-      const key = `${c.lineId}\0${proc.toLowerCase()}\0${host}`
-      const existing = bucketsRef.current.get(key)
-      if (existing) {
-        existing.hits += isFirstIngest ? 1 : 0
-        existing.bytes += byteDelta
-      } else {
-        let hostExistedBefore = false
-        for (const entry of bucketsRef.current.values()) {
-          if (entry.host === host) {
-            hostExistedBefore = true
-            break
-          }
-        }
-        if (!hostExistedBefore) {
-          newlyDiscovered.add(host)
-        }
-        bucketsRef.current.set(key, {
-          lineId: c.lineId,
-          process: proc,
-          host,
-          hits: 1,
-          bytes: byteDelta,
+  const refresh = useCallback(async (importRecent: boolean, cancelled: () => boolean = () => false) => {
+    const session = sessionRef.current
+    if (!session) return
+    const current = () => sessionRef.current === session && !cancelled()
+    if (importRecent) setImporting(true)
+    try {
+      const result = await session.poll(pollGatewayConnectionsSince, current, importRecent)
+      if (!current() || !result) return
+      setPollError(false)
+      if (!result.changed) return
+      setBucketVersion((v) => v + 1)
+      if (session.full) setRecording(false)
+      if (result.discovered.length) {
+        setSelected((old) => {
+          const copy = { ...old }
+          for (const item of result.discovered) copy[item.domain] ??= item.recommended
+          return copy
         })
       }
-      changed = true
+    } catch {
+      if (current()) setPollError(true)
+    } finally {
+      if (importRecent && current()) setImporting(false)
     }
+  }, [])
 
-    if (changed) {
-      setBucketVersion((v) => v + 1)
-    }
-    if (newlyDiscovered.size > 0) {
-      const autoChecks = summarizeRecordedMap(
-        new Map(
-          Array.from(newlyDiscovered).map((h) => [
-            h,
-            { hits: 1, bytes: 0, processes: new Set<string>() },
-          ]),
-        ),
-      )
-      setSelected((old) => {
-        const copy = { ...old }
-        for (const item of autoChecks) {
-          if (copy[item.domain] === undefined) {
-            copy[item.domain] = item.recommended
-          }
-        }
-        return copy
-      })
-    }
-    return changed
-  }
-
-  // Poll live gateway buffer every 1 second while recording
   useEffect(() => {
     if (!open || !recording) return
     let cancelled = false
-    const tick = async () => {
-      setElapsedSec(Math.max(0, Math.floor((Date.now() - startedAtMsRef.current) / 1000)))
-      try {
-        const fresh = await pollGatewayConnectionsSince(startedAtMsRef.current - 1500, null)
-        if (!cancelled) {
-          ingestConnections(fresh, false)
-        }
-      } catch {
-        // Ignore transient poll error
-      }
+    const tick = () => {
+      const session = sessionRef.current
+      if (!session) return
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - session.startedAtMs) / 1000)))
+      void refresh(false, () => cancelled)
     }
-    void tick()
-    const timer = window.setInterval(() => {
-      void tick()
-    }, 1000)
+    tick()
+    const timer = window.setInterval(tick, 1000)
     return () => {
       cancelled = true
       window.clearInterval(timer)
     }
-  }, [open, recording])
+  }, [open, recording, refresh])
 
   const observedProcesses = useMemo(() => {
     void bucketVersion
-    const set = new Set<string>()
+    if (!open) return []
+    const set = new Set(sessionRef.current?.processes)
     for (const c of initialConnections) {
       if (c.clientProcess) set.add(c.clientProcess)
     }
-    for (const entry of bucketsRef.current.values()) {
-      set.add(entry.process)
-    }
     return Array.from(set).sort()
-  }, [initialConnections, bucketVersion])
+  }, [open, initialConnections, bucketVersion])
 
-  const scopedRawMap = useMemo(() => {
+  const recordedItems = useMemo(() => {
     void bucketVersion
-    const map = new Map<string, { hits: number; bytes: number; processes: Set<string> }>()
-    const procWant = processFilter.toLowerCase()
-    for (const entry of bucketsRef.current.values()) {
-      if (scopeLineId !== 'all' && entry.lineId !== scopeLineId) continue
-      if (procWant !== 'all' && entry.process.toLowerCase() !== procWant) continue
-      const cur = map.get(entry.host)
-      if (cur) {
-        cur.hits += entry.hits
-        cur.bytes += entry.bytes
-        cur.processes.add(entry.process)
-      } else {
-        map.set(entry.host, {
-          hits: entry.hits,
-          bytes: entry.bytes,
-          processes: new Set([entry.process]),
-        })
-      }
-    }
-    return map
+    return sessionRef.current?.summary(scopeLineId, processFilter) ?? []
   }, [bucketVersion, scopeLineId, processFilter])
-
-  const recordedItems = useMemo(() => summarizeRecordedMap(scopedRawMap), [scopedRawMap])
 
   const existingPacSet = useMemo(
     () => new Set(config.pacRules.filter((r) => r.enabled).map((r) => r.domain.toLowerCase())),
@@ -311,9 +204,9 @@ export function RuleRecorderModal({
     activeLines.find((l) => l.id === targetLineId) ?? activeLines[0]
   const effectiveTargetLine = effectiveTargetLineObj?.id ?? ''
 
-  const handleSeedFromRecent = () => {
-    ingestConnections(initialConnections, true)
-  }
+  const full = sessionRef.current?.full ?? false
+  const pages = Math.ceil(recordedItems.length / PAGE_SIZE)
+  const currentPage = Math.max(0, Math.min(page, pages - 1))
 
   const handleSaveSelected = async () => {
     if (!effectiveTargetLine || effectiveSelectedDomains.length === 0) return
@@ -364,6 +257,7 @@ export function RuleRecorderModal({
   return (
     <div
       className="gh-modal-backdrop"
+      data-keep-awake="recorder"
       role="dialog"
       aria-modal="true"
       aria-label={bi('实时域名规则录制器', 'Live Domain Rule Recorder')}
@@ -419,7 +313,7 @@ export function RuleRecorderModal({
                 className="select"
                 style={{ width: 'auto', minHeight: 28, padding: '2px 8px', fontSize: 12 }}
                 value={scopeLineId}
-                onChange={(e) => setScopeLineId(e.target.value)}
+                onChange={(e) => { setScopeLineId(e.target.value); setPage(0) }}
               >
                 <option value="all">{bi('监听范围：全部固定专线', 'Scope: All Active Lines')}</option>
                 {activeLines.map((l) => (
@@ -433,7 +327,7 @@ export function RuleRecorderModal({
                 className="select"
                 style={{ width: 'auto', minHeight: 28, padding: '2px 8px', fontSize: 12 }}
                 value={processFilter}
-                onChange={(e) => setProcessFilter(e.target.value)}
+                onChange={(e) => { setProcessFilter(e.target.value); setPage(0) }}
               >
                 <option value="all">{bi('全部来源软件', 'All Processes')}</option>
                 {observedProcesses.map((p) => (
@@ -449,6 +343,7 @@ export function RuleRecorderModal({
                 type="button"
                 className={`btn btn-sm ${recording ? '' : 'btn-primary'}`}
                 onClick={() => setRecording((r) => !r)}
+                disabled={full || saving}
               >
                 {recording ? <Square size={11} /> : <Disc size={11} />}
                 {recording ? bi('停止录制', 'Pause') : bi('继续录制', 'Resume')}
@@ -456,23 +351,21 @@ export function RuleRecorderModal({
               <button
                 type="button"
                 className="btn btn-sm"
-                onClick={handleSeedFromRecent}
+                onClick={() => void refresh(true)}
+                disabled={full || importing || saving}
                 title={bi('把当前连接列表中已有的近期域名也一键载入分析', 'Import recent buffered connections')}
               >
                 <Plus size={11} />
-                {bi('载入近期已捕获连接', 'Import Recent')}
+                {importing ? bi('载入中…', 'Importing…') : bi('载入近期已捕获连接', 'Import Recent')}
               </button>
-              {recordedItems.length > 0 && (
+              {Boolean(sessionRef.current?.groupCount) && (
                 <button
                   type="button"
                   className="btn btn-sm btn-ghost"
+                  disabled={saving || importing}
                   onClick={() => {
-                    bucketsRef.current = new Map()
-                    seenConnBytesRef.current = new Map()
-                    ingestedConnIdsRef.current = new Set()
-                    setBucketVersion((v) => v + 1)
-                    setSelected({})
-                    setWidenParent({})
+                    replaceSession(new RecorderSession(Date.now(), 0), recording || full)
+                    setProcessFilter('all')
                   }}
                 >
                   <Trash2 size={11} />
@@ -481,6 +374,20 @@ export function RuleRecorderModal({
               )}
             </div>
           </div>
+
+          {full && (
+            <div className="gh-callout gh-callout-warn" role="status">
+              {bi(
+                `已达到 ${RECORDING_GROUP_LIMIT} 个专线、进程和域名组合，录制已暂停。本批次已完整保留，请先保存或复制所需规则，再清空重录。`,
+                `Paused at the ${RECORDING_GROUP_LIMIT} line, process and domain group limit. The final batch is included. Save or copy your rules before clearing to restart.`,
+              )}
+            </div>
+          )}
+          {pollError && (
+            <div className="gh-callout gh-callout-warn" role="alert">
+              {bi('暂时无法读取网关连接，已保留此前录制的规则。', 'Could not read gateway connections. Previous captures are retained.')}
+            </div>
+          )}
 
           {recordedItems.length === 0 ? (
             <div className="empty-state" style={{ padding: '26px 16px' }}>
@@ -528,7 +435,7 @@ export function RuleRecorderModal({
                     <button
                       type="button"
                       className="btn btn-sm btn-ghost"
-                      disabled={saving}
+                      disabled={saving || importing}
                       onClick={() => void onAddBypassDomains(thirdPartyDomains)}
                     >
                       {bi(
@@ -546,7 +453,20 @@ export function RuleRecorderModal({
                 </span>
               </div>
 
+              {pages > 1 && (
+                <div className="row-actions">
+                  <button type="button" className="btn btn-sm" disabled={!currentPage} onClick={() => setPage(currentPage - 1)}>
+                    {bi('上一页', 'Previous')}
+                  </button>
+                  <span className="mono muted">{currentPage + 1} / {pages}</span>
+                  <button type="button" className="btn btn-sm" disabled={currentPage + 1 >= pages} onClick={() => setPage(currentPage + 1)}>
+                    {bi('下一页', 'Next')}
+                  </button>
+                  <span className="muted">{bi('批量操作包括全部筛选结果', 'Bulk actions apply to all filtered pages')}</span>
+                </div>
+              )}
               <div
+                key={currentPage}
                 style={{
                   maxHeight: 270,
                   overflowY: 'auto',
@@ -568,7 +488,7 @@ export function RuleRecorderModal({
                     </tr>
                   </thead>
                   <tbody>
-                    {recordedItems.map((item) => {
+                    {recordedItems.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE).map((item) => {
                       const badge = catBadge(item.category)
                       const isChecked = Boolean(selected[item.domain])
                       const alreadyInPac = existingPacSet.has(item.domain)
@@ -729,7 +649,7 @@ export function RuleRecorderModal({
           <button
             type="button"
             className="btn btn-sm"
-            disabled={effectiveSelectedDomains.length === 0}
+            disabled={importing || effectiveSelectedDomains.length === 0}
             onClick={handleCopySanitizedJson}
           >
             <Copy size={12} />
@@ -743,7 +663,7 @@ export function RuleRecorderModal({
             <button
               type="button"
               className="btn btn-primary btn-sm"
-              disabled={saving || !effectiveTargetLine || effectiveSelectedDomains.length === 0}
+              disabled={saving || importing || !effectiveTargetLine || effectiveSelectedDomains.length === 0}
               onClick={() => void handleSaveSelected()}
             >
               {saving ? <ShieldCheck size={12} /> : <CheckCircle2 size={12} />}

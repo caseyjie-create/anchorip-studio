@@ -1,94 +1,97 @@
 /* AnchorIP Studio Firefox Multi-Account Container -> Fixed IP Port Router */
 const DEFAULT_PORT = 18199
-let containerMap = {} // { [cookieStoreId]: { lineId, localPort, lineName } }
+const SYNC_PERIOD_MS = 60_000
+const SYNC_TIMEOUT_MS = 5_000
+let containerMap = null // { [cookieStoreId]: { lineId, lineName } }
 let studioPort = DEFAULT_PORT
 let studioToken = ''
+let syncGeneration = 0
+let verifiedUntil = 0
+const verifiedPorts = new Map()
+
+function setPairing(port, token) {
+  const nextPort = Number(port) || DEFAULT_PORT
+  const nextToken = String(token || '')
+  if (nextPort !== studioPort || nextToken !== studioToken) {
+    studioPort = nextPort
+    studioToken = nextToken
+    syncGeneration++
+    verifiedPorts.clear()
+  }
+}
 
 async function loadConfig() {
-  const data = await browser.storage.local.get(['studioPort', 'studioToken', 'containerMap'])
-  studioPort = Number(data.studioPort) || DEFAULT_PORT
-  studioToken = String(data.studioToken || '')
-  containerMap = data.containerMap && typeof data.containerMap === 'object' ? data.containerMap : {}
+  try {
+    const data = await browser.storage.local.get(['studioPort', 'studioToken', 'containerMap'])
+    setPairing(data.studioPort, data.studioToken)
+    containerMap = data.containerMap && typeof data.containerMap === 'object' ? data.containerMap : {}
+  } catch {
+    setPairing(DEFAULT_PORT, '')
+    containerMap = null
+  }
 }
 
 const readyPromise = loadConfig()
 
-async function applyReconciledPorts(lines, snapshots = []) {
-  if (!Array.isArray(lines) || !containerMap || typeof containerMap !== 'object') return
-  const byId = new Map(lines.filter((l) => l && l.id).map((l) => [l.id, l]))
-  const snapById = new Map(
-    (Array.isArray(snapshots) ? snapshots : [])
-      .filter((s) => s && s.lineId)
-      .map((s) => [s.lineId, s]),
-  )
-  let changed = false
+function applyReconciledPorts(lines, snapshots, requestedAt) {
+  const snapById = new Map(snapshots.map((s) => [s.lineId, s]))
+  verifiedPorts.clear()
+  // A suspended browser can miss its periodic refresh while Studio reallocates ports.
+  verifiedUntil = requestedAt + SYNC_PERIOD_MS + SYNC_TIMEOUT_MS
+  for (const line of lines) {
+    const snap = snapById.get(line.id)
+    if (
+      line.enabled && !line.standby && !line.manualPaused && !line.quotaPaused &&
+      Number.isInteger(line.localPort) && line.localPort > 0 && line.localPort <= 65535 &&
+      snap?.listening && snap.gateState === 'active' && snap.localPort === line.localPort
+    ) {
+      verifiedPorts.set(line.id, line.localPort)
+    }
+  }
+
+  // Only the user's line selection persists. A port from an earlier session may now belong to another line.
   const next = { ...containerMap }
   for (const [storeId, mapping] of Object.entries(next)) {
     if (!mapping?.lineId) continue
-    const live = byId.get(mapping.lineId)
-    const snap = snapById.get(mapping.lineId)
-    const snapHealthy = Boolean(
-      snap &&
-        snap.listening !== false &&
-        snap.gateState === 'active' &&
-        !live?.manualPaused &&
-        !live?.quotaPaused,
-    )
-    if (live && live.enabled !== false && !live.standby && Number(live.localPort) > 0 && snapHealthy) {
-      if (
-        Number(mapping.localPort) !== Number(live.localPort) ||
-        mapping.lineName !== live.name ||
-        mapping.failClosed
-      ) {
-        next[storeId] = {
-          ...mapping,
-          localPort: Number(live.localPort),
-          lineName: live.name,
-          failClosed: false,
-        }
-        changed = true
-      }
-    } else if (!mapping.failClosed || Number(mapping.localPort) !== 9) {
-      // FAIL-CLOSED INVARIANT (Red Line #3): If a bound line was deleted, disabled, or moved to
-      // Standby Pool, route to closed loopback port :9 — NEVER keep a stale reassignable port
-      // and NEVER fail open to direct ISP connection!
-      next[storeId] = {
-        ...mapping,
-        localPort: 9,
-        failClosed: true,
-      }
-      changed = true
-    }
+    const port = verifiedPorts.get(mapping.lineId)
+    next[storeId] = { ...mapping, localPort: port || 9, failClosed: !port }
   }
-  if (changed) {
-    containerMap = next
-    try {
-      await browser.storage.local.set({ containerMap: next })
-    } catch {
-      // Ignore storage write error
-    }
-  }
+  return next
 }
 
 async function reconcileContainerPorts() {
   await readyPromise
-  if (!studioToken) return
+  if (!containerMap) await loadConfig()
+  if (!studioToken) return { ok: false, error: '未配对本地 API 令牌' }
+  const generation = ++syncGeneration
+  const requestedAt = Date.now()
   try {
     const res = await fetch(`http://127.0.0.1:${studioPort}/api/v1/status`, {
       headers: { Authorization: `Bearer ${studioToken}` },
+      signal: AbortSignal.timeout(SYNC_TIMEOUT_MS),
     })
-    if (!res.ok) return
-    const data = await res.json()
-    await applyReconciledPorts(data.lines || [], data.snapshots || [])
-  } catch {
-    // Studio offline; retain last known mapping
+    const data = res.ok ? await res.json() : null
+    if (generation !== syncGeneration) return { ok: false, error: 'Status changed' }
+    if (Date.now() - requestedAt > SYNC_TIMEOUT_MS) throw new Error('Status timed out')
+    if (!res.ok) {
+      verifiedPorts.clear()
+      return { ok: false, status: res.status, error: `HTTP ${res.status}` }
+    }
+    const lines = data.lines.filter((line) => line?.id && line.localPort > 0)
+    const snapshots = Array.isArray(data.snapshots) ? data.snapshots : []
+    return { ok: true, lines, snapshots, containerMap: applyReconciledPorts(lines, snapshots, requestedAt) }
+  } catch (e) {
+    if (generation === syncGeneration) verifiedPorts.clear()
+    return { ok: false, error: String(e?.message || e) }
   }
 }
 
 browser.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return
-  if (changes.studioPort) studioPort = Number(changes.studioPort.newValue) || DEFAULT_PORT
-  if (changes.studioToken) studioToken = String(changes.studioToken.newValue || '')
+  setPairing(
+    changes.studioPort ? changes.studioPort.newValue : studioPort,
+    changes.studioToken ? changes.studioToken.newValue : studioToken,
+  )
   if (changes.containerMap) containerMap = changes.containerMap.newValue || {}
 })
 
@@ -99,8 +102,8 @@ browser.proxy.onRequest.addListener(
     if (!storeId || storeId === 'firefox-default') {
       return { type: 'direct' }
     }
-    const mapping = containerMap[storeId]
-    if (!mapping || !mapping.lineId) {
+    const mapping = containerMap?.[storeId]
+    if (containerMap && !mapping?.lineId) {
       return { type: 'direct' }
     }
     // Exempt local loopback requests to AnchorIP Studio / local dev servers, but Fail-Closed :9 on malformed URLs
@@ -118,12 +121,10 @@ browser.proxy.onRequest.addListener(
         proxyDNS: true,
       }
     }
-    const targetPort =
-      mapping.failClosed || !(Number(mapping.localPort) > 0) ? 9 : Number(mapping.localPort)
     return {
       type: 'socks',
       host: '127.0.0.1',
-      port: targetPort,
+      port: Date.now() < verifiedUntil ? verifiedPorts.get(mapping?.lineId) || 9 : 9,
       proxyDNS: true,
     }
   },
@@ -133,20 +134,7 @@ browser.proxy.onRequest.addListener(
 browser.runtime.onMessage.addListener(async (msg) => {
   if (msg?.type === 'FETCH_STUDIO_LINES') {
     await loadConfig()
-    if (!studioToken) return { ok: false, error: '未配对本地 API 令牌' }
-    try {
-      const res = await fetch(`http://127.0.0.1:${studioPort}/api/v1/status`, {
-        headers: { Authorization: `Bearer ${studioToken}` },
-      })
-      if (!res.ok) return { ok: false, status: res.status, error: `HTTP ${res.status}` }
-      const data = await res.json()
-      const liveLines = (data.lines || []).filter((l) => l.localPort > 0)
-      const snapshots = data.snapshots || []
-      await applyReconciledPorts(liveLines, snapshots)
-      return { ok: true, lines: liveLines, snapshots, containerMap }
-    } catch (e) {
-      return { ok: false, error: String(e?.message || e) }
-    }
+    return reconcileContainerPorts()
   }
   return undefined
 })
@@ -154,4 +142,4 @@ browser.runtime.onMessage.addListener(async (msg) => {
 void readyPromise.then(() => reconcileContainerPorts())
 setInterval(() => {
   void reconcileContainerPorts()
-}, 60_000)
+}, SYNC_PERIOD_MS)

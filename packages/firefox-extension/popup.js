@@ -189,29 +189,7 @@ async function render() {
       const next = { ...(await browser.storage.local.get('containerMap')).containerMap }
       const picked = lines.find((l) => l.id === sel.value)
       if (picked) {
-        const snap = snapById.get(picked.id)
-        const unready =
-          picked.enabled === false ||
-          picked.manualPaused ||
-          picked.quotaPaused ||
-          !snap ||
-          snap.listening === false ||
-          snap.gateState !== 'active'
-        if (unready) {
-          next[id.cookieStoreId] = {
-            lineId: picked.id,
-            localPort: 9,
-            lineName: picked.name,
-            failClosed: true,
-          }
-        } else {
-          next[id.cookieStoreId] = {
-            lineId: picked.id,
-            localPort: picked.localPort,
-            lineName: picked.name,
-            failClosed: false,
-          }
-        }
+        next[id.cookieStoreId] = { lineId: picked.id, lineName: picked.name }
       } else {
         delete next[id.cookieStoreId]
       }

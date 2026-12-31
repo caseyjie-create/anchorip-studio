@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "anchor-gateway"
-version = "1.3.3"
+version = "1.3.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "anchorip-studio"
-version = "1.3.3"
+version = "1.3.4"
 dependencies = [
  "aes-gcm 0.10.3",
  "anchor-gateway",
@@ -145,6 +145,8 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
+ "webview2-com",
+ "windows-core",
  "windows-sys 0.59.0",
  "winreg 0.55.0",
  "zeroize",

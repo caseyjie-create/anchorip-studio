@@ -3,9 +3,9 @@ import fs from 'node:fs'
 const PKG_VERSION = (() => {
   try {
     const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-    return String(pkg.version || '1.3.3')
+    return String(pkg.version || '1.3.4')
   } catch {
-    return '1.3.3'
+    return '1.3.4'
   }
 })()
 
@@ -311,12 +311,25 @@ export function createStudioMcpHandler({
         } else if (name === 'lease_workspace') {
           const workspaceId = String(args.workspaceId || '').trim()
           if (!workspaceId) throw new Error('workspaceId is required')
+          const { allowedDomains } = args
+          if (
+            allowedDomains !== undefined &&
+            (!Array.isArray(allowedDomains) || allowedDomains.some((entry) => typeof entry !== 'string'))
+          ) {
+            throw new Error('allowedDomains must be an array of strings')
+          }
+          for (const [field, min, max] of [['budgetMb', 10, 50_000], ['ttlMins', 5, 720]]) {
+            const value = args[field]
+            if (value !== undefined && (!Number.isInteger(value) || value < min || value > max)) {
+              throw new Error(`${field} must be an integer between ${min} and ${max}`)
+            }
+          }
           data = await apiPost('/api/v1/agent/lease', {
             workspaceId,
             purpose: args.purpose ? String(args.purpose) : 'MCP Agent Task',
-            budgetMb: typeof args.budgetMb === 'number' ? args.budgetMb : undefined,
-            allowedDomains: Array.isArray(args.allowedDomains) ? args.allowedDomains : undefined,
-            ttlMins: typeof args.ttlMins === 'number' ? args.ttlMins : undefined,
+            budgetMb: args.budgetMb,
+            allowedDomains,
+            ttlMins: args.ttlMins,
           })
         } else if (name === 'request_human_handoff') {
           const leaseId = String(args.leaseId || '').trim()

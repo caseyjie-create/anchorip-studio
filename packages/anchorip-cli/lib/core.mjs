@@ -34,10 +34,15 @@ export function parseAnchorYaml(text) {
       }
     }
     if (key === 'line') out.line = val || null
-    else if (key === 'line_id' || key === 'lineId') out.lineId = val || null
-    else if (key === 'local_port' || key === 'localPort') {
+    else if (key === 'line_id' || key === 'lineId') {
+      if (!val.trim()) throw Object.assign(new Error('项目专线 line_id 不能为空'), { exitCode: 2 })
+      out.lineId = val
+    } else if (key === 'local_port' || key === 'localPort') {
       const n = Number(val)
-      if (Number.isInteger(n) && n > 0) out.localPort = n
+      if (!Number.isInteger(n) || n < 1 || n > 65535) {
+        throw Object.assign(new Error('项目专线 local_port 无效'), { exitCode: 2 })
+      }
+      out.localPort = n
     } else if (key === 'verify_exit' || key === 'verifyExit') out.verifyExit = val !== 'false'
     else if (key === 'strict_mode' || key === 'strictMode') out.strictMode = val !== 'false'
     else if (key === 'node_use_env_proxy' || key === 'nodeUseEnvProxy') {
@@ -237,26 +242,33 @@ export async function verifyLineForRun({
 
   let matched = null
   if (targetLineId) {
+    // The exported YAML also carries the old name/port. Neither identifies a deleted line.
     matched = lines.find((l) => l.id === targetLineId) || null
-  }
-  if (!matched && targetLocalPort) {
+  } else if (targetLocalPort != null) {
+    const portNumber = Number(targetLocalPort)
+    if (!Number.isInteger(portNumber) || portNumber < 1 || portNumber > 65535) {
+      throw Object.assign(new Error('目标专线端口无效'), { exitCode: 2 })
+    }
     matched =
-      nonStandbyLines.find((l) => Number(l.localPort) === Number(targetLocalPort)) ||
-      lines.find((l) => Number(l.localPort) === Number(targetLocalPort)) ||
+      nonStandbyLines.find((l) => Number(l.localPort) === portNumber) ||
+      lines.find((l) => Number(l.localPort) === portNumber) ||
       null
   }
-  if (!matched && targetLineName) {
+  if (!targetLineId && !targetLocalPort && targetLineName != null) {
     const q = String(targetLineName).trim().toLowerCase()
     const qPort = q.replace(/^:/, '')
-    matched =
-      nonStandbyLines.find((l) => String(l.id || '').toLowerCase() === q) ||
-      nonStandbyLines.find((l) => l.name.toLowerCase() === q) ||
-      nonStandbyLines.find((l) => String(l.localPort) === qPort) ||
-      nonStandbyLines.find((l) => l.name.toLowerCase().includes(q)) ||
-      lines.find((l) => String(l.id || '').toLowerCase() === q) ||
-      lines.find((l) => l.name.toLowerCase() === q) ||
-      lines.find((l) => l.name.toLowerCase().includes(q)) ||
-      null
+    if (!q) throw Object.assign(new Error('专线名称不能为空'), { exitCode: 2 })
+    const unique = (predicate) => {
+      const candidates = lines.filter(predicate)
+      if (candidates.length > 1) {
+        throw Object.assign(new Error('多条专线匹配，请指定唯一的专线 ID 或端口'), { exitCode: 2 })
+      }
+      return candidates[0]
+    }
+    matched = unique((l) => String(l.id || '').toLowerCase() === q) ||
+      unique((l) => l.name.toLowerCase() === q) ||
+      unique((l) => String(l.localPort) === qPort) ||
+      unique((l) => l.name.toLowerCase().includes(q))
   }
   if (!matched && !targetLineId && !targetLocalPort && !targetLineName) {
     matched =
@@ -268,7 +280,7 @@ export async function verifyLineForRun({
   if (!matched) {
     const err = new Error(
       targetLineName || targetLineId || targetLocalPort
-        ? `未在 AnchorIP Studio 中找到目标专线 (${targetLineName || targetLineId || `:${targetLocalPort}`})`
+        ? `未在 AnchorIP Studio 中找到目标专线 (${targetLineId || targetLineName || `:${targetLocalPort}`})`
         : 'AnchorIP Studio 当前无可用非备用固定专线',
     )
     err.exitCode = 2
@@ -289,19 +301,36 @@ export async function verifyLineForRun({
     throw err
   }
 
-  let snap = (status.snapshots || []).find((s) => s.lineId === matched.id) || null
+  const selectedId = matched.id
+  let snap = (status.snapshots || []).find((s) => s.lineId === selectedId) || null
   let attempts = 0
   while (snap?.listening && snap?.gateState === 'verifying' && attempts < maxVerifyingRetries) {
     attempts += 1
     await new Promise((resolve) => setTimeout(resolve, retryDelayMs))
     status = await fetchStudioStatus({ port, token, fetchImpl })
-    snap = (status.snapshots || []).find((s) => s.lineId === matched.id) || null
+    matched = (status.lines || []).find((l) => l.id === selectedId)
+    snap = (status.snapshots || []).find((s) => s.lineId === selectedId) || null
+    if (!matched?.enabled || matched.standby || !matched.localPort) {
+      const err = new Error('[Fail-Closed 阻断] 复核期间目标专线已移除或停用，请重新检查项目绑定')
+      err.exitCode = 2
+      throw err
+    }
   }
 
   if (!snap || !snap.listening) {
     const err = new Error(
       `[Fail-Closed 阻断] 专线「${matched.name}」(:${matched.localPort}) 本地网关未在监听状态，已拒绝执行命令以防暴露真实 IP`,
     )
+    err.exitCode = 2
+    throw err
+  }
+
+  if (
+    matched.manualPaused || matched.quotaPaused ||
+    (snap.localPort != null && Number(snap.localPort) !== Number(matched.localPort)) ||
+    (!targetLineId && targetLocalPort && Number(targetLocalPort) !== Number(matched.localPort))
+  ) {
+    const err = new Error('[Fail-Closed 阻断] 专线暂停或端口与网关状态不一致，请重新核验后运行')
     err.exitCode = 2
     throw err
   }

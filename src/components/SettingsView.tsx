@@ -98,7 +98,7 @@ export function SettingsView({
   masked = false,
   bi,
   busy,
-  appVersion = '1.3.3',
+  appVersion = '1.3.4',
   latestRelease,
   hasUpdate = false,
   focusSection = null,
@@ -229,6 +229,7 @@ export function SettingsView({
     String(config.mcpControl?.defaultTtlMins ?? 60),
   )
   const [mcpSaving, setMcpSaving] = useState(false)
+  const mcpBusy = mcpSaving || busy === 'settings'
   const [restoreNonce, setRestoreNonce] = useState(0)
 
   const applyConfigToDraft = useCallback((cfg: typeof config) => {
@@ -267,19 +268,22 @@ export function SettingsView({
     setQuietAllowLockPause(cfg.alerts.quietAllowLockPause ?? true)
     setDailyDigestEnabled(cfg.alerts.dailyDigestEnabled ?? false)
     setDailyDigestHour(String(cfg.alerts.dailyDigestHour ?? 9))
-    setMcpAllowOrch(Boolean(cfg.mcpControl?.allowBrowserOrchestration))
-    setMcpAllowedWsIds(cfg.mcpControl?.allowedWorkspaceIds ?? [])
-    setMcpBudgetMb(String(cfg.mcpControl?.defaultBudgetMb ?? 200))
-    setMcpTtlMins(String(cfg.mcpControl?.defaultTtlMins ?? 60))
   }, [])
 
-  const mcpControlSig = JSON.stringify(config.mcpControl ?? null)
+  const applyMcpDraft = useCallback((mcp: StudioConfig['mcpControl']) => {
+    setMcpAllowOrch(Boolean(mcp?.allowBrowserOrchestration))
+    setMcpAllowedWsIds(mcp?.allowedWorkspaceIds ?? [])
+    setMcpBudgetMb(String(mcp?.defaultBudgetMb ?? 200))
+    setMcpTtlMins(String(mcp?.defaultTtlMins ?? 60))
+  }, [])
+
+  const mcpControlSig = JSON.stringify([restoreNonce, config.mcpControl])
+  const lastMcpSigRef = useRef(mcpControlSig)
   useEffect(() => {
-    setMcpAllowOrch(Boolean(config.mcpControl?.allowBrowserOrchestration))
-    setMcpAllowedWsIds(config.mcpControl?.allowedWorkspaceIds ?? [])
-    setMcpBudgetMb(String(config.mcpControl?.defaultBudgetMb ?? 200))
-    setMcpTtlMins(String(config.mcpControl?.defaultTtlMins ?? 60))
-  }, [mcpControlSig, config.mcpControl])
+    if (lastMcpSigRef.current === mcpControlSig) return
+    lastMcpSigRef.current = mcpControlSig
+    applyMcpDraft(config.mcpControl)
+  }, [mcpControlSig, config.mcpControl, applyMcpDraft])
 
   const settingsSignature = useMemo(
     () => buildSettingsSignature(config, restoreNonce),
@@ -442,6 +446,24 @@ export function SettingsView({
 
   const handleResetDraft = () => {
     applyConfigToDraft(config)
+    applyMcpDraft(config.mcpControl)
+  }
+
+  const saveMcpDraft = async () => {
+    setMcpSaving(true)
+    try {
+      const nextCfg = await saveMcpControlSettings({
+        allowBrowserOrchestration: mcpAllowOrch,
+        allowedWorkspaceIds: mcpAllowedWsIds,
+        defaultBudgetMb: Math.max(10, Math.round(Number(mcpBudgetMb) || 200)),
+        defaultTtlMins: Math.max(5, Math.round(Number(mcpTtlMins) || 60)),
+        requirePreflightPass: config.mcpControl?.requirePreflightPass ?? true,
+      })
+      onConfigSynced?.(nextCfg)
+      return nextCfg
+    } finally {
+      setMcpSaving(false)
+    }
   }
 
   const handleSaveAll = async () => {
@@ -519,12 +541,15 @@ export function SettingsView({
         )
       }
 
+      // Hidden credentials belong only to the endpoint they were configured for.
+      const sameEndpoint = existing && existing.protocol === effectiveProto &&
+        existing.port === portNum && existing.host.toLowerCase() === h.toLowerCase()
       return {
         protocol: effectiveProto,
         host: h,
         port: portNum,
-        username: existing?.username ?? null,
-        password: existing?.password ?? null,
+        username: sameEndpoint ? existing.username ?? null : null,
+        password: sameEndpoint ? existing.password ?? null : null,
       }
     }
 
@@ -576,16 +601,7 @@ export function SettingsView({
       alerts: currentAlertsPayload(),
     })
 
-    if (isMcpDirty) {
-      const nextCfg = await saveMcpControlSettings({
-        allowBrowserOrchestration: mcpAllowOrch,
-        allowedWorkspaceIds: mcpAllowedWsIds,
-        defaultBudgetMb: Math.max(10, Math.round(Number(mcpBudgetMb) || 200)),
-        defaultTtlMins: Math.max(5, Math.round(Number(mcpTtlMins) || 60)),
-        requirePreflightPass: config.mcpControl?.requirePreflightPass ?? true,
-      })
-      onConfigSynced?.(nextCfg)
-    }
+    if (isMcpDirty) await saveMcpDraft()
   }
 
   const mcpServerScript = state.runtimePaths?.mcpServerPath
@@ -1259,6 +1275,7 @@ export function SettingsView({
                     <input
                       type="checkbox"
                       checked={mcpAllowOrch}
+                      disabled={mcpBusy}
                       onChange={(e) => setMcpAllowOrch(e.target.checked)}
                     />
                     <span className="ui-switch-track" />
@@ -1276,6 +1293,7 @@ export function SettingsView({
                           min={10}
                           max={50000}
                           value={mcpBudgetMb}
+                          disabled={mcpBusy}
                           onChange={(e) => setMcpBudgetMb(e.target.value)}
                         />
                       </div>
@@ -1287,6 +1305,7 @@ export function SettingsView({
                           min={5}
                           max={720}
                           value={mcpTtlMins}
+                          disabled={mcpBusy}
                           onChange={(e) => setMcpTtlMins(e.target.value)}
                         />
                       </div>
@@ -1321,6 +1340,7 @@ export function SettingsView({
                                   <input
                                     type="checkbox"
                                     checked={checked}
+                                    disabled={mcpBusy}
                                     onChange={(e) =>
                                       setMcpAllowedWsIds((prev) =>
                                         e.target.checked
@@ -1343,18 +1363,10 @@ export function SettingsView({
                   <button
                     type="button"
                     className="btn btn-primary btn-sm"
-                    disabled={mcpSaving}
+                    disabled={mcpBusy}
                     onClick={() => {
-                      setMcpSaving(true)
-                      void saveMcpControlSettings({
-                        allowBrowserOrchestration: mcpAllowOrch,
-                        allowedWorkspaceIds: mcpAllowedWsIds,
-                        defaultBudgetMb: Math.max(10, Math.round(Number(mcpBudgetMb) || 200)),
-                        defaultTtlMins: Math.max(5, Math.round(Number(mcpTtlMins) || 60)),
-                        requirePreflightPass: config.mcpControl?.requirePreflightPass ?? true,
-                      })
+                      void saveMcpDraft()
                         .then((nextCfg) => {
-                          onConfigSynced?.(nextCfg)
                           onNotify?.(
                             'ok',
                             bi(
@@ -1364,7 +1376,6 @@ export function SettingsView({
                           )
                         })
                         .catch((e) => onNotify?.('error', String(e)))
-                        .finally(() => setMcpSaving(false))
                     }}
                   >
                     <Save size={12} />
@@ -1614,6 +1625,7 @@ export function SettingsView({
                   if (reason === 'pulled') {
                     lastSyncedSigRef.current = buildSettingsSignature(nextCfg, restoreNonce)
                     applyConfigToDraft(nextCfg)
+                    applyMcpDraft(nextCfg.mcpControl)
                   }
                 }}
               />
@@ -1707,14 +1719,14 @@ export function SettingsView({
             <span>{bi('你有尚未保存的设置更改，离开页面前请点击保存', 'You have unsaved setting changes')}</span>
           </div>
           <div className="row-actions">
-            <button type="button" className="btn btn-sm" onClick={handleResetDraft}>
+            <button type="button" className="btn btn-sm" disabled={mcpBusy} onClick={handleResetDraft}>
               <RotateCcw size={12} />
               {bi('放弃修改', 'Discard')}
             </button>
             <button
               type="button"
               className="btn btn-primary btn-sm"
-              disabled={busy !== null}
+              disabled={busy !== null || mcpSaving}
               onClick={() =>
                 void handleSaveAll().catch((err) => {
                   const msg = err instanceof Error ? err.message : String(err)

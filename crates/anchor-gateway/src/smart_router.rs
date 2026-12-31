@@ -21,7 +21,7 @@ use crate::manager::{LineRuntime, RunningLine};
 use crate::process::lookup_local_process;
 use crate::protocol::{
     parse_host_port, parse_http_url, read_request_header, relay_and_track_with_options,
-    relay_streams_bounded,
+    relay_streams_bounded, write_before_relay,
 };
 use crate::sni::read_tls_sni_prefix;
 use crate::types::{ConnectionRecord, LineGateState, LineSpec, UpstreamConfig};
@@ -521,6 +521,41 @@ pub(crate) struct SmartRouterContext {
     pub router_cancel: CancellationToken,
 }
 
+impl SmartRouterContext {
+    fn request_policy(&self) -> (SmartRouterPolicy, CancellationToken) {
+        // Pair each decision with its original token before any SNI read or outbound dial.
+        let policy = self.policy.read();
+        let cancel = self.state.fallback_runtime.tunnel_cancel.read().clone();
+        (policy.clone(), cancel)
+    }
+
+    async fn guard_io<T>(&self, cancel: &CancellationToken, io: impl Future<Output = T>) -> Result<T> {
+        tokio::select! {
+            biased;
+            _ = self.router_cancel.cancelled() => bail!("smart router stopped"),
+            _ = cancel.cancelled() => bail!("smart route cancelled"),
+            result = io => Ok(result),
+        }
+    }
+
+    async fn send_initial_bytes(
+        &self,
+        cancel: &CancellationToken,
+        client: &mut TcpStream,
+        remote: &mut TcpStream,
+        reply: &[u8],
+        prefix: &[u8],
+    ) -> Result<()> {
+        if !reply.is_empty() {
+            write_before_relay(client, reply, cancel, Some(&self.router_cancel)).await?;
+        }
+        if !prefix.is_empty() {
+            write_before_relay(remote, prefix, cancel, Some(&self.router_cancel)).await?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) async fn spawn_or_reconcile_smart_router(
     state: Arc<SmartRouterState>,
     policy_lock: Arc<RwLock<SmartRouterPolicy>>,
@@ -541,11 +576,6 @@ pub(crate) async fn spawn_or_reconcile_smart_router(
     } else {
         state.wsl_subnets.write().clear();
         *state.last_wsl_refresh.write() = None;
-    }
-
-    // Immediately terminate active fallback/DirectLoopback tunnels when switching to FailClosedBlock.
-    if policy.fallback_mode == SmartFallbackMode::FailClosedBlock {
-        state.rotate_fallback_cancel();
     }
 
     let bind_host = if policy.lan_share || policy.allow_wsl_docker_bridge {
@@ -842,7 +872,7 @@ async fn handle_smart_socks5(
         }) => res.map_err(|_| anyhow::anyhow!("Smart Router SOCKS5 handshake timed out"))??,
     };
 
-    let policy = ctx.policy.read().clone();
+    let (mut policy, fallback_cancel) = ctx.request_policy();
     let initial_decision = evaluate_smart_route(&policy, &raw_host, target_port, Utc::now());
 
     // Speculative SNI peek ONLY when client sent a literal IP on a TLS port and no IP/CIDR rule matched.
@@ -853,11 +883,20 @@ async fn handle_smart_socks5(
     let (effective_host, dial_host, decision, prefix_buf, socks_reply_sent, via_sni) = if should_peek_sni {
         // RFC 1928 requires REP=0x00 before the client transmits TLS ClientHello.
         // If SNI resolves to a paused/blocked line, we drop the socket immediately with ZERO outbound bytes!
-        client
-            .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        ctx.guard_io(
+            &fallback_cancel,
+            client.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]),
+        ).await??;
+        let (peeked, sni_opt) = ctx
+            .guard_io(&fallback_cancel, read_tls_sni_prefix(&mut client))
             .await?;
-        let (peeked, sni_opt) = read_tls_sni_prefix(&mut client).await;
-        if let Some(sni) = sni_opt {
+        // Rules may have changed while waiting for ClientHello. Recheck IP/CIDR priority
+        // before SNI, keeping the original cancellation token across strict-mode changes.
+        policy = ctx.policy.read().clone();
+        let latest = evaluate_smart_route(&policy, &raw_host, target_port, Utc::now());
+        if !matches!(latest, SmartRouteDecision::Fallback) {
+            (raw_host.clone(), raw_host, latest, peeked, true, false)
+        } else if let Some(sni) = sni_opt {
             let refined = evaluate_smart_route(&policy, &sni, target_port, Utc::now());
             // Keep `raw_host` as `dial_host` when unmatched (`Fallback`) so `--resolve` / `/etc/hosts`
             // connections to custom IPs are never redirected to an unresolvable SNI hostname.
@@ -870,7 +909,7 @@ async fn handle_smart_socks5(
             };
             (sni, next_dial, refined, peeked, true, !is_fallback)
         } else {
-            (raw_host.clone(), raw_host, initial_decision, peeked, true, false)
+            (raw_host.clone(), raw_host, latest, peeked, true, false)
         }
     } else {
         (raw_host.clone(), raw_host, initial_decision, Vec::new(), false, false)
@@ -880,6 +919,7 @@ async fn handle_smart_socks5(
         client,
         ctx,
         policy,
+        fallback_cancel,
         decision,
         effective_host,
         dial_host,
@@ -911,7 +951,7 @@ async fn handle_smart_http(
             res.map_err(|_| anyhow::anyhow!("Smart Router HTTP header read timed out"))??
         }
     };
-    let policy = ctx.policy.read().clone();
+    let (policy, fallback_cancel) = ctx.request_policy();
     if require_auth && !verify_smart_http_auth(&policy, &raw_head) {
         ctx.state.blocked_count.fetch_add(1, Ordering::Relaxed);
         let _ = client
@@ -966,6 +1006,7 @@ async fn handle_smart_http(
         client,
         ctx,
         policy,
+        fallback_cancel,
         decision,
         target_host.clone(),
         target_host,
@@ -988,6 +1029,7 @@ async fn dispatch_smart_route(
     mut client: TcpStream,
     ctx: Arc<SmartRouterContext>,
     policy: SmartRouterPolicy,
+    fallback_cancel: CancellationToken,
     decision: SmartRouteDecision,
     effective_host: String,
     dial_host: String,
@@ -1015,6 +1057,13 @@ async fn dispatch_smart_route(
         let _ = s.shutdown().await;
     };
 
+    let reply: &[u8] = if is_socks && !socks_reply_sent {
+        &[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+    } else if is_http_connect {
+        b"HTTP/1.1 200 Connection Established\r\n\r\n"
+    } else {
+        &[]
+    };
     let mut effective_reserved_ports = policy.reserved_local_ports.clone();
     if policy.listen_port > 0 {
         effective_reserved_ports.push(policy.listen_port);
@@ -1061,26 +1110,16 @@ async fn dispatch_smart_route(
                 .await;
                 return Ok(());
             }
-            let connect_res = if norm_dial == "localhost" || norm_dial.ends_with(".localhost") {
-                match timeout(Duration::from_secs(5), TcpStream::connect(("127.0.0.1", target_port))).await {
-                    Ok(Ok(s)) => Ok(s),
-                    _ => match timeout(Duration::from_secs(3), TcpStream::connect(("::1", target_port))).await {
-                        Ok(Ok(s)) => Ok(s),
-                        _ => Err(()),
-                    },
-                }
-            } else {
-                match timeout(
-                    Duration::from_secs(5),
-                    TcpStream::connect((norm_dial.as_str(), target_port)),
-                )
-                .await
-                {
-                    Ok(Ok(s)) => Ok(s),
-                    _ => Err(()),
-                }
+            let localhost = norm_dial == "localhost" || norm_dial.ends_with(".localhost");
+            let host = if localhost { "127.0.0.1" } else { norm_dial.as_str() };
+            let connect = |host, seconds| {
+                timeout(Duration::from_secs(seconds), TcpStream::connect((host, target_port)))
             };
-            let Ok(mut remote) = connect_res else {
+            let mut connect_res = ctx.guard_io(&fallback_cancel, connect(host, 5)).await?;
+            if localhost && !matches!(connect_res, Ok(Ok(_))) {
+                connect_res = ctx.guard_io(&fallback_cancel, connect("::1", 3)).await?;
+            }
+            let Ok(Ok(mut remote)) = connect_res else {
                 reject_client(
                     client,
                     b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
@@ -1089,22 +1128,12 @@ async fn dispatch_smart_route(
                 .await;
                 return Ok(());
             };
-            if is_socks && !socks_reply_sent {
-                client
-                    .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                    .await?;
-            } else if is_http_connect {
-                client
-                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                    .await?;
-            }
-            if !prefix_buf.is_empty() {
-                remote.write_all(&prefix_buf).await?;
-            }
-            let fb_cancel = ctx.state.fallback_runtime.tunnel_cancel.read().clone();
+            ctx.send_initial_bytes(&fallback_cancel, &mut client, &mut remote, reply, &prefix_buf)
+                .await?;
             tokio::select! {
+                biased;
                 _ = ctx.router_cancel.cancelled() => {}
-                _ = relay_streams_bounded(client, remote, fb_cancel) => {}
+                _ = relay_streams_bounded(client, remote, fallback_cancel) => {}
             }
             Ok(())
         }
@@ -1281,19 +1310,9 @@ async fn dispatch_smart_route(
                 .routed_to_line_count
                 .fetch_add(1, Ordering::Relaxed);
 
-            if is_socks && !socks_reply_sent {
-                client
-                    .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                    .await?;
-            } else if is_http_connect {
-                client
-                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                    .await?;
-            }
             let initial_up = prefix_buf.len() as u64;
-            if !prefix_buf.is_empty() {
-                outcome.stream.write_all(&prefix_buf).await?;
-            }
+            ctx.send_initial_bytes(&target_cancel, &mut client, &mut outcome.stream, reply, &prefix_buf)
+                .await?;
 
             relay_and_track_with_options(
                 client,
@@ -1342,6 +1361,8 @@ async fn dispatch_smart_route(
             let started_at = Utc::now();
             let fallback_spec = fallback_line_spec(policy.listen_port);
             let dial_res = tokio::select! {
+                biased;
+                _ = fallback_cancel.cancelled() => return Ok(()),
                 _ = ctx.router_cancel.cancelled() => {
                     reject_client(
                         client,
@@ -1395,21 +1416,10 @@ async fn dispatch_smart_route(
             ctx.state
                 .routed_to_fallback_count
                 .fetch_add(1, Ordering::Relaxed);
-            if is_socks && !socks_reply_sent {
-                client
-                    .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                    .await?;
-            } else if is_http_connect {
-                client
-                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                    .await?;
-            }
             let initial_up = prefix_buf.len() as u64;
-            if !prefix_buf.is_empty() {
-                outcome.stream.write_all(&prefix_buf).await?;
-            }
+            ctx.send_initial_bytes(&fallback_cancel, &mut client, &mut outcome.stream, reply, &prefix_buf)
+                .await?;
 
-            let fb_cancel = ctx.state.fallback_runtime.tunnel_cancel.read().clone();
             relay_and_track_with_options(
                 client,
                 outcome.stream,
@@ -1423,7 +1433,7 @@ async fn dispatch_smart_route(
                 client_process,
                 outcome.via_upstream,
                 started_at,
-                fb_cancel,
+                fallback_cancel,
                 Some(ctx.router_cancel.clone()),
                 initial_up,
                 None,
@@ -1624,6 +1634,114 @@ mod tests {
             evaluate_smart_route(&policy, "0.0.0.0", 19222, now),
             SmartRouteDecision::DirectLoopback
         );
+    }
+
+    #[tokio::test]
+    async fn route_added_during_sni_read_blocks_fallback_before_dial() {
+        use crate::types::{ProxyEndpoint, ProxyProtocol};
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = TcpListener::bind(("127.0.0.1", 0)).await.unwrap().local_addr().unwrap().port();
+        let manager = crate::manager::GatewayManager::new();
+        let mut proxy = ProxyEndpoint {
+            protocol: ProxyProtocol::Http,
+            host: "127.0.0.1".into(),
+            port: upstream.local_addr().unwrap().port(),
+            username: None,
+            password: None,
+        };
+        manager.set_upstream(UpstreamConfig { primary: Some(proxy.clone()), backup: None });
+        manager.sync_smart_router(SmartRouterPolicy {
+            enabled: true,
+            listen_port: port,
+            ..SmartRouterPolicy::default()
+        }).await.unwrap();
+        proxy.protocol = ProxyProtocol::Socks5;
+        proxy.port = port;
+        timeout(Duration::from_secs(5), async {
+            let mut client = crate::dial::dial_hops(&[proxy], "10.0.0.1", 443).await.unwrap();
+            let rule = SmartRouteRule {
+                pattern: "pending.test".into(),
+                line_id: "stopped".into(),
+                is_temp_override: false,
+                expires_at: None,
+            };
+            manager.update_smart_router_rules_in_place(vec![rule], vec![], false, vec![], vec![port]);
+            client.write_all(&crate::sni::build_test_client_hello("pending.test")).await.unwrap();
+            tokio::select! {
+                _ = upstream.accept() => panic!("stale policy dialed the fallback"),
+                closed = client.read_u8() => assert!(closed.is_err()),
+            }
+            assert_eq!(manager.smart_router_snapshot().blocked_count, 1);
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn strict_switch_cancels_pending_dial_and_live_fallback_and_loopback() {
+        use crate::types::{ProxyEndpoint, ProxyProtocol};
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let loopback = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = TcpListener::bind(("127.0.0.1", 0)).await.unwrap().local_addr().unwrap().port();
+        let manager = crate::manager::GatewayManager::new();
+        manager.set_upstream(UpstreamConfig {
+            primary: Some(ProxyEndpoint {
+                protocol: ProxyProtocol::Http,
+                host: "127.0.0.1".to_owned(),
+                port: upstream.local_addr().unwrap().port(),
+                username: None,
+                password: None,
+            }),
+            backup: None,
+        });
+        let mut policy = SmartRouterPolicy {
+            enabled: true,
+            listen_port: port,
+            reserved_local_ports: vec![port],
+            ..SmartRouterPolicy::default()
+        };
+        manager.sync_smart_router(policy.clone()).await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            let mut active = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            active.write_all(b"CONNECT active.test:443 HTTP/1.1\r\n\r\n").await.unwrap();
+            let (mut peer, _) = upstream.accept().await.unwrap();
+            read_request_header(&mut peer).await.unwrap();
+            peer.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            assert!(read_request_header(&mut active).await.unwrap().starts_with("HTTP/1.1 200"));
+
+            let mut direct = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let req = format!("CONNECT {} HTTP/1.1\r\n\r\n", loopback.local_addr().unwrap());
+            direct.write_all(req.as_bytes()).await.unwrap();
+            let (mut local, _) = loopback.accept().await.unwrap();
+            assert!(read_request_header(&mut direct).await.unwrap().starts_with("HTTP/1.1 200"));
+
+            // Hold CONNECT open so the policy change deterministically races the pending dial.
+            let mut waiting = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            waiting.write_all(b"GET http://pending.test/ HTTP/1.1\r\nHost: pending.test\r\n\r\n").await.unwrap();
+            let (mut pending, _) = upstream.accept().await.unwrap();
+            assert!(read_request_header(&mut pending).await.unwrap().starts_with("CONNECT pending.test:80 "));
+
+            // The speculative SOCKS reply is sent before the router can inspect the ClientHello.
+            let socks = ProxyEndpoint {
+                protocol: ProxyProtocol::Socks5,
+                host: "127.0.0.1".to_owned(),
+                port,
+                username: None,
+                password: None,
+            };
+            let mut sni = crate::dial::dial_hops(&[socks], "10.0.0.1", 443).await.unwrap();
+            policy.fallback_mode = SmartFallbackMode::FailClosedBlock;
+            manager.sync_smart_router(policy.clone()).await.unwrap();
+            // Reopening must not restore any in-flight request from the old policy.
+            policy.fallback_mode = SmartFallbackMode::UpstreamOrDirect;
+            manager.sync_smart_router(policy).await.unwrap();
+            for socket in [
+                &mut pending, &mut waiting, &mut peer, &mut active, &mut local, &mut direct, &mut sni,
+            ] {
+                assert_eq!(socket.read(&mut [0u8; 1]).await.unwrap(), 0);
+            }
+            assert_eq!(manager.smart_router_snapshot().routed_to_fallback_count, 1);
+            assert!(manager.recent_connections(8).iter().all(|c| !c.active));
+        }).await.expect("policy switch should close sockets without waiting for upstream");
+        manager.shutdown_all();
     }
 
     #[tokio::test]

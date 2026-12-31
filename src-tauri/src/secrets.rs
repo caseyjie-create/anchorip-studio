@@ -20,7 +20,8 @@ pub fn secret_storage_mode() -> &'static str {
 /// Seals a single sensitive string using OS user-scoped encryption so plaintext proxy passwords,
 /// Webhook URLs, LAN passwords, and local API tokens are never persisted unencrypted on disk.
 pub fn seal_secret(plain: &str) -> Result<String> {
-    if plain.is_empty() || plain.starts_with(DPAPI_PREFIX) || plain.starts_with(LOCAL_PREFIX) {
+    // In-memory values are plaintext, even when user input happens to start with a disk prefix.
+    if plain.is_empty() {
         return Ok(plain.to_owned());
     }
 
@@ -73,6 +74,10 @@ pub fn seal_secret(plain: &str) -> Result<String> {
 /// Unseals a previously encrypted string; transparently passes through legacy plaintext values
 /// so existing `config.json` files migrate smoothly on the next save.
 pub fn unseal_secret(value: &str) -> String {
+    try_unseal_secret(value).unwrap_or_default()
+}
+
+fn try_unseal_secret(value: &str) -> Result<String> {
     if let Some(b64) = value.strip_prefix(DPAPI_PREFIX) {
         #[cfg(windows)]
         {
@@ -106,40 +111,40 @@ pub fn unseal_secret(value: &str) -> String {
                     let slice = unsafe {
                         std::slice::from_raw_parts(output.pbData, output.cbData as usize)
                     };
-                    let decoded = String::from_utf8_lossy(slice).into_owned();
+                    let decoded = std::str::from_utf8(slice).map(str::to_owned);
                     unsafe {
                         LocalFree(output.pbData as _);
                     }
-                    return decoded;
+                    return Ok(decoded?);
                 }
             }
-            return String::new();
+            anyhow::bail!("Could not decrypt the Windows credential");
         }
         #[cfg(not(windows))]
         {
             let _ = b64;
-            return String::new();
+            anyhow::bail!("Windows credential unavailable on this platform");
         }
     }
 
     if let Some(b64) = value.strip_prefix(LOCAL_PREFIX) {
         #[cfg(not(windows))]
         {
-            return unseal_local_aes(b64).unwrap_or_default();
+            return unseal_local_aes(b64);
         }
         #[cfg(windows)]
         {
             let _ = b64;
-            return String::new();
+            anyhow::bail!("Local credential unavailable on this platform");
         }
     }
 
     // Legacy plaintext value -> return as-is so it gets encrypted on next save
-    value.to_owned()
+    Ok(value.to_owned())
 }
 
 #[cfg(not(windows))]
-fn load_or_create_device_key_at(path: &std::path::Path) -> Result<[u8; 32]> {
+fn device_key_at(path: &std::path::Path, create: bool) -> Result<[u8; 32]> {
     use rand::RngCore;
     use std::fs;
     use std::io::ErrorKind;
@@ -166,7 +171,7 @@ fn load_or_create_device_key_at(path: &std::path::Path) -> Result<[u8; 32]> {
             *cache_guard = Some((path.to_path_buf(), key));
             Ok(key)
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
+        Err(err) if create && err.kind() == ErrorKind::NotFound => {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -190,10 +195,10 @@ fn load_or_create_device_key_at(path: &std::path::Path) -> Result<[u8; 32]> {
 }
 
 #[cfg(not(windows))]
-fn load_or_create_device_key() -> Result<[u8; 32]> {
+fn device_key(create: bool) -> Result<[u8; 32]> {
     use crate::storage::data_dir;
     let path = data_dir()?.join(".device.key");
-    load_or_create_device_key_at(&path)
+    device_key_at(&path, create)
 }
 
 #[cfg(not(windows))]
@@ -202,7 +207,7 @@ fn seal_local_aes(plain: &str) -> Result<String> {
     use aes_gcm::{Aes256Gcm, Nonce};
     use rand::RngCore;
 
-    let key = load_or_create_device_key()?;
+    let key = device_key(true)?;
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| anyhow::anyhow!("cipher init"))?;
     let mut nonce = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut nonce);
@@ -227,7 +232,7 @@ fn unseal_local_aes(b64: &str) -> Result<String> {
     if raw.len() < 13 {
         anyhow::bail!("invalid sealed secret length");
     }
-    let key = load_or_create_device_key()?;
+    let key = device_key(false)?;
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| anyhow::anyhow!("cipher init"))?;
     let pt = cipher
         .decrypt(Nonce::from_slice(&raw[..12]), &raw[12..])
@@ -235,114 +240,65 @@ fn unseal_local_aes(b64: &str) -> Result<String> {
     Ok(String::from_utf8(pt)?)
 }
 
-fn seal_opt(opt: &mut Option<String>) {
-    if let Some(v) = opt.as_deref()
-        && !v.is_empty()
-        && let Ok(sealed) = seal_secret(v)
-    {
-        *opt = Some(sealed);
-    }
-}
-
-fn unseal_opt(opt: &mut Option<String>) {
-    if let Some(v) = opt.as_deref()
-        && !v.is_empty()
-    {
-        *opt = Some(unseal_secret(v));
-    }
-}
-
-fn seal_endpoint(ep: &mut ProxyEndpoint) {
-    seal_opt(&mut ep.username);
-    seal_opt(&mut ep.password);
-}
-
-fn unseal_endpoint(ep: &mut ProxyEndpoint) {
-    unseal_opt(&mut ep.username);
-    unseal_opt(&mut ep.password);
-}
-
-/// Returns a disk-safe clone of `StudioConfig` with every sensitive credential sealed at rest.
-pub fn seal_config_for_disk(cfg: &StudioConfig) -> StudioConfig {
-    let mut out = cfg.clone();
-    if let Ok(s) = seal_secret(&out.api_token) {
-        out.api_token = s;
-    }
-    if let Ok(s) = seal_secret(&out.alerts.webhook_url) {
-        out.alerts.webhook_url = s;
-    }
-    if let Ok(s) = seal_secret(&out.alerts.telegram_chat_id) {
-        out.alerts.telegram_chat_id = s;
-    }
-    if let Some(p) = out.upstream.primary.as_mut() {
-        seal_endpoint(p);
-    }
-    if let Some(b) = out.upstream.backup.as_mut() {
-        seal_endpoint(b);
-    }
-    for line in &mut out.lines {
-        seal_endpoint(&mut line.exit);
-        if let Some(j) = line.jump.as_mut() {
-            seal_endpoint(j);
+// Keep the field list shared so loading and saving can never disagree about which
+// credential failed. Callers only receive the config after every field succeeds.
+fn map_config_secrets(
+    mut cfg: StudioConfig,
+    transform: fn(&str) -> Result<String>,
+) -> Result<StudioConfig> {
+    let map_optional = |field: &mut Option<String>| -> Result<()> {
+        if let Some(value) = field {
+            *value = transform(value)?;
         }
-        if let Some(ssh) = line.ssh_jump.as_mut() {
-            seal_opt(&mut ssh.secret);
-            seal_opt(&mut ssh.key_passphrase);
-        }
-        if let Some(sticky) = line.sticky_session.as_mut()
-            && !sticky.template_username.is_empty()
-            && let Ok(s) = seal_secret(&sticky.template_username)
-        {
-            sticky.template_username = s;
-        }
-        seal_opt(&mut line.lan_password);
+        Ok(())
+    };
+    let map_endpoint = |endpoint: &mut ProxyEndpoint| -> Result<()> {
+        map_optional(&mut endpoint.username)?;
+        map_optional(&mut endpoint.password)
+    };
+
+    cfg.api_token = transform(&cfg.api_token)?;
+    cfg.alerts.webhook_url = transform(&cfg.alerts.webhook_url)?;
+    cfg.alerts.telegram_chat_id = transform(&cfg.alerts.telegram_chat_id)?;
+    map_optional(&mut cfg.proxycheck_api_key)?;
+    map_optional(&mut cfg.ipqs_api_key)?;
+    map_optional(&mut cfg.sync_dir.passphrase)?;
+    map_optional(&mut cfg.smart_router.lan_password)?;
+    map_optional(&mut cfg.remote_panel.signing_secret)?;
+    if let Some(primary) = &mut cfg.upstream.primary {
+        map_endpoint(primary)?;
     }
-    seal_opt(&mut out.smart_router.lan_password);
-    seal_opt(&mut out.remote_panel.signing_secret);
-    seal_opt(&mut out.proxycheck_api_key);
-    seal_opt(&mut out.ipqs_api_key);
-    seal_opt(&mut out.sync_dir.passphrase);
-    out
+    if let Some(backup) = &mut cfg.upstream.backup {
+        map_endpoint(backup)?;
+    }
+    for line in &mut cfg.lines {
+        map_endpoint(&mut line.exit)?;
+        if let Some(jump) = &mut line.jump {
+            map_endpoint(jump)?;
+        }
+        if let Some(ssh) = &mut line.ssh_jump {
+            map_optional(&mut ssh.secret)?;
+            map_optional(&mut ssh.key_passphrase)?;
+        }
+        if let Some(sticky) = &mut line.sticky_session {
+            sticky.template_username = transform(&sticky.template_username)?;
+        }
+        map_optional(&mut line.lan_password)?;
+    }
+    Ok(cfg)
 }
 
-/// Restores all sealed credentials inside a loaded `StudioConfig` back into memory.
-/// Regenerates a fresh non-empty `api_token` if unsealing failed (e.g. cross-user file copy)
-/// so local API Bearer authentication can NEVER degrade to an empty-string comparison.
-pub fn unseal_config_from_disk(mut cfg: StudioConfig) -> StudioConfig {
-    cfg.api_token = unseal_secret(&cfg.api_token);
+pub fn seal_config_for_disk(cfg: &StudioConfig) -> Result<StudioConfig> {
+    map_config_secrets(cfg.clone(), seal_secret)
+}
+
+pub fn unseal_config_from_disk(cfg: StudioConfig) -> Result<StudioConfig> {
+    let mut cfg = map_config_secrets(cfg, try_unseal_secret)
+        .map_err(|_| anyhow::anyhow!("无法解密配置凭据，请使用原账户和原设备密钥恢复"))?;
     if cfg.api_token.trim().is_empty() {
         cfg.api_token = format!("ast_{}", uuid::Uuid::new_v4().simple());
     }
-    cfg.alerts.webhook_url = unseal_secret(&cfg.alerts.webhook_url);
-    cfg.alerts.telegram_chat_id = unseal_secret(&cfg.alerts.telegram_chat_id);
-    unseal_opt(&mut cfg.proxycheck_api_key);
-    unseal_opt(&mut cfg.ipqs_api_key);
-    unseal_opt(&mut cfg.sync_dir.passphrase);
-    unseal_opt(&mut cfg.smart_router.lan_password);
-    unseal_opt(&mut cfg.remote_panel.signing_secret);
-    if let Some(p) = cfg.upstream.primary.as_mut() {
-        unseal_endpoint(p);
-    }
-    if let Some(b) = cfg.upstream.backup.as_mut() {
-        unseal_endpoint(b);
-    }
-    for line in &mut cfg.lines {
-        unseal_endpoint(&mut line.exit);
-        if let Some(j) = line.jump.as_mut() {
-            unseal_endpoint(j);
-        }
-        if let Some(ssh) = line.ssh_jump.as_mut() {
-            unseal_opt(&mut ssh.secret);
-            unseal_opt(&mut ssh.key_passphrase);
-        }
-        if let Some(sticky) = line.sticky_session.as_mut()
-            && !sticky.template_username.is_empty()
-        {
-            sticky.template_username = unseal_secret(&sticky.template_username);
-        }
-        unseal_opt(&mut line.lan_password);
-    }
-    cfg
+    Ok(cfg)
 }
 
 #[cfg(test)]
@@ -352,12 +308,12 @@ mod tests {
     use anchor_gateway::{ChainMode, ProxyProtocol};
 
     #[test]
-    fn regenerates_api_token_when_unseal_fails_or_blank() {
+    fn regenerates_only_blank_api_tokens() {
         let cfg = StudioConfig {
-            api_token: "enc:dpapi:!!!corrupted_blob!!!".to_owned(),
+            api_token: String::new(),
             ..StudioConfig::default()
         };
-        let restored = unseal_config_from_disk(cfg);
+        let restored = unseal_config_from_disk(cfg).unwrap();
         assert!(restored.api_token.starts_with("ast_"));
         assert!(restored.api_token.len() > 16);
     }
@@ -433,7 +389,7 @@ mod tests {
             expected_host_fingerprint: None,
         });
 
-        let sealed = seal_config_for_disk(&cfg);
+        let sealed = seal_config_for_disk(&cfg).unwrap();
         let serialized = serde_json::to_string(&sealed).unwrap();
 
         assert!(!serialized.contains("ast_super_secret_token"));
@@ -448,7 +404,7 @@ mod tests {
         assert!(!serialized.contains("-100987654321"));
         assert!(serialized.contains("enc:"));
 
-        let restored = unseal_config_from_disk(sealed);
+        let restored = unseal_config_from_disk(sealed).unwrap();
         assert_eq!(restored.api_token, "ast_super_secret_token");
         assert_eq!(
             restored.smart_router.lan_password.as_deref(),
@@ -500,9 +456,11 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("anchor_key_test_{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&tmp).unwrap();
         let key_path = tmp.join(".device.key");
+        assert!(device_key_at(&key_path, false).is_err());
+        assert!(!key_path.exists());
         let original = b"12345";
         std::fs::write(&key_path, original).unwrap();
-        let err = load_or_create_device_key_at(&key_path);
+        let err = device_key_at(&key_path, true);
         assert!(err.is_err(), "corrupt key file must return Err");
         let after = std::fs::read(&key_path).unwrap();
         assert_eq!(after.as_slice(), original, "corrupt key file must not be overwritten");

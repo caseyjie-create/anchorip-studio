@@ -64,6 +64,7 @@ function formatFreshness(
 
 export function DashboardView({
   state,
+  trafficSample,
   sitePresets = SITE_ROUTING_PRESETS,
   bi,
   busy,
@@ -91,6 +92,7 @@ export function DashboardView({
   onGoSettingsSection,
 }: {
   state: DashboardState
+  trafficSample?: { elapsedMs: number }
   sitePresets?: SiteRoutingPreset[]
   bi: (zh: string, en: string) => string
   busy: string | null
@@ -104,7 +106,7 @@ export function DashboardView({
   ) => Promise<{ line: FixedLineConfig; report: ProbeReport | null } | null>
   onCreateWorkspace: (ws: WorkspaceConfig) => Promise<WorkspaceConfig | null>
   onLaunchWorkspace: (id: string) => void
-  onBatchUpsertPacRules: (domains: string[], lineId: string, note?: string) => Promise<void>
+  onBatchUpsertPacRules: (domains: string[], lineId: string, note?: string, onlyMissing?: boolean) => Promise<void>
   onBatchDeletePacRules: (domains: string[], label?: string) => Promise<void>
   onToggleLaunchAtLogin?: (enabled: boolean) => Promise<void>
   onCopyText: (text: string, label: string) => void
@@ -158,17 +160,19 @@ export function DashboardView({
   useEffect(() => {
     const now = Date.now()
     const prev = prevTrafficRef.current
-    if (prev && now > prev.ts) {
-      if (totalBytesUp === prev.up && totalBytesDown === prev.down && now - prev.ts < 800) {
+    if (prev && trafficSample?.elapsedMs === 0) {
+      setRates({ upBps: 0, downBps: 0 })
+    } else if (prev && now > prev.ts) {
+      if (!trafficSample && totalBytesUp === prev.up && totalBytesDown === prev.down && now - prev.ts < 800) {
         return
       }
-      const dtSecs = Math.max(0.5, (now - prev.ts) / 1000)
+      const dtSecs = Math.max(0.5, (trafficSample?.elapsedMs ?? now - prev.ts) / 1000)
       const upBps = Math.max(0, Math.round((totalBytesUp - prev.up) / dtSecs))
       const downBps = Math.max(0, Math.round((totalBytesDown - prev.down) / dtSecs))
       setRates({ upBps, downBps })
     }
     prevTrafficRef.current = { ts: now, up: totalBytesUp, down: totalBytesDown }
-  }, [snapshots, totalBytesUp, totalBytesDown])
+  }, [snapshots, totalBytesUp, totalBytesDown, trafficSample])
 
   const activeLine =
     activePoolLines.find((l) => l.id === selectedLineId) ?? activePoolLines[0]

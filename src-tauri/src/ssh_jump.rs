@@ -81,6 +81,17 @@ struct RunningSshBridge {
     task: JoinHandle<()>,
 }
 
+impl RunningSshBridge {
+    fn listening(&self) -> bool {
+        !self.cancel.is_cancelled() && !self.task.is_finished()
+    }
+
+    fn stop(&self) {
+        self.cancel.cancel();
+        self.task.abort();
+    }
+}
+
 pub struct SshJumpSupervisor {
     sync_lock: tokio::sync::Mutex<()>,
     upstream: Arc<RwLock<UpstreamConfig>>,
@@ -130,9 +141,12 @@ impl SshJumpSupervisor {
             let existing_ids: Vec<String> = guard.keys().cloned().collect();
             for id in existing_ids {
                 match desired.get(&id) {
-                    Some(next) if guard.get(&id).is_some_and(|b| b.cfg == *next) => {}
+                    Some(next) if guard.get(&id).is_some_and(|b| b.cfg == *next && b.listening()) => {}
                     _ => {
                         if let Some(old) = guard.remove(&id) {
+                            // Stop every detached listener and its workers before any await.
+                            // A cancelled sync cannot recover them from the map.
+                            old.stop();
                             to_stop.push(old);
                         }
                     }
@@ -146,8 +160,6 @@ impl SshJumpSupervisor {
         }
 
         for old in to_stop {
-            old.cancel.cancel();
-            old.task.abort();
             let _ = timeout(Duration::from_millis(500), old.task).await;
             if let Some(handle) = old.session.write().await.take() {
                 let _ = handle
@@ -262,8 +274,28 @@ impl SshJumpSupervisor {
     /// Returns the internal loopback SOCKS5 endpoint for an SSH-jump line so `GatewayManager`
     /// can dial it transparently as `LineSpec.jump` without bouncing `:18101+`.
     pub fn resolve_jump_endpoint(&self, line_id: &str) -> Option<ProxyEndpoint> {
+        self.resolve_endpoint(line_id, None)
+    }
+
+    pub(crate) fn resolve_matching_jump_endpoint(
+        &self,
+        line_id: &str,
+        expected: &SshJumpConfig,
+    ) -> Option<ProxyEndpoint> {
+        self.resolve_endpoint(line_id, Some(expected))
+    }
+
+    fn resolve_endpoint(
+        &self,
+        line_id: &str,
+        expected: Option<&SshJumpConfig>,
+    ) -> Option<ProxyEndpoint> {
+        // Check and copy under the same lock so a rebind cannot swap in another bridge.
         let guard = self.bridges.read();
         let b = guard.get(line_id)?;
+        if expected.is_some_and(|cfg| cfg != &b.cfg) || !b.listening() {
+            return None;
+        }
         Some(ProxyEndpoint {
             protocol: ProxyProtocol::Socks5,
             host: "127.0.0.1".to_owned(),
@@ -303,8 +335,7 @@ impl SshJumpSupervisor {
     pub fn shutdown_all(&self) {
         let mut guard = self.bridges.write();
         for (_, old) in guard.drain() {
-            old.cancel.cancel();
-            old.task.abort();
+            old.stop();
             if let Ok(sess_guard) = old.session.try_write()
                 && let Some(handle) = sess_guard.clone()
             {
@@ -760,6 +791,50 @@ mod tests {
             created_at: None,
             note: String::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn matching_endpoint_rejects_a_previous_configuration_for_the_same_line() {
+        let sup = SshJumpSupervisor::new();
+        let mut line = sample_ssh_line("bridge", "127.0.0.1");
+        let original = line.ssh_jump.clone().unwrap();
+        sup.sync_lines(std::slice::from_ref(&line)).await.unwrap();
+        let mut next = original.clone();
+        next.secret = Some("synthetic-new".into());
+        assert!(sup.resolve_matching_jump_endpoint(&line.id, &original).is_some());
+        assert!(sup.resolve_matching_jump_endpoint(&line.id, &next).is_none());
+        line.ssh_jump = Some(next.clone());
+        sup.sync_lines(std::slice::from_ref(&line)).await.unwrap();
+        assert!(sup.resolve_matching_jump_endpoint(&line.id, &original).is_none());
+        assert!(sup.resolve_matching_jump_endpoint(&line.id, &next).is_some());
+        sup.bridges.read().get(&line.id).unwrap().stop();
+        assert!(sup.resolve_matching_jump_endpoint(&line.id, &next).is_none());
+        sup.sync_lines(std::slice::from_ref(&line)).await.unwrap();
+        assert!(sup.resolve_matching_jump_endpoint(&line.id, &next).is_some());
+    }
+
+    #[tokio::test]
+    async fn cancelling_sync_revokes_all_removed_bridges_before_waiting() {
+        let sup = SshJumpSupervisor::new();
+        let lines = [
+            sample_ssh_line("first", "127.0.0.1"),
+            sample_ssh_line("second", "127.0.0.1"),
+        ];
+        sup.sync_lines(&lines).await.unwrap();
+        let workers: Vec<_> = sup
+            .bridges
+            .read()
+            .values()
+            .map(|bridge| bridge.cancel.child_token())
+            .collect();
+        assert_eq!(workers.len(), 2);
+        tokio::select! {
+            biased;
+            res = sup.sync_lines(&[]) => res.unwrap(),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(sup.statuses().is_empty());
+        assert!(workers.iter().all(CancellationToken::is_cancelled));
     }
 
     #[tokio::test]

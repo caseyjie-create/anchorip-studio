@@ -18,7 +18,7 @@ use crate::manager::RunningLine;
 use crate::process::lookup_local_process;
 use crate::protocol::{
     INBOUND_HANDSHAKE_TIMEOUT, parse_host_port, parse_http_url, read_request_header,
-    relay_and_track_with_options, rewrite_plain_http_request,
+    relay_and_track_with_options, rewrite_plain_http_request, write_before_relay,
 };
 use crate::types::{ConnectionRecord, LineGateState, UpstreamConfig};
 use anyhow::{Context, Result, bail};
@@ -540,6 +540,7 @@ async fn forward_lease_request(
     let conn_id = Uuid::new_v4().to_string();
     let started_at = Utc::now();
     let dial_res = tokio::select! {
+        biased;
         _ = target_cancel.cancelled() => {
             reject(
                 client,
@@ -592,18 +593,19 @@ async fn forward_lease_request(
         }
     };
 
-    if is_socks {
-        client
-            .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-            .await?;
+    let reply: &[u8] = if is_socks {
+        &[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
     } else if is_http_connect {
-        client
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await?;
+        b"HTTP/1.1 200 Connection Established\r\n\r\n"
+    } else {
+        &[]
+    };
+    if !reply.is_empty() {
+        write_before_relay(&mut client, reply, &target_cancel, Some(&lease.cancel)).await?;
     }
     let initial_up = prefix_buf.len() as u64;
     if !prefix_buf.is_empty() {
-        outcome.stream.write_all(&prefix_buf).await?;
+        write_before_relay(&mut outcome.stream, &prefix_buf, &target_cancel, Some(&lease.cancel)).await?;
         let _ = lease.record_chunk(initial_up);
     }
 

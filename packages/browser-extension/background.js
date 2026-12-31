@@ -6,6 +6,7 @@ const ALARM_NAME = 'anchorip-studio-pac-sync'
 const STALE_PROBE_SECS = 300
 const OBSERVE_CACHE_TTL_MS = 2500
 const observeCache = new Map()
+let syncGeneration = 0
 
 function parseIpv4Uint(ip) {
   const parts = String(ip || '').trim().split('.')
@@ -71,9 +72,9 @@ function findActiveTempRoute(hostname, status) {
   return (
     status.tempRoutes.find((r) => {
       if (!r?.pattern || !r?.lineId) return false
-      if (r.expiresAt) {
+      if (r.expiresAt != null) {
         const exp = Date.parse(r.expiresAt)
-        if (Number.isFinite(exp) && exp <= now) return false
+        if (!(exp > now)) return false
       }
       return domainMatches(hostname, r.pattern)
     }) || null
@@ -142,26 +143,27 @@ function probeAgeSeconds(probe) {
   return Math.max(0, Math.floor((Date.now() - ts) / 1000))
 }
 
+function matchedRoute(hostname, status) {
+  const temp = findActiveTempRoute(hostname, status)
+  if (temp) return temp
+  if (isBypassedHost(hostname, status)) return null
+  return Array.isArray(status?.pacRules)
+    ? status.pacRules.find((r) => r.enabled && domainMatches(hostname, r.domain))
+    : null
+}
+
 function computeTabBadge(
   hostname,
   status,
   pacEnabled,
   sovereignty,
-  recentHitCount = 0,
+  observedLineId = null,
   studioOnline = true,
 ) {
   if (!hostname || !status) {
     return { text: '', color: '#059669' }
   }
-  const tempMatched = findActiveTempRoute(hostname, status)
-  if (!tempMatched && isBypassedHost(hostname, status)) {
-    return { text: '', color: '#64748b' }
-  }
-  const matched = tempMatched
-    ? { domain: tempMatched.pattern, lineId: tempMatched.lineId }
-    : Array.isArray(status.pacRules)
-      ? status.pacRules.find((r) => r.enabled && domainMatches(hostname, r.domain))
-      : null
+  const matched = matchedRoute(hostname, status)
   if (!matched) {
     return { text: '', color: '#059669' }
   }
@@ -197,7 +199,7 @@ function computeTabBadge(
     return { text: `${cc}?`, color: '#d97706' }
   }
   // Emerald green ONLY when real traffic hit the gateway; cobalt blue when rule armed & fresh
-  return { text: cc, color: recentHitCount > 0 ? '#059669' : '#2563eb' }
+  return { text: cc, color: observedLineId === matched.lineId ? '#059669' : '#2563eb' }
 }
 
 async function applyPacScript(pacScript) {
@@ -210,23 +212,23 @@ async function applyPacScript(pacScript) {
   })
 }
 
-async function fetchRecentGatewayHits(hostname, studioPort, studioToken) {
-  if (!hostname || !studioToken) return 0
+async function fetchRecentGatewayHits(hostname, lineId, studioPort, studioToken) {
+  if (!hostname || !lineId || !studioToken) return 0
   const now = Date.now()
-  const cacheKey = `${Number(studioPort) || 18199}:${hostname}`
+  const cacheKey = `${Number(studioPort) || 18199}:${lineId}:${hostname}`
   const cached = observeCache.get(cacheKey)
   if (cached && now - cached.ts < OBSERVE_CACHE_TTL_MS) {
     return cached.hits
   }
   try {
-    const since = now - 5 * 60_000
+    const since = now - globalThis.AnchorPacBuilder.OBSERVE_WINDOW_MS
     const res = await fetch(
-      `http://127.0.0.1:${Number(studioPort) || 18199}/api/v1/observe?domain=${encodeURIComponent(hostname)}&since=${since}`,
+      `http://127.0.0.1:${Number(studioPort) || 18199}/api/v1/observe?domain=${encodeURIComponent(hostname)}&since=${since}&routeHits=1`,
       { headers: { Authorization: `Bearer ${studioToken}` } },
     )
     if (!res.ok) return 0
     const data = await res.json()
-    const hits = Array.isArray(data.connections) ? data.connections.length : 0
+    const hits = globalThis.AnchorPacBuilder.recentRouteHitCount(data, hostname, lineId)
     if (observeCache.size > 128) observeCache.clear()
     observeCache.set(cacheKey, { ts: now, hits })
     return hits
@@ -247,23 +249,18 @@ async function updateBadgeForTab(tab) {
   const studioOnline = stored.studioOnline !== false
   const host = extractHostname(tab.url)
   const sovereignty = await checkProxySovereignty()
-  let recentHits = 0
-  if (
-    studioOnline &&
-    host &&
-    stored.pacEnabled &&
-    sovereignty.ownedByUs &&
-    (findActiveTempRoute(host, stored.lastStatus) ||
-      stored.lastStatus?.pacRules?.some((r) => r.enabled && domainMatches(host, r.domain)))
-  ) {
-    recentHits = await fetchRecentGatewayHits(host, stored.studioPort, stored.studioToken)
+  let observedLineId = null
+  const lineId = matchedRoute(host, stored.lastStatus)?.lineId
+  if (studioOnline && host && lineId && stored.pacEnabled && sovereignty.ownedByUs) {
+    const hits = await fetchRecentGatewayHits(host, lineId, stored.studioPort, stored.studioToken)
+    if (hits > 0) observedLineId = lineId
   }
   const { text, color } = computeTabBadge(
     host,
     stored.lastStatus,
     Boolean(stored.pacEnabled),
     sovereignty,
-    recentHits,
+    observedLineId,
     studioOnline,
   )
   try {
@@ -288,24 +285,23 @@ async function refreshActiveTabBadge() {
 }
 
 async function syncWithStudio() {
-  const { studioPort, studioToken, pacEnabled, lastPacHash } = await chrome.storage.local.get([
-    'studioPort',
-    'studioToken',
-    'pacEnabled',
-    'lastPacHash',
-  ])
-  if (!studioToken) return null
+  const generation = ++syncGeneration
+  const keys = ['studioPort', 'studioToken', 'pacEnabled', 'lastPacHash']
+  const original = await chrome.storage.local.get(keys)
+  const { studioPort, studioToken, pacEnabled, lastPacHash } = original
+  if (!studioToken || generation !== syncGeneration) return null
+  // An alarm can overlap an explicit sync, a popup PAC change or a new desktop pairing.
+  const stillCurrent = async () => {
+    const current = await chrome.storage.local.get(keys)
+    return generation === syncGeneration && keys.every(key => current[key] === original[key])
+  }
 
   const port = Number(studioPort) || 18199
   try {
     const res = await fetch(`http://127.0.0.1:${port}/api/v1/status`, {
       headers: { Authorization: `Bearer ${studioToken}` },
     })
-    if (!res.ok) {
-      await chrome.storage.local.set({ studioOnline: false })
-      await refreshActiveTabBadge()
-      return null
-    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
     const rawStatus = await res.json()
     const pacBuilder = typeof globalThis !== 'undefined' ? globalThis.AnchorPacBuilder : null
     const status = pacBuilder ? pacBuilder.stripRemotePacFields(rawStatus) : rawStatus
@@ -313,6 +309,7 @@ async function syncWithStudio() {
 
     const localPac = pacBuilder ? pacBuilder.buildLocalPacFromStatus(status) : null
     const nextHash = localPac?.pacHash || ''
+    if (!(await stillCurrent())) return null
     if (
       pacEnabled &&
       !sovereignty.hijackedByOther &&
@@ -321,6 +318,7 @@ async function syncWithStudio() {
     ) {
       await applyPacScript(localPac.pacScript)
       sovereignty = await checkProxySovereignty()
+      if (!(await stillCurrent())) return null
     }
 
     await chrome.storage.local.set({
@@ -333,6 +331,7 @@ async function syncWithStudio() {
     await refreshActiveTabBadge()
     return status
   } catch {
+    if (!(await stillCurrent())) return null
     await chrome.storage.local.set({ studioOnline: false })
     await refreshActiveTabBadge()
     return null

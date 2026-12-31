@@ -7,6 +7,36 @@ From `v1.3.3` onward, every GitHub Release automatically embeds the matching bil
 
 ---
 
+## [1.3.4] - 2026-12-31
+
+### 中文更新说明
+
+本次更新重点降低 Windows 退回托盘后的内存占用，并修复急停、换线和端口复用时的状态问题。手动安装浏览器扩展的用户，请同时更新 [v1.3.4 发布页](https://github.com/caseyjie-create/anchorip-studio/releases/tag/v1.3.4) 中对应的扩展包。
+
+- **急停后保持暂停。** 保存此前打开的表单、同步配置或热备自动接管，都不会撤销急停。智能分流切换到「严格白名单阻断」时，也会切断未匹配规则的现有连接。
+- **换出口后重新核验。** 首次锁定 IP 或地区需要两个独立来源确认同一出口。暂停期间更换出口后，旧体检结果失效。检测到漂移后，即使下次体检失败或重启应用，专线仍保持锁定。
+- **Windows 退托盘更省内存。** 未操作的空闲总览可以释放窗口，后台守护和托盘急停继续工作。编辑过的页面保留未保存输入和隐私打码状态。录制规则或执行操作时暂缓休眠。
+- **减少重复工作。** 总览只刷新变化的数据，后台优先巡检受保护的专线。规则录制器支持分页，达到 4,096 组记录时自动暂停并保留最后一批，方便先保存再继续。
+- **保护配置和草稿。** 配置读取或凭据解密失败时保留原文件。新建专线后，体检不会再选中同名旧专线。后台刷新也会保留未保存的 MCP 设置。
+- **分流更准确。** 补全网站套件只添加缺失的规则，保留已有绑定和禁用项。临时规则到期后，新请求自动按原有规则匹配。Firefox 容器和命令行工具会复核专线与端口，避免误用已分配给其他专线的旧端口。
+
+> **Windows 单机实测** · 使用 24 条模拟专线，仅本机回环。退托盘 9 秒后开始采样，75 至 79 秒内采集 19 次。应用及其 WebView2 子进程的专用驻留内存平均为 **6.6 MiB**（空闲总览）和 **22.0 MiB**（设置页有未保存输入）。从请求重开到总览可用约需 0.55 秒。实际占用随环境和负载变化，这些均值不代表上限。
+
+### English Release Notes
+
+This update reduces memory use in the Windows tray and fixes issues with emergency stops, exit changes and port reuse. If you installed a browser extension manually, update it separately using the matching package on the [v1.3.4 release page](https://github.com/caseyjie-create/anchorip-studio/releases/tag/v1.3.4).
+
+- **Emergency stops stay in effect.** Saving an older form, syncing settings or triggering automatic failover can no longer undo a stop. Switching Smart Routing to Strict Fail-Closed also cuts off existing connections that matched no rule.
+- **New exits require fresh checks.** Two independent sources must agree on the exit before the first IP or region lock. Changing the exit while paused invalidates earlier checks. A drift lock survives a failed follow-up check or an app restart.
+- **Lower memory use in the Windows tray.** Studio can release an untouched, idle dashboard while background protection and emergency stop remain available. Edited pages retain unsaved input and privacy masking. Recording rules or running a task delays suspension.
+- **Less background work.** The dashboard refreshes only changed data. Protected lines get priority during checks. The rule recorder now paginates results and pauses at 4,096 groups, keeping the final batch so you can save it.
+- **Safer settings and drafts.** Studio preserves the original file if it cannot read the configuration or decrypt credentials. Checks now target the newly created line even if another line has the same name. Background refreshes preserve unsaved MCP settings.
+- **More accurate routing.** Completing a site bundle adds only missing rules and preserves existing assignments and disabled entries. New requests follow the original rules as soon as a temporary override expires. Firefox containers and the CLI verify line and port assignments to avoid using a reassigned port.
+
+> **Windows measurement** · One PC, 24 simulated lines, loopback traffic only. Starting 9 seconds after closing the window to the tray, we took 19 samples over 75–79 seconds. The combined private working set of Studio and its WebView2 child processes averaged **6.6 MiB** with an idle dashboard and **22.0 MiB** with unsaved settings. The dashboard took about 0.55 seconds to reopen. Actual usage can be higher depending on the system and workload.
+
+---
+
 ## [1.3.3] - 2026-12-29
 
 ### 中文更新说明（LTS 长期稳定封板版）

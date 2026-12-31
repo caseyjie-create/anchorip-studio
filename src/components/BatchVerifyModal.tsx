@@ -3,6 +3,7 @@ import { CheckCircle2, Download, ShieldAlert, Sparkles, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { batchVerifyProxies, isTauri } from '../api'
 import { maskFreeTextIpsAndPorts, maskIpDisplay } from '../data/geo-places'
+import { canInitializeBaseline } from '../utils/line-verification'
 import type {
   BatchVerifyCandidateResult,
   BatchVerifySummary,
@@ -81,6 +82,7 @@ export function BatchVerifyModal({
     } else if (!open && prevOpenRef.current) {
       runIdRef.current += 1
       setRunning(false)
+      setSummary(null)
     }
     prevOpenRef.current = open
   }, [open, defaultChainMode])
@@ -123,11 +125,11 @@ export function BatchVerifyModal({
     try {
       const res = await batchVerifyProxies(rawText, chainMode)
       if (runIdRef.current !== runId) return
-      setSummary(res)
       const rec = new Set<number>()
       for (const item of res.results) {
-        if (item.recommendedImport) rec.add(item.index)
+        if (item.recommendedImport && canInitializeBaseline(item.report)) rec.add(item.index)
       }
+      setSummary({ ...res, recommendedCount: rec.size })
       setSelectedIndices(rec)
     } catch (e) {
       if (runIdRef.current !== runId) return
@@ -298,7 +300,11 @@ export function BatchVerifyModal({
             <select
               className="select"
               value={chainMode}
-              onChange={(e) => setChainMode(e.target.value as ChainMode)}
+              disabled={running || importing}
+              onChange={(e) => {
+                setChainMode(e.target.value as ChainMode)
+                setSummary(null)
+              }}
             >
               <option value="upstreamChain">{bi('常规两跳（经本机上游）', '2-Hop via Local Upstream')}</option>
               <option value="direct">{bi('海外直连模式', 'Direct Mode')}</option>
@@ -308,7 +314,7 @@ export function BatchVerifyModal({
             <button
               type="button"
               className="btn btn-primary"
-              disabled={running || !rawText.trim()}
+              disabled={running || importing || !rawText.trim()}
               onClick={() => void handleRunVerify()}
               style={{ marginTop: 20 }}
             >
@@ -326,7 +332,11 @@ export function BatchVerifyModal({
           className="input mono"
           rows={5}
           value={rawText}
-          onChange={(e) => setRawText(e.target.value)}
+          disabled={running || importing}
+          onChange={(e) => {
+            setRawText(e.target.value)
+            setSummary(null)
+          }}
           placeholder={bi(
             '每行一条，支持 socks5://user:pass@ip:port#备注 或 ip:port:user:pass\n例如：\nsocks5://u1:p1@203.0.113.10:12321#US-01\n203.0.113.11:12321:u2:p2',
             'One proxy per line (socks5://user:pass@ip:port or ip:port:user:pass)',
@@ -466,8 +476,11 @@ export function BatchVerifyModal({
                       </td>
                       <td>
                         <div className="row-actions" style={{ gap: 4, flexWrap: 'wrap' }}>
-                          {item.recommendedImport && (
+                          {item.recommendedImport && canInitializeBaseline(item.report) && (
                             <span className="pill pill-ok">{bi('推荐导入', 'Clean')}</span>
+                          )}
+                          {item.report.ok && !item.report.dualSourceMatch && !item.report.rotationDetected && (
+                            <span className="pill pill-warn">{bi('单源响应，待复测', 'Single source. Retest.')}</span>
                           )}
                           {item.duplicateInBatch && (
                             <span className="pill pill-error">{bi('批次重复 IP', 'Dup in Batch')}</span>
