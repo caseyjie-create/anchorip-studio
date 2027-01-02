@@ -13,7 +13,7 @@
 [![Zero VPN Core](https://img.shields.io/badge/Architecture-Zero%20VPN%20Core%20%7C%20Zero%20SysProxy%20Hijack-0ea5e9)](#security-privacy--license)
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0-64748b)](./LICENSE)
 
-⬇️ **[⚡ Windows x64 (v1.3.4 · 8.19 MiB)](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.4/AnchorIP-Studio_1.3.4_x64-setup.exe)** · **[🍎 macOS Apple Silicon (10.98 MiB)](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.4/AnchorIP-Studio_1.3.4_aarch64.dmg)** · **[💻 macOS Intel (11.78 MiB)](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.4/AnchorIP-Studio_1.3.4_x64.dmg)** · **[Extensions, release notes and SHA-256](https://github.com/caseyjie-create/anchorip-studio/releases/tag/v1.3.4)**
+⬇️ **[⚡ Windows x64 (v1.3.5)](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.5/AnchorIP-Studio_1.3.5_x64-setup.exe)** · **[🍎 macOS Apple Silicon (v1.3.5)](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.5/AnchorIP-Studio_1.3.5_aarch64.dmg)** · **[💻 macOS Intel (v1.3.5)](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.5/AnchorIP-Studio_1.3.5_x64.dmg)** · **[Extensions, release notes and SHA-256](https://github.com/caseyjie-create/anchorip-studio/releases/tag/v1.3.5)**
 
 🍺 **macOS 1-Line Install (Homebrew)**: `brew install --cask caseyjie-create/tap/anchorip-studio`
 
@@ -30,7 +30,7 @@
 </p>
 
 > [!TIP]
-> **New in v1.3.4** · Studio uses less memory in the Windows tray and keeps unsaved edits. The dashboard map now shows complete routes and corrects misplaced cities. Long names, menus and monitor tables fit smaller windows. Emergency stops, drift locks and failover handling are more reliable. [Read the release notes](./CHANGELOG.md) · [Explore all features](https://anchor-ip.cc/en/features/)
+> **New in v1.3.5 (UI 4.0)** · Redesigned 3-group 8-item navigation + Settings footer (with `v1.4` Router Gateway preview), Live Running-App Socket Radar, Google Antigravity & AI Desktop Client 1-click fixed-IP launch (39 site presets), zero-code 1-click Chrome/Edge/Firefox extension pairing with offline anti-leak lock, smart monitor diagnostics, and macOS `⌘K`/`zsh` parity. [Read the release notes](./CHANGELOG.md) · [Explore all features](https://anchor-ip.cc/en/features/)
 
 ---
 
@@ -182,8 +182,8 @@ flowchart LR
 ## 🚀 Quick Start (60 Seconds)
 
 1. **Install**:
-   - **Windows x64**: **[⚡ Direct Download v1.3.4 (WebView2 bootstrapper included)](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.4/AnchorIP-Studio_1.3.4_x64-setup.exe)** or visit [anchor-ip.cc/en/download/](https://anchor-ip.cc/en/download/) / [GitHub Releases](https://github.com/caseyjie-create/anchorip-studio/releases/latest) (no admin required).
-   - **macOS (Apple Silicon M1–M4 / Intel)**: Install cleanly via Homebrew (auto-strips quarantine for a zero-prompt first launch): `brew install --cask caseyjie-create/tap/anchorip-studio`, or download **[Apple Silicon DMG](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.4/AnchorIP-Studio_1.3.4_aarch64.dmg)** / **[Intel DMG](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.4/AnchorIP-Studio_1.3.4_x64.dmg)** directly (if macOS Sequoia flags an ad-hoc build as damaged, run once: `xattr -cr "/Applications/AnchorIP Studio.app"`).
+   - **Windows x64**: **[⚡ Direct Download v1.3.5 (WebView2 bootstrapper included)](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.5/AnchorIP-Studio_1.3.5_x64-setup.exe)** or visit [anchor-ip.cc/en/download/](https://anchor-ip.cc/en/download/) / [GitHub Releases](https://github.com/caseyjie-create/anchorip-studio/releases/latest) (no admin required).
+   - **macOS (Apple Silicon M1–M4 / Intel)**: Install cleanly via Homebrew (auto-strips quarantine for a zero-prompt first launch): `brew install --cask caseyjie-create/tap/anchorip-studio`, or download **[Apple Silicon DMG](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.5/AnchorIP-Studio_1.3.5_aarch64.dmg)** / **[Intel DMG](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.5/AnchorIP-Studio_1.3.5_x64.dmg)** directly (if macOS Sequoia flags an ad-hoc build as damaged, run once: `xattr -cr "/Applications/AnchorIP Studio.app"`).
 2. **Add a Static Residential IP**: Paste any proxy string (`socks5://...`, `http://...`, `ip:port:user:pass`) → pick **2-Hop via Local Proxy** (no VPS needed) or **Direct Mode** → automatic 5-point verification & Exact IP Lock.
 3. **Pick Your Workflow**:
    - **Track A (IDE / Safari / CLI / WSL2 / Docker)**: Enable the **`:18100` Smart Router**, tick Claude / ChatGPT / Stripe, and point your tools to `http://127.0.0.1:18100` (or run `anchor run -- claude`);
