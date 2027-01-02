@@ -64,27 +64,47 @@ fn is_virtual_or_tun_adapter_desc(desc_lower: &str) -> bool {
 }
 
 #[cfg(windows)]
+fn utf16_ptr_to_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    unsafe {
+        while len < 1024 && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+            .trim()
+            .to_owned()
+    }
+}
+
+#[cfg(windows)]
 fn discover_physical_egress_nic_uncached() -> Option<PhysicalEgressNic> {
     use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
-    use windows_sys::Win32::NetworkManagement::IpHelper::{GetAdaptersInfo, IP_ADAPTER_INFO};
-
-    let cstr = |arr: &[i8]| -> String {
-        let bytes: Vec<u8> = arr.iter().take_while(|&&b| b != 0).map(|&b| b as u8).collect();
-        String::from_utf8_lossy(&bytes).trim().to_owned()
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_INCLUDE_GATEWAYS, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
     };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 
-    let mut size: u32 = 0;
-    let first = unsafe { GetAdaptersInfo(std::ptr::null_mut(), &mut size) };
-    if (first != ERROR_BUFFER_OVERFLOW && first != NO_ERROR) || size == 0 {
-        return None;
-    }
+    let flags = GAA_FLAG_INCLUDE_GATEWAYS;
+    let mut size: u32 = 16 * 1024;
     let mut buf = Vec::<u64>::new();
     let mut rc = ERROR_BUFFER_OVERFLOW;
-    for _ in 0..2 {
+    for _ in 0..3 {
         let cap_u64 = (size as usize).saturating_add(512).div_ceil(8);
         buf = vec![0u64; cap_u64];
         let mut buf_bytes = (buf.len() * 8) as u32;
-        rc = unsafe { GetAdaptersInfo(buf.as_mut_ptr().cast::<IP_ADAPTER_INFO>(), &mut buf_bytes) };
+        rc = unsafe {
+            GetAdaptersAddresses(
+                AF_INET as u32,
+                flags,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                &mut buf_bytes,
+            )
+        };
         if rc == ERROR_BUFFER_OVERFLOW && buf_bytes > 0 {
             size = buf_bytes;
             continue;
@@ -95,59 +115,153 @@ fn discover_physical_egress_nic_uncached() -> Option<PhysicalEgressNic> {
         return None;
     }
 
-    let mut ptr = buf.as_ptr().cast::<IP_ADAPTER_INFO>();
+    let mut best: Option<(u32, PhysicalEgressNic)> = None;
+    let mut ptr = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
     while !ptr.is_null() {
         let adapter = unsafe { &*ptr };
-        let desc_lower = cstr(&adapter.Description).to_ascii_lowercase();
-        if !is_virtual_or_tun_adapter_desc(&desc_lower) {
-            let gw_str = cstr(&adapter.GatewayList.IpAddress.String);
-            let gw_ip = gw_str.parse::<Ipv4Addr>().ok().filter(|ip| {
-                !ip.is_unspecified()
-                    && !ip.is_loopback()
-                    && !is_fake_ip_tun_range(IpAddr::V4(*ip))
-            });
-            if let Some(gw) = gw_ip {
-                let mut addr_ptr: *const _ = &adapter.IpAddressList;
-                while !addr_ptr.is_null() {
-                    let item = unsafe { &*addr_ptr };
-                    if let Ok(ip) = cstr(&item.IpAddress.String).parse::<Ipv4Addr>() {
-                        let o = ip.octets();
-                        let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
-                        if !ip.is_loopback()
-                            && !ip.is_unspecified()
-                            && !ip.is_link_local()
+        let if_index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
+        if adapter.OperStatus == IfOperStatusUp && adapter.IfType != 24 && if_index > 0 {
+            let desc_lower = utf16_ptr_to_string(adapter.Description).to_ascii_lowercase();
+            let friendly_lower = utf16_ptr_to_string(adapter.FriendlyName).to_ascii_lowercase();
+            if !is_virtual_or_tun_adapter_desc(&desc_lower)
+                && !is_virtual_or_tun_adapter_desc(&friendly_lower)
+            {
+                let mut gw_ip: Option<Ipv4Addr> = None;
+                let mut gw_ptr = adapter.FirstGatewayAddress;
+                while !gw_ptr.is_null() {
+                    let gw = unsafe { &*gw_ptr };
+                    let sa = gw.Address.lpSockaddr;
+                    if !sa.is_null() && unsafe { (*sa).sa_family } == AF_INET {
+                        let sin = unsafe { &*sa.cast::<SOCKADDR_IN>() };
+                        let ip = Ipv4Addr::from(unsafe { sin.sin_addr.S_un.S_addr }.to_ne_bytes());
+                        if !ip.is_unspecified()
+                            && !ip.is_loopback()
                             && !is_fake_ip_tun_range(IpAddr::V4(ip))
-                            && !is_cgnat
                         {
-                            return Some(PhysicalEgressNic {
-                                local_ip: ip,
-                                if_index: adapter.Index,
-                                gateway_ip: Some(gw),
-                            });
+                            gw_ip = Some(ip);
+                            break;
                         }
                     }
-                    addr_ptr = item.Next;
+                    gw_ptr = gw.Next;
+                }
+                if let Some(gw) = gw_ip {
+                    let mut uni_ptr = adapter.FirstUnicastAddress;
+                    while !uni_ptr.is_null() {
+                        let uni = unsafe { &*uni_ptr };
+                        let sa = uni.Address.lpSockaddr;
+                        if !sa.is_null() && unsafe { (*sa).sa_family } == AF_INET {
+                            let sin = unsafe { &*sa.cast::<SOCKADDR_IN>() };
+                            let ip =
+                                Ipv4Addr::from(unsafe { sin.sin_addr.S_un.S_addr }.to_ne_bytes());
+                            if !ip.is_loopback()
+                                && !ip.is_unspecified()
+                                && !ip.is_link_local()
+                                && !is_fake_ip_tun_range(IpAddr::V4(ip))
+                            {
+                                let candidate = PhysicalEgressNic {
+                                    local_ip: ip,
+                                    if_index,
+                                    gateway_ip: Some(gw),
+                                };
+                                let metric = adapter.Ipv4Metric;
+                                if best.as_ref().is_none_or(|(m, _)| metric < *m) {
+                                    best = Some((metric, candidate));
+                                }
+                                break;
+                            }
+                        }
+                        uni_ptr = uni.Next;
+                    }
                 }
             }
         }
         ptr = adapter.Next;
     }
-    None
+    best.map(|(_, nic)| nic)
 }
 
 #[cfg(target_os = "macos")]
 fn discover_physical_egress_nic_uncached() -> Option<PhysicalEgressNic> {
-    let ip = crate::detect_lan_ipv4()?.parse::<Ipv4Addr>().ok()?;
-    Some(PhysicalEgressNic {
-        local_ip: ip,
-        if_index: 0,
-        gateway_ip: None,
-    })
+    use std::ffi::CStr;
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut head) } != 0 || head.is_null() {
+        return None;
+    }
+    const SKIP_PREFIXES: &[&str] = &[
+        "utun", "tun", "tap", "ppp", "ipsec", "gif", "stf", "bridge", "awdl", "llw", "lo",
+        "vmenet",
+    ];
+    let mut best: Option<(u8, PhysicalEgressNic)> = None;
+    let mut cur = head;
+    while !cur.is_null() {
+        let ifa = unsafe { &*cur };
+        let flags = ifa.ifa_flags as i32;
+        let is_up_running =
+            (flags & (libc::IFF_UP | libc::IFF_RUNNING)) == (libc::IFF_UP | libc::IFF_RUNNING);
+        let is_loop_or_p2p = (flags & (libc::IFF_LOOPBACK | libc::IFF_POINTOPOINT)) != 0;
+        if is_up_running
+            && !is_loop_or_p2p
+            && !ifa.ifa_name.is_null()
+            && !ifa.ifa_addr.is_null()
+            && unsafe { (*ifa.ifa_addr).sa_family } == libc::AF_INET as libc::sa_family_t
+        {
+            let name = unsafe { CStr::from_ptr(ifa.ifa_name) }
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            if !SKIP_PREFIXES.iter().any(|p| name.starts_with(p)) {
+                let sin = unsafe { &*ifa.ifa_addr.cast::<libc::sockaddr_in>() };
+                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                let if_index = unsafe { libc::if_nametoindex(ifa.ifa_name) };
+                if if_index > 0 && crate::is_usable_lan_ipv4(ip) {
+                    let priority = if name == "en0" {
+                        0
+                    } else if name.starts_with("en") {
+                        1
+                    } else {
+                        2
+                    };
+                    let cand = PhysicalEgressNic {
+                        local_ip: ip,
+                        if_index,
+                        gateway_ip: None,
+                    };
+                    if best.as_ref().is_none_or(|(p, _)| priority < *p) {
+                        best = Some((priority, cand));
+                    }
+                }
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+    unsafe { libc::freeifaddrs(head) };
+    best.map(|(_, nic)| nic)
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_bound_if(raw_fd: std::os::fd::RawFd, if_index: u32) {
+    if if_index == 0 {
+        return;
+    }
+    const IP_BOUND_IF: libc::c_int = 25;
+    let idx: libc::c_uint = if_index;
+    unsafe {
+        let _ = libc::setsockopt(
+            raw_fd,
+            libc::IPPROTO_IP,
+            IP_BOUND_IF,
+            (&idx as *const libc::c_uint).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+        );
+    }
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
 fn discover_physical_egress_nic_uncached() -> Option<PhysicalEgressNic> {
     None
+}
+
+pub(crate) fn discover_physical_lan_ipv4() -> Option<Ipv4Addr> {
+    discover_physical_egress_nic().map(|n| n.local_ip)
 }
 
 fn discover_physical_egress_nic() -> Option<PhysicalEgressNic> {
@@ -241,30 +355,105 @@ fn skip_dns_name(buf: &[u8], mut offset: usize) -> Option<usize> {
     }
 }
 
-/// Safely parses A records from an RFC 1035 DNS response, dropping Fake-IP (`198.18.0.0/15`),
-/// loopback, and unspecified addresses. Zero `unsafe` code; strictly bounds-checked.
-pub(crate) fn parse_dns_a_response(buf: &[u8], expected_txid: u16) -> Vec<Ipv4Addr> {
+#[derive(Debug, Default)]
+struct DnsParseOutcome {
+    ips: Vec<Ipv4Addr>,
+    truncated: bool,
+    definitive_empty: bool,
+}
+
+fn decode_dns_name(buf: &[u8], mut offset: usize) -> Option<(String, usize)> {
+    let mut labels = Vec::new();
+    let mut jumps = 0u8;
+    let mut jumped = false;
+    let mut end_offset = 0usize;
+    loop {
+        let len = *buf.get(offset)?;
+        if len == 0 {
+            let next = if jumped { end_offset } else { offset + 1 };
+            return Some((labels.join("."), next));
+        }
+        if (len & 0xC0) == 0xC0 {
+            if jumps >= 10 {
+                return None;
+            }
+            let b2 = *buf.get(offset + 1)?;
+            let ptr = (((len & 0x3F) as usize) << 8) | (b2 as usize);
+            if ptr >= buf.len() {
+                return None;
+            }
+            if !jumped {
+                end_offset = offset + 2;
+                jumped = true;
+            }
+            offset = ptr;
+            jumps += 1;
+            continue;
+        }
+        if (len & 0xC0) != 0 {
+            return None;
+        }
+        let start = offset + 1;
+        let end = start.checked_add(len as usize)?;
+        if end > buf.len() {
+            return None;
+        }
+        labels.push(std::str::from_utf8(&buf[start..end]).ok()?.to_ascii_lowercase());
+        offset = end;
+    }
+}
+
+fn parse_dns_a_response_checked(
+    buf: &[u8],
+    expected_txid: u16,
+    expected_qname: Option<&str>,
+) -> DnsParseOutcome {
     if buf.len() < 12 {
-        return Vec::new();
+        return DnsParseOutcome::default();
     }
     let txid = u16::from_be_bytes([buf[0], buf[1]]);
     let flags = u16::from_be_bytes([buf[2], buf[3]]);
     let qr = (flags & 0x8000) != 0;
+    let truncated = (flags & 0x0200) != 0;
     let rcode = flags & 0x000F;
-    if txid != expected_txid || !qr || rcode != 0 {
-        return Vec::new();
+    if txid != expected_txid || !qr {
+        return DnsParseOutcome::default();
     }
     let qdcount = u16::from_be_bytes([buf[4], buf[5]]) as usize;
     let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
 
     let mut offset = 12usize;
-    for _ in 0..qdcount {
-        let Some(next) = skip_dns_name(buf, offset) else {
-            return Vec::new();
+    let mut first_qname: Option<String> = None;
+    for i in 0..qdcount {
+        let Some((qname, next)) = decode_dns_name(buf, offset) else {
+            return DnsParseOutcome::default();
         };
+        if i == 0 {
+            first_qname = Some(qname);
+        }
         offset = match next.checked_add(4) {
             Some(v) if v <= buf.len() => v,
-            _ => return Vec::new(),
+            _ => return DnsParseOutcome::default(),
+        };
+    }
+    if let Some(exp) = expected_qname {
+        let exp_norm = exp.trim().trim_end_matches('.').to_ascii_lowercase();
+        if qdcount == 0 || first_qname.as_deref() != Some(exp_norm.as_str()) {
+            return DnsParseOutcome::default();
+        }
+    }
+    if rcode == 3 {
+        return DnsParseOutcome {
+            ips: Vec::new(),
+            truncated,
+            definitive_empty: !truncated,
+        };
+    }
+    if rcode != 0 {
+        return DnsParseOutcome {
+            ips: Vec::new(),
+            truncated,
+            definitive_empty: false,
         };
     }
 
@@ -293,44 +482,64 @@ pub(crate) fn parse_dns_a_response(buf: &[u8], expected_txid: u16) -> Vec<Ipv4Ad
                 buf[rdata_start + 2],
                 buf[rdata_start + 3],
             );
-            if !is_fake_ip_tun_range(IpAddr::V4(ip)) && !is_loopback_or_unspecified_ip(IpAddr::V4(ip))
-            {
+            // Reject ALL non-public IPs (Fake-IP, RFC1918 private LAN, link-local metadata 169.254.169.254,
+            // CGNAT, loopback, unspecified) to eliminate DNS Rebinding SSRF.
+            if !is_non_public_ip(IpAddr::V4(ip)) {
                 out.push(ip);
             }
         }
         offset = rdata_end;
     }
-    out
+    let definitive_empty = !truncated && ancount == 0;
+    DnsParseOutcome {
+        ips: out,
+        truncated,
+        definitive_empty,
+    }
+}
+
+/// Safely parses A records from an RFC 1035 DNS response, dropping Fake-IP (`198.18.0.0/15`),
+/// private/link-local/CGNAT, loopback, and unspecified addresses. Zero `unsafe` code; strictly bounds-checked.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn parse_dns_a_response(buf: &[u8], expected_txid: u16) -> Vec<Ipv4Addr> {
+    parse_dns_a_response_checked(buf, expected_txid, None).ips
 }
 
 async fn query_dns_udp_via_nic(
     nic: PhysicalEgressNic,
     server: Ipv4Addr,
+    qname: &str,
     query: &[u8],
     txid: u16,
-) -> Vec<Ipv4Addr> {
+) -> DnsParseOutcome {
     let Ok(sock) = UdpSocket::bind(SocketAddr::from((nic.local_ip, 0))).await else {
-        return Vec::new();
+        return DnsParseOutcome::default();
     };
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawSocket;
         apply_windows_unicast_if(sock.as_raw_socket(), nic.if_index);
     }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        apply_macos_bound_if(sock.as_raw_fd(), nic.if_index);
+    }
     let dst = SocketAddr::from((server, 53));
-    if sock.send_to(query, dst).await.is_err() {
-        return Vec::new();
+    if sock.connect(dst).await.is_err() || sock.send(query).await.is_err() {
+        return DnsParseOutcome::default();
     }
     let mut buf = [0u8; 1500];
-    match timeout(Duration::from_millis(1200), sock.recv_from(&mut buf)).await {
-        Ok(Ok((n, _))) => parse_dns_a_response(&buf[..n], txid),
-        _ => Vec::new(),
+    match timeout(Duration::from_millis(1000), sock.recv(&mut buf)).await {
+        Ok(Ok(n)) => parse_dns_a_response_checked(&buf[..n], txid, Some(qname)),
+        _ => DnsParseOutcome::default(),
     }
 }
 
 async fn query_dns_tcp_via_nic(
     nic: PhysicalEgressNic,
     server: Ipv4Addr,
+    qname: &str,
     query: &[u8],
     txid: u16,
 ) -> Vec<Ipv4Addr> {
@@ -344,6 +553,11 @@ async fn query_dns_tcp_via_nic(
     {
         use std::os::windows::io::AsRawSocket;
         apply_windows_unicast_if(sock.as_raw_socket(), nic.if_index);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        apply_macos_bound_if(sock.as_raw_fd(), nic.if_index);
     }
     let dst = SocketAddr::from((server, 53));
     let Ok(Ok(mut stream)) = timeout(Duration::from_millis(1500), sock.connect(dst)).await else {
@@ -361,7 +575,9 @@ async fn query_dns_tcp_via_nic(
         }
         let mut resp = vec![0u8; resp_len];
         stream.read_exact(&mut resp).await?;
-        Ok::<Vec<Ipv4Addr>, std::io::Error>(parse_dns_a_response(&resp, txid))
+        Ok::<Vec<Ipv4Addr>, std::io::Error>(
+            parse_dns_a_response_checked(&resp, txid, Some(qname)).ips,
+        )
     })
     .await
     {
@@ -390,45 +606,67 @@ async fn resolve_direct_bypassing_fake_ip(
             }
         }
 
-        let txid = (uuid::Uuid::new_v4().as_u128() & 0xFFFF) as u16;
-        if let Some(query) = build_dns_a_query(&cache_key, txid) {
-            let mut servers = Vec::with_capacity(3);
-            if let Some(gw) = nic.gateway_ip {
-                servers.push(gw);
+        // Query public domestic DNS servers first so non-DNS gateways don't stall resolution.
+        let mut servers = vec![
+            Ipv4Addr::new(223, 5, 5, 5),
+            Ipv4Addr::new(119, 29, 29, 29),
+        ];
+        if let Some(gw) = nic.gateway_ip
+            && !servers.contains(&gw)
+        {
+            servers.push(gw);
+        }
+
+        let mut ips = Vec::new();
+        let mut need_tcp = false;
+        let mut definitive_empty = false;
+        for srv in servers {
+            let txid = (uuid::Uuid::new_v4().as_u128() & 0xFFFF) as u16;
+            let Some(query) = build_dns_a_query(&cache_key, txid) else {
+                break;
+            };
+            let outcome = query_dns_udp_via_nic(nic, srv, &cache_key, &query, txid).await;
+            if outcome.truncated {
+                need_tcp = true;
+                break;
             }
-            for pub_dns in [
-                Ipv4Addr::new(223, 5, 5, 5),
-                Ipv4Addr::new(119, 29, 29, 29),
-            ] {
-                if !servers.contains(&pub_dns) {
-                    servers.push(pub_dns);
-                }
+            if !outcome.ips.is_empty() {
+                ips = outcome.ips;
+                break;
             }
-            let mut ips = Vec::new();
-            for srv in servers {
-                let got = query_dns_udp_via_nic(nic, srv, &query, txid).await;
-                if !got.is_empty() {
-                    ips = got;
-                    break;
-                }
+            if outcome.definitive_empty {
+                definitive_empty = true;
+                break;
             }
-            if ips.is_empty() {
-                ips = query_dns_tcp_via_nic(nic, Ipv4Addr::new(223, 5, 5, 5), &query, txid).await;
-            }
-            if !ips.is_empty() {
-                let mut cache = direct_dns_cache().lock();
-                if cache.len() >= DIRECT_DNS_CACHE_MAX {
-                    cache.retain(|_, (ts, _)| ts.elapsed() < DIRECT_DNS_CACHE_TTL);
-                    if cache.len() >= DIRECT_DNS_CACHE_MAX {
-                        cache.clear();
+        }
+        if ips.is_empty() && !definitive_empty {
+            for srv in [Ipv4Addr::new(223, 5, 5, 5), Ipv4Addr::new(119, 29, 29, 29)] {
+                let txid = (uuid::Uuid::new_v4().as_u128() & 0xFFFF) as u16;
+                if let Some(query) = build_dns_a_query(&cache_key, txid) {
+                    let got = query_dns_tcp_via_nic(nic, srv, &cache_key, &query, txid).await;
+                    if !got.is_empty() {
+                        ips = got;
+                        break;
+                    }
+                    if !need_tcp {
+                        break;
                     }
                 }
-                cache.insert(cache_key, (Instant::now(), ips.clone()));
-                return Ok(ips
-                    .into_iter()
-                    .map(|ip| SocketAddr::from((ip, target_port)))
-                    .collect());
             }
+        }
+        if !ips.is_empty() {
+            let mut cache = direct_dns_cache().lock();
+            if cache.len() >= DIRECT_DNS_CACHE_MAX {
+                cache.retain(|_, (ts, _)| ts.elapsed() < DIRECT_DNS_CACHE_TTL);
+                if cache.len() >= DIRECT_DNS_CACHE_MAX {
+                    cache.clear();
+                }
+            }
+            cache.insert(cache_key, (Instant::now(), ips.clone()));
+            return Ok(ips
+                .into_iter()
+                .map(|ip| SocketAddr::from((ip, target_port)))
+                .collect());
         }
     }
 
@@ -441,15 +679,15 @@ async fn resolve_direct_bypassing_fake_ip(
     .with_context(|| format!("物理直连域名解析失败: {clean_host}:{target_port}"))?
     .collect();
     let non_fake: Vec<SocketAddr> = resolved
-        .iter()
-        .copied()
+        .into_iter()
         .filter(|sa| !is_fake_ip_tun_range(sa.ip()))
         .collect();
-    Ok(if non_fake.is_empty() {
-        resolved
-    } else {
-        non_fake
-    })
+    if non_fake.is_empty() {
+        bail!(
+            "物理直连域名解析被 TUN Fake-IP (198.18.0.0/15) 拦截且物理网卡直连 DNS 未返回可用公网地址: {clean_host}"
+        );
+    }
+    Ok(non_fake)
 }
 
 async fn connect_via_physical_nic(
@@ -463,7 +701,12 @@ async fn connect_via_physical_nic(
         use std::os::windows::io::AsRawSocket;
         apply_windows_unicast_if(sock.as_raw_socket(), nic.if_index);
     }
-    match timeout(HOP_CONNECT_TIMEOUT, sock.connect(sa)).await {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        apply_macos_bound_if(sock.as_raw_fd(), nic.if_index);
+    }
+    match timeout(Duration::from_secs(6), sock.connect(sa)).await {
         Ok(res) => res,
         Err(_) => Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
@@ -612,6 +855,11 @@ pub async fn dial_upstream_or_direct(
             "安全拦截：默认分流目标 ({target_host}:{target_port}) 指向本机回环地址，已拒绝穿透"
         );
     }
+    if clean_host.parse::<IpAddr>().is_err() && is_known_dns_rebinding_domain(clean_host) {
+        bail!(
+            "安全拦截：拒绝已知回环解析域 ({target_host}:{target_port}) 以防 SSRF 绕过"
+        );
+    }
     if let Ok(ip) = clean_host.parse::<IpAddr>() {
         if is_loopback_or_unspecified_ip(ip) {
             bail!(
@@ -647,31 +895,36 @@ pub async fn dial_upstream_or_direct(
                     "安全拦截：外部局域网 / SNI 嗅探请求禁止访问宿主机受保护端口 ({target_host}:{target_port})"
                 );
             }
-            if let Ok(Ok(addrs)) = timeout(
+            match timeout(
                 Duration::from_millis(1500),
                 lookup_host((clean_host, target_port)),
             )
             .await
             {
-                for sa in addrs {
-                    let ip = sa.ip();
-                    if is_fake_ip_tun_range(ip) {
-                        continue;
-                    }
-                    if is_loopback_or_unspecified_ip(ip)
-                        && (is_protected_port
-                            || (!allow_private_lan && target_port != 80 && target_port != 443))
-                    {
-                        bail!(
-                            "安全拦截：域名 ({target_host}:{target_port} -> {ip}) 解析至本机回环地址，已拒绝经上游穿透"
-                        );
-                    }
-                    if !allow_private_lan && is_non_public_ip(ip) && !is_loopback_or_unspecified_ip(ip) {
-                        bail!(
-                            "安全拦截：外部局域网 / SNI 嗅探请求禁止穿透内网或保留地址 ({target_host} -> {ip})"
-                        );
+                Ok(Ok(addrs)) => {
+                    for sa in addrs {
+                        let ip = sa.ip();
+                        if is_fake_ip_tun_range(ip) {
+                            continue;
+                        }
+                        if is_loopback_or_unspecified_ip(ip) {
+                            bail!(
+                                "安全拦截：域名 ({target_host}:{target_port} -> {ip}) 解析至本机回环地址，已拒绝经上游穿透"
+                            );
+                        }
+                        if !allow_private_lan && is_non_public_ip(ip) {
+                            bail!(
+                                "安全拦截：外部局域网 / SNI 嗅探请求禁止穿透内网或保留地址 ({target_host} -> {ip})"
+                            );
+                        }
                     }
                 }
+                _ if !allow_private_lan || is_protected_port => {
+                    bail!(
+                        "安全拦截：域名 ({target_host}:{target_port}) 预检解析超时或失败，已拒绝穿透以防 SSRF 绕过"
+                    );
+                }
+                _ => {}
             }
         }
         let mut last_err = None;
@@ -786,8 +1039,20 @@ async fn dial_direct_only_inner(
                 sa.ip()
             );
         }
-        if reserved_local_ports.contains(&sa.port()) && is_loopback_or_unspecified_ip(sa.ip()) {
+        if reserved_local_ports.contains(&sa.port())
+            && (is_loopback_or_unspecified_ip(sa.ip())
+                || nic.is_some_and(|n| IpAddr::V4(n.local_ip) == sa.ip()))
+        {
             bail!("检测到自环目标端口: {}", sa.port());
+        }
+        if is_physical_direct
+            && clean_host.parse::<IpAddr>().is_err()
+            && is_non_public_ip(sa.ip())
+        {
+            bail!(
+                "安全拦截：物理直连公网域名 ({target_host}) 解析至内网/保留/Fake-IP 地址 ({})，已拒绝连接以防 DNS Rebinding",
+                sa.ip()
+            );
         }
         if !allow_private_lan && is_non_public_ip(sa.ip()) {
             bail!(
@@ -803,13 +1068,20 @@ async fn dial_direct_only_inner(
             && let SocketAddr::V4(v4_dest) = sa
             && !is_fake_ip_tun_range(IpAddr::V4(*v4_dest.ip()))
             && let Some(physical_nic) = nic
-            && let Ok(stream) = connect_via_physical_nic(physical_nic, sa).await
         {
-            let _ = stream.set_nodelay(true);
-            return Ok(DialOutcome {
-                stream,
-                via_upstream: Some(via_label.to_owned()),
-            });
+            match connect_via_physical_nic(physical_nic, sa).await {
+                Ok(stream) => {
+                    let _ = stream.set_nodelay(true);
+                    return Ok(DialOutcome {
+                        stream,
+                        via_upstream: Some(via_label.to_owned()),
+                    });
+                }
+                Err(e) => {
+                    last_conn_err = Some(anyhow!("物理网卡直连失败 ({sa}): {e}"));
+                    continue;
+                }
+            }
         }
         match timeout(HOP_CONNECT_TIMEOUT, TcpStream::connect(sa)).await {
             Ok(Ok(stream)) => {
@@ -1393,5 +1665,25 @@ mod tests {
         assert_eq!(parsed, vec![Ipv4Addr::new(119, 29, 29, 29)]);
         assert!(parse_dns_a_response(&resp, txid ^ 1).is_empty());
         assert!(parse_dns_a_response(&resp[..10], txid).is_empty());
+
+        // Reject private / link-local metadata / CGNAT answers (DNS Rebinding SSRF guard)
+        let mut rebind = Vec::new();
+        rebind.extend_from_slice(&txid.to_be_bytes());
+        rebind.extend_from_slice(&0x8180u16.to_be_bytes());
+        rebind.extend_from_slice(&1u16.to_be_bytes());
+        rebind.extend_from_slice(&3u16.to_be_bytes());
+        rebind.extend_from_slice(&0u16.to_be_bytes());
+        rebind.extend_from_slice(&0u16.to_be_bytes());
+        rebind.extend_from_slice(&[3, b'a', b'b', b'c', 2, b'c', b'n', 0, 0, 1, 0, 1]);
+        rebind.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 169, 254, 169, 254]);
+        rebind.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 168, 1, 1]);
+        rebind.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 100, 64, 0, 1]);
+        assert!(parse_dns_a_response_checked(&rebind, txid, Some("abc.cn")).ips.is_empty());
+        assert!(parse_dns_a_response_checked(&rebind, txid, Some("other.cn")).ips.is_empty());
+
+        // Detect TC=1 truncation flag
+        let mut tc = resp.clone();
+        tc[2] |= 0x02;
+        assert!(parse_dns_a_response_checked(&tc, txid, Some("dl.115cdn.net")).truncated);
     }
 }

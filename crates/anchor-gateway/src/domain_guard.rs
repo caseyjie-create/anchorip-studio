@@ -47,7 +47,6 @@ pub const DEFAULT_DOMESTIC_DIRECT_DOMAINS: &[&str] = &[
     "alipayobjects.com",
     "aliyun.com",
     "aliyuncs.com",
-    "alibabacloud.com",
     "dingtalk.com",
     "cainiao.com",
     "ele.me",
@@ -170,7 +169,7 @@ const DOMESTIC_CN_IPV4_CIDRS: &[(u32, u8)] = &[
     (u32::from_be_bytes([27, 148, 0, 0]), 14),
     (u32::from_be_bytes([27, 152, 0, 0]), 13),
     (u32::from_be_bytes([27, 184, 0, 0]), 13),
-    (u32::from_be_bytes([36, 0, 0, 0]), 10),
+    (u32::from_be_bytes([36, 32, 0, 0]), 11),
     (u32::from_be_bytes([36, 96, 0, 0]), 11),
     (u32::from_be_bytes([36, 128, 0, 0]), 10),
     (u32::from_be_bytes([39, 64, 0, 0]), 11),
@@ -200,13 +199,34 @@ const DOMESTIC_CN_IPV4_CIDRS: &[(u32, u8)] = &[
     (u32::from_be_bytes([101, 64, 0, 0]), 10),
     (u32::from_be_bytes([101, 200, 0, 0]), 13),
     (u32::from_be_bytes([101, 224, 0, 0]), 12),
-    (u32::from_be_bytes([106, 0, 0, 0]), 9),
+    (u32::from_be_bytes([106, 2, 0, 0]), 15),
+    (u32::from_be_bytes([106, 4, 0, 0]), 14),
+    (u32::from_be_bytes([106, 8, 0, 0]), 13),
+    (u32::from_be_bytes([106, 16, 0, 0]), 12),
+    (u32::from_be_bytes([106, 32, 0, 0]), 12),
+    (u32::from_be_bytes([106, 56, 0, 0]), 13),
+    (u32::from_be_bytes([106, 80, 0, 0]), 12),
+    (u32::from_be_bytes([106, 112, 0, 0]), 12),
     (u32::from_be_bytes([110, 80, 0, 0]), 13),
     (u32::from_be_bytes([110, 176, 0, 0]), 12),
     (u32::from_be_bytes([110, 240, 0, 0]), 12),
-    (u32::from_be_bytes([111, 0, 0, 0]), 8),
-    (u32::from_be_bytes([112, 0, 0, 0]), 9),
-    (u32::from_be_bytes([113, 0, 0, 0]), 9),
+    (u32::from_be_bytes([111, 0, 0, 0]), 10),
+    (u32::from_be_bytes([111, 128, 0, 0]), 11),
+    (u32::from_be_bytes([111, 160, 0, 0]), 13),
+    (u32::from_be_bytes([111, 170, 0, 0]), 15),
+    (u32::from_be_bytes([111, 172, 0, 0]), 14),
+    (u32::from_be_bytes([111, 176, 0, 0]), 13),
+    (u32::from_be_bytes([111, 192, 0, 0]), 11),
+    (u32::from_be_bytes([111, 224, 0, 0]), 13),
+    (u32::from_be_bytes([112, 0, 0, 0]), 10),
+    (u32::from_be_bytes([112, 64, 0, 0]), 11),
+    (u32::from_be_bytes([112, 96, 0, 0]), 13),
+    (u32::from_be_bytes([112, 112, 0, 0]), 14),
+    (u32::from_be_bytes([112, 122, 0, 0]), 15),
+    (u32::from_be_bytes([112, 124, 0, 0]), 14),
+    (u32::from_be_bytes([113, 0, 0, 0]), 12),
+    (u32::from_be_bytes([113, 56, 0, 0]), 13),
+    (u32::from_be_bytes([113, 64, 0, 0]), 10),
     (u32::from_be_bytes([114, 80, 0, 0]), 12),
     (u32::from_be_bytes([114, 96, 0, 0]), 12),
     (u32::from_be_bytes([114, 112, 0, 0]), 12),
@@ -216,8 +236,15 @@ const DOMESTIC_CN_IPV4_CIDRS: &[(u32, u8)] = &[
     (u32::from_be_bytes([115, 192, 0, 0]), 11),
     (u32::from_be_bytes([116, 0, 0, 0]), 11),
     (u32::from_be_bytes([116, 62, 0, 0]), 16),
-    (u32::from_be_bytes([116, 128, 0, 0]), 9),
-    (u32::from_be_bytes([117, 0, 0, 0]), 9),
+    (u32::from_be_bytes([116, 128, 0, 0]), 12),
+    (u32::from_be_bytes([116, 192, 0, 0]), 12),
+    (u32::from_be_bytes([116, 208, 0, 0]), 12),
+    (u32::from_be_bytes([116, 224, 0, 0]), 11),
+    (u32::from_be_bytes([117, 8, 0, 0]), 13),
+    (u32::from_be_bytes([117, 24, 0, 0]), 13),
+    (u32::from_be_bytes([117, 32, 0, 0]), 12),
+    (u32::from_be_bytes([117, 60, 0, 0]), 14),
+    (u32::from_be_bytes([117, 64, 0, 0]), 11),
     (u32::from_be_bytes([117, 128, 0, 0]), 10),
     (u32::from_be_bytes([118, 24, 0, 0]), 15),
     (u32::from_be_bytes([118, 72, 0, 0]), 13),
@@ -292,7 +319,11 @@ const DOMESTIC_CN_IPV4_CIDRS: &[(u32, u8)] = &[
     (u32::from_be_bytes([221, 192, 0, 0]), 11),
     (u32::from_be_bytes([221, 224, 0, 0]), 12),
     (u32::from_be_bytes([222, 64, 0, 0]), 11),
-    (u32::from_be_bytes([222, 128, 0, 0]), 9),
+    (u32::from_be_bytes([222, 128, 0, 0]), 12),
+    (u32::from_be_bytes([222, 168, 0, 0]), 13),
+    (u32::from_be_bytes([222, 176, 0, 0]), 12),
+    (u32::from_be_bytes([222, 192, 0, 0]), 11),
+    (u32::from_be_bytes([222, 240, 0, 0]), 12),
     (u32::from_be_bytes([223, 4, 0, 0]), 14),
     (u32::from_be_bytes([223, 64, 0, 0]), 11),
     (u32::from_be_bytes([223, 96, 0, 0]), 12),
@@ -331,20 +362,45 @@ pub fn is_likely_domestic_cn_ipv4(ip: IpAddr) -> bool {
     })
 }
 
+/// Returns deterministic specificity rank `(kind, primary, len)` so more-specific rules
+/// ALWAYS outrank broader parent rules regardless of insertion order:
+/// exact IP (`3`) > IPv4 CIDR by prefix length (`2`) > domain by label count & length (`1`).
+pub fn rule_pattern_specificity(pattern: &str) -> (u8, usize, usize) {
+    let norm = normalize_rule_pattern(pattern);
+    if norm.is_empty() {
+        return (0, 0, 0);
+    }
+    if norm.parse::<IpAddr>().is_ok() {
+        return (3, 128, norm.len());
+    }
+    if let Some((net, prefix_str)) = norm.split_once('/')
+        && net.parse::<Ipv4Addr>().is_ok()
+        && let Ok(prefix) = prefix_str.parse::<u8>()
+        && prefix <= 32
+    {
+        return (2, prefix as usize, norm.len());
+    }
+    (1, norm.split('.').count(), norm.len())
+}
+
 /// Matches explicit user-configured physical-direct rules (exact domain, subdomain, `*.domain`,
-/// single IP, or IPv4 CIDR). Rejects empty or loopback targets.
+/// single IP, or IPv4 CIDR). Picks highest specificity when multiple patterns match.
 pub fn match_custom_direct_domain(raw_host: &str, custom_direct: &[String]) -> Option<String> {
     let host = normalize_target_host(raw_host);
     if host.is_empty() || is_loopback_host(&host) {
         return None;
     }
+    let mut best: Option<((u8, usize, usize), String)> = None;
     for custom in custom_direct {
         let pat = normalize_rule_pattern(custom);
         if !pat.is_empty() && rule_matches_host(&host, &pat) {
-            return Some(pat);
+            let spec = rule_pattern_specificity(&pat);
+            if best.as_ref().is_none_or(|(b, _)| spec > *b) {
+                best = Some((spec, pat));
+            }
         }
     }
-    None
+    best.map(|(_, p)| p)
 }
 
 pub fn match_domestic_direct_domain(raw_host: &str, extra_direct: &[String]) -> Option<String> {
@@ -352,16 +408,26 @@ pub fn match_domestic_direct_domain(raw_host: &str, extra_direct: &[String]) -> 
     if host.is_empty() || is_loopback_host(&host) {
         return None;
     }
+    let mut best: Option<((u8, usize, usize), String)> = None;
     for rule in DEFAULT_DOMESTIC_DIRECT_DOMAINS {
         if rule_matches_host(&host, rule) {
-            return Some((*rule).to_owned());
+            let spec = rule_pattern_specificity(rule);
+            if best.as_ref().is_none_or(|(b, _)| spec > *b) {
+                best = Some((spec, (*rule).to_owned()));
+            }
         }
     }
     for custom in extra_direct {
         let pat = normalize_rule_pattern(custom);
         if !pat.is_empty() && rule_matches_host(&host, &pat) {
-            return Some(pat);
+            let spec = rule_pattern_specificity(&pat);
+            if best.as_ref().is_none_or(|(b, _)| spec > *b) {
+                best = Some((spec, pat));
+            }
         }
+    }
+    if let Some((_, p)) = best {
+        return Some(p);
     }
     if let Ok(ip) = host.parse::<IpAddr>()
         && is_likely_domestic_cn_ipv4(ip)
@@ -681,11 +747,22 @@ pub fn normalize_rule_pattern(raw: &str) -> String {
             && let Ok(prefix) = prefix_part.trim().parse::<u8>()
             && prefix <= 32
         {
-            return format!("{v4}/{prefix}");
+            let mask: u32 = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - prefix)
+            };
+            let net = Ipv4Addr::from(u32::from(v4) & mask);
+            return format!("{net}/{prefix}");
         }
         // Reject unsupported IPv6 CIDR notation (`2001:db8::/32` or `[2001:db8::]/32`) instead of truncating to single IP,
-        // without rejecting `https://host:port/path` rules that contain a single port colon.
-        if bare_ip.parse::<std::net::Ipv6Addr>().is_ok() {
+        // without rejecting `https://[2001:db8::1]/chat` or `https://host:port/path` URL rules.
+        let prefix_digits_only = !prefix_part.trim().is_empty()
+            && prefix_part.trim().bytes().all(|b| b.is_ascii_digit());
+        if !ip_part.trim().starts_with('[') && bare_ip.parse::<Ipv6Addr>().is_ok() {
+            return String::new();
+        }
+        if ip_part.trim().starts_with('[') && prefix_digits_only && bare_ip.parse::<Ipv6Addr>().is_ok() {
             return String::new();
         }
     }
@@ -950,6 +1027,38 @@ mod tests {
         assert_eq!(
             normalize_rule_pattern("https://app.example.com:8443/login"),
             "app.example.com"
+        );
+        assert_eq!(
+            normalize_rule_pattern("https://[2001:db8::1]:8443/chat"),
+            "2001:db8::1"
+        );
+        assert_eq!(
+            normalize_rule_pattern("https://[2001:db8::1]/chat"),
+            "2001:db8::1"
+        );
+        assert_eq!(normalize_rule_pattern("2001:db8::/32"), "");
+        assert_eq!(normalize_rule_pattern("[2001:db8::]/32"), "");
+    }
+
+    #[test]
+    fn cn_ipv4_excludes_overseas_apnic_and_specificity_orders_correctly() {
+        // JP/TW/HK IPs that previously overlapped coarse /8-/10 supernets must NOT match CN
+        assert!(!is_likely_domestic_cn_ipv4("111.240.1.1".parse().unwrap())); // TW
+        assert!(!is_likely_domestic_cn_ipv4("106.104.1.1".parse().unwrap())); // TW
+        assert!(!is_likely_domestic_cn_ipv4("113.32.1.1".parse().unwrap()));  // JP
+        assert!(!is_likely_domestic_cn_ipv4("112.118.1.1".parse().unwrap())); // HK
+        // Core CN public DNS & carrier blocks still match
+        assert!(is_likely_domestic_cn_ipv4("223.5.5.5".parse().unwrap()));
+        assert!(is_likely_domestic_cn_ipv4("119.29.29.29".parse().unwrap()));
+        assert!(match_domestic_direct_domain("intl.alibabacloud.com", &[]).is_none());
+        assert!(
+            rule_pattern_specificity("aws.amazon.com") > rule_pattern_specificity("amazon.com")
+        );
+        assert!(
+            rule_pattern_specificity("203.0.113.10") > rule_pattern_specificity("203.0.113.0/24")
+        );
+        assert!(
+            rule_pattern_specificity("203.0.113.10/32") > rule_pattern_specificity("203.0.113.0/24")
         );
     }
 

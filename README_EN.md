@@ -13,7 +13,7 @@
 [![Zero VPN Core](https://img.shields.io/badge/Architecture-Zero%20VPN%20Core%20%7C%20Zero%20SysProxy%20Hijack-0ea5e9)](#security-privacy--license)
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0-64748b)](./LICENSE)
 
-⬇️ **[⚡ Windows x64 (v1.3.5)](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.5/AnchorIP-Studio_1.3.5_x64-setup.exe)** · **[🍎 macOS Apple Silicon (v1.3.5)](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.5/AnchorIP-Studio_1.3.5_aarch64.dmg)** · **[💻 macOS Intel (v1.3.5)](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.5/AnchorIP-Studio_1.3.5_x64.dmg)** · **[Extensions, release notes and SHA-256](https://github.com/caseyjie-create/anchorip-studio/releases/tag/v1.3.5)**
+⬇️ **[⚡ Windows x64 (v1.3.6)](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.6/AnchorIP-Studio_1.3.6_x64-setup.exe)** · **[🍎 macOS Apple Silicon (v1.3.6)](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.6/AnchorIP-Studio_1.3.6_aarch64.dmg)** · **[💻 macOS Intel (v1.3.6)](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.6/AnchorIP-Studio_1.3.6_x64.dmg)** · **[Extensions, release notes and SHA-256](https://github.com/caseyjie-create/anchorip-studio/releases/tag/v1.3.6)**
 
 🍺 **macOS 1-Line Install (Homebrew)**: `brew install --cask caseyjie-create/tap/anchorip-studio`
 
@@ -30,7 +30,7 @@
 </p>
 
 > [!TIP]
-> **New in v1.3.5 (UI 4.0)** · Redesigned 3-group 8-item navigation + Settings footer (with `v1.4` Router Gateway preview), Live Running-App Socket Radar, Google Antigravity & AI Desktop Client 1-click fixed-IP launch (39 site presets), zero-code 1-click Chrome/Edge/Firefox extension pairing with offline anti-leak lock, smart monitor diagnostics, and macOS `⌘K`/`zsh` parity. [Read the release notes](./CHANGELOG.md) · [Explore all features](https://anchor-ip.cc/en/features/)
+> **New in v1.3.6** · Expanded to **97 curated site presets** and **28 AI desktop & CLI coding agents** (Codex, OpenCode `--standalone`, Pi Agent `PI_PROXY_URL`, and more); added `+ Add Custom Client` & `+ Custom Site Group` modals, `:18100` Domestic Direct & **Physical NIC TUN/Fake-IP bypass**, 1-click official browser extension store install bar, and **16 anti-leak & routing audit fixes**. [Read the release notes](./CHANGELOG.md) · [Explore all features](https://anchor-ip.cc/en/features/)
 
 ---
 
@@ -104,7 +104,7 @@ flowchart LR
 
 - **Unified Smart Router (`127.0.0.1:18100`)**: Single mixed HTTP + SOCKS5 port inspects TLS SNI / Host and routes matched domains to their assigned static residential lines while sending everyday traffic through your normal path—strictly enforcing **Fail-Closed refusal** if a matched line is paused or drifted;
 - **WSL2 & Docker Bridge**: Automatically detects local WSL2 virtual subnets and generates 1-click Bash / PowerShell / `host.docker.internal:18100` snippets scoped strictly to loopback and virtual bridge subnets;
-- **38 Curated Sites + 16 Desktop Apps**: Full **Claude / Anthropic** coverage including official inbound IPv4 CIDRs (`160.79.104.0/23`, `153.61.224.0/22`), Domain Rule Recorder, 15m/1h Temporary Domain Overrides, and cloud + local JSON hot-reload;
+- **97 Curated Sites + 25 Desktop Apps**: Full **Claude / Anthropic** coverage including official inbound IPv4 CIDRs (`160.79.104.0/23`, `153.61.224.0/22`), Domain Rule Recorder, 15m/1h Temporary Domain Overrides, Custom Site Groups, and cloud + local JSON hot-reload;
 - **Read-Only Coexistence + Built-in `russh` Agentless 3-Hop**: Auto-detects **Clash Verge Rev, Mihomo, ClashX, FlClash, v2rayN, Surge, or Sing-box** strictly read-only with Primary/Backup 40ms failover, or run 3-hop IP-whitelist routing via built-in pure-Rust `russh` direct-tcpip tunneling without installing anything on your VPS.
 
 <p align="center">
@@ -182,8 +182,8 @@ flowchart LR
 ## 🚀 Quick Start (60 Seconds)
 
 1. **Install**:
-   - **Windows x64**: **[⚡ Direct Download v1.3.5 (WebView2 bootstrapper included)](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.5/AnchorIP-Studio_1.3.5_x64-setup.exe)** or visit [anchor-ip.cc/en/download/](https://anchor-ip.cc/en/download/) / [GitHub Releases](https://github.com/caseyjie-create/anchorip-studio/releases/latest) (no admin required).
-   - **macOS (Apple Silicon M1–M4 / Intel)**: Install cleanly via Homebrew (auto-strips quarantine for a zero-prompt first launch): `brew install --cask caseyjie-create/tap/anchorip-studio`, or download **[Apple Silicon DMG](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.5/AnchorIP-Studio_1.3.5_aarch64.dmg)** / **[Intel DMG](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.5/AnchorIP-Studio_1.3.5_x64.dmg)** directly (if macOS Sequoia flags an ad-hoc build as damaged, run once: `xattr -cr "/Applications/AnchorIP Studio.app"`).
+   - **Windows x64**: **[⚡ Direct Download v1.3.6 (WebView2 bootstrapper included)](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.6/AnchorIP-Studio_1.3.6_x64-setup.exe)** or visit [anchor-ip.cc/en/download/](https://anchor-ip.cc/en/download/) / [GitHub Releases](https://github.com/caseyjie-create/anchorip-studio/releases/latest) (no admin required).
+   - **macOS (Apple Silicon M1–M4 / Intel)**: Install cleanly via Homebrew (auto-strips quarantine for a zero-prompt first launch): `brew install --cask caseyjie-create/tap/anchorip-studio`, or download **[Apple Silicon DMG](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.6/AnchorIP-Studio_1.3.6_aarch64.dmg)** / **[Intel DMG](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.6/AnchorIP-Studio_1.3.6_x64.dmg)** directly (if macOS Sequoia flags an ad-hoc build as damaged, run once: `xattr -cr "/Applications/AnchorIP Studio.app"`).
 2. **Add a Static Residential IP**: Paste any proxy string (`socks5://...`, `http://...`, `ip:port:user:pass`) → pick **2-Hop via Local Proxy** (no VPS needed) or **Direct Mode** → automatic 5-point verification & Exact IP Lock.
 3. **Pick Your Workflow**:
    - **Track A (IDE / Safari / CLI / WSL2 / Docker)**: Enable the **`:18100` Smart Router**, tick Claude / ChatGPT / Stripe, and point your tools to `http://127.0.0.1:18100` (or run `anchor run -- claude`);

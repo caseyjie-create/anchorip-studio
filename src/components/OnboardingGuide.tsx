@@ -35,6 +35,7 @@ import type {
 } from '../types'
 import { meetsLineProtection } from '../utils/line-verification'
 import { ChainModePicker, parseQuickProxy, recommendChainMode } from './ChainModePicker'
+import { ExtensionStoreInstallBar, type ExtensionStoreBrowser } from './ExtensionStoreInstallBar'
 
 const QUICK_SCENARIO_IDS = ['claude-web', 'chatgpt', 'gemini', 'tiktok', 'amazon', 'stripe']
 const QUICK_SITE_IDS = ['site-chatgpt', 'site-claude', 'site-gemini', 'site-tiktok', 'site-amazon', 'site-stripe']
@@ -58,6 +59,7 @@ export function OnboardingGuide({
   onGoRoutingSites,
   onGoLines,
   onStartBrowserPairing,
+  onInstallFromStore,
   onGoAiApps,
 }: {
   state: DashboardState
@@ -72,14 +74,25 @@ export function OnboardingGuide({
   ) => Promise<{ line: FixedLineConfig; report: ProbeReport | null } | null>
   onCreateWorkspace: (ws: WorkspaceConfig) => Promise<WorkspaceConfig | null>
   onLaunchWorkspace: (id: string) => void
-  onBatchUpsertPacRules: (domains: string[], lineId: string, note?: string, onlyMissing?: boolean) => Promise<void>
-  onBatchDeletePacRules: (domains: string[], label?: string) => Promise<void>
+  onBatchUpsertPacRules: (
+    domains: string[],
+    lineId: string,
+    note?: string,
+    onlyMissing?: boolean,
+    presetId?: string | null,
+  ) => Promise<void>
+  onBatchDeletePacRules: (
+    domains: string[],
+    label?: string,
+    sourcePresetId?: string | null,
+  ) => Promise<void>
   onToggleLaunchAtLogin?: (enabled: boolean) => Promise<void>
   onCopyText: (text: string, label: string) => void
   onGoProviders: () => void
   onGoRoutingSites: () => void
   onGoLines: () => void
   onStartBrowserPairing?: () => void
+  onInstallFromStore?: (kind: ExtensionStoreBrowser, viaFixedLine?: boolean) => void
   onGoAiApps?: () => void
 }) {
   const { upstreamHealth, config, probes, browsers } = state
@@ -223,12 +236,16 @@ export function OnboardingGuide({
     if (!activeLine) return
     const status = evaluateSitePresetStatus(site, pacByDomain, activeLine.id)
     if (status.state === 'checked') {
-      await onBatchDeletePacRules(site.domains, bi(site.nameZh, site.nameEn))
+      await onBatchDeletePacRules(site.domains, bi(site.nameZh, site.nameEn), site.id)
     } else {
       const missing = site.domains.filter((d) => !configuredDomains.has(d.toLowerCase()))
       const complete = missing.length > 0 && missing.length < site.domains.length
       await onBatchUpsertPacRules(
-        complete ? missing : site.domains, activeLine.id, bi(site.nameZh, site.nameEn), complete,
+        complete ? missing : site.domains,
+        activeLine.id,
+        bi(site.nameZh, site.nameEn),
+        complete,
+        site.id,
       )
     }
   }
@@ -1050,15 +1067,13 @@ export function OnboardingGuide({
             </div>
           )}
 
-          {onStartBrowserPairing && (
+          {(onStartBrowserPairing || onInstallFromStore) && (
             <div
               style={{
                 display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
+                flexDirection: 'column',
                 gap: 8,
-                flexWrap: 'wrap',
-                padding: '8px 11px',
+                padding: '9px 11px',
                 borderRadius: 8,
                 background: state.extensionStatus?.online ? 'var(--emerald-soft)' : 'var(--gh-warn-bg)',
                 border: state.extensionStatus?.online
@@ -1067,38 +1082,64 @@ export function OnboardingGuide({
                 fontSize: 12,
               }}
             >
-              <span>
-                {state.extensionStatus?.online
-                  ? bi(
-                      '✓ 浏览器扩展已在线连接，上方勾选的网站规则已自动生效',
-                      '✓ Browser extension connected — ticked site rules are active',
-                    )
-                  : bi(
-                      '提示：勾选上方网站后，请点右侧「一键免码配对浏览器」让 Chrome / Edge / Firefox 真正接管！',
-                      'After ticking sites above, click 1-Click Pair Browser so your browser extension enforces them.',
-                    )}
-              </span>
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  className="btn btn-emerald btn-sm"
-                  disabled={busy !== null}
-                  onClick={onStartBrowserPairing}
-                >
-                  {bi('⚡ 一键免码配对浏览器', '⚡ 1-Click Pair Browser')}
-                </button>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <span>
+                  {state.extensionStatus?.online
+                    ? bi(
+                        '✓ 浏览器扩展已在线连接，上方勾选的网站规则已自动生效',
+                        '✓ Browser extension connected — ticked site rules are active',
+                      )
+                    : state.extensionStatus?.everConnected
+                      ? bi(
+                          '浏览器扩展当前离线：点击右侧按钮一键免码恢复连接。',
+                          'Extension offline: click below to reconnect with 1-Click Pair.',
+                        )
+                      : bi(
+                          '首次使用请先从官方商店安装浏览器扩展，再一键免码配对，勾选的网站规则才会生效：',
+                          'Install the official browser extension from the store, then 1-click pair so ticked site rules take effect:',
+                        )}
+                </span>
                 {onGoAiApps && (
                   <button type="button" className="btn btn-sm" onClick={onGoAiApps}>
                     {bi('接管反重力 / Cursor 客户端', 'Route AI Clients')}
                   </button>
                 )}
               </div>
+              {!state.extensionStatus?.online && onInstallFromStore ? (
+                <ExtensionStoreInstallBar
+                  state={state}
+                  bi={bi}
+                  busy={busy}
+                  compact
+                  onInstallFromStore={onInstallFromStore}
+                  onStartBrowserPairing={onStartBrowserPairing}
+                />
+              ) : !state.extensionStatus?.online && onStartBrowserPairing ? (
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn btn-emerald btn-sm"
+                    disabled={busy !== null}
+                    onClick={onStartBrowserPairing}
+                  >
+                    {bi('⚡ 一键免码配对浏览器', '⚡ 1-Click Pair Browser')}
+                  </button>
+                </div>
+              ) : null}
             </div>
           )}
 
           <div className="row-actions" style={{ justifyContent: 'space-between' }}>
             <button type="button" className="btn btn-sm" onClick={onGoRoutingSites}>
-              {bi('去「日常浏览器分流」勾选全部 39 个常用网站 / 添加自定义 IP →', 'Browse all 39 website presets & custom IPs →')}
+              {bi('去「日常浏览器分流」勾选全部 97 个常用网站 / 添加自定义 IP →', 'Browse all 97 website presets & custom IPs →')}
             </button>
             <button type="button" className="btn btn-primary btn-sm" onClick={onDismiss}>
               <CheckCircle2 size={13} />

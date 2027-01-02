@@ -11,8 +11,18 @@
     chrome.runtime.sendMessage(
       { type: 'EXCHANGE_PAIR_TICKET', port, ticket },
       (res) => {
-        const ok = !chrome.runtime.lastError && Boolean(res?.ok)
-        document.documentElement.dataset.anchoripPaired = ok ? 'ok' : 'err'
+        if (chrome.runtime.lastError || !res) {
+          document.documentElement.dataset.anchoripPaired = 'err'
+          return
+        }
+        document.documentElement.dataset.anchoripPairMode = res.mode || ''
+        if (res.ok) {
+          document.documentElement.dataset.anchoripPaired =
+            res.mode === 'chrome_hijacked' ? 'warn' : 'ok'
+        } else {
+          document.documentElement.dataset.anchoripPaired =
+            res.stage === 'sync_failed' ? 'sync_err' : 'err'
+        }
       },
     )
   } catch {

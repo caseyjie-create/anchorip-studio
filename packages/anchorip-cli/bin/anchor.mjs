@@ -215,14 +215,20 @@ async function main() {
 
   if (cmd === 'check' || cmd === 'run') {
     const { lineOpt, useSmart, noNodeProxy, rest } = parseLineOption(argv.slice(1))
+    if (useSmart && lineOpt) {
+      console.error('参数冲突：--smart 与 --line 不能同时指定')
+      process.exit(2)
+    }
     const proj = findProjectConfig(process.cwd())
+    const effectiveSmart = useSmart || (!lineOpt && Boolean(proj?.smart))
     const useNodeProxy = !noNodeProxy && (proj ? proj.nodeUseEnvProxy !== false : true)
     const portOptCandidate = lineOpt ? lineOpt.trim().replace(/^:/, '') : ''
     const isNumericPortOpt = Boolean(portOptCandidate && /^\d+$/.test(portOptCandidate))
-    const result = useSmart
+    const result = effectiveSmart
       ? await verifySmartRouterForRun({
           ...pairing,
           nodeUseEnvProxy: useNodeProxy,
+          strictMode: proj ? proj.strictMode !== false : true,
         })
       : await verifyLineForRun({
           ...pairing,
@@ -236,11 +242,11 @@ async function main() {
 
     const exitSummary = result.probe?.exitIp
       ? `${result.probe.exitIp} (${result.probe.grade})`
-      : useSmart
+      : effectiveSmart
         ? 'smart-router'
         : 'active'
     console.error(
-      `[AnchorIP] ✓ ${result.line.name} (127.0.0.1:${result.line.localPort}) · ${exitSummary}${!useSmart && proj ? ` · from ${proj.filePath}` : ''}`,
+      `[AnchorIP] ✓ ${result.line.name} (127.0.0.1:${result.line.localPort}) · ${exitSummary}${!effectiveSmart && proj ? ` · from ${proj.filePath}` : ''}`,
     )
 
     if (cmd === 'check') {

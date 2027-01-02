@@ -168,7 +168,39 @@ function bundleDisplayName(bundle) {
 
 function findBundleForDomain(host, status) {
   if (!host) return null
-  return getEffectiveDomainBundles(status).find((b) => b.domains.some((d) => domainMatches(host, d))) || null
+  const pb = typeof globalThis !== 'undefined' ? globalThis.AnchorPacBuilder : null
+  const specScore = (raw) => {
+    if (pb?.ruleSpecificity) {
+      const [k, p, l] = pb.ruleSpecificity(raw)
+      return k * 1_000_000 + p * 1_000 + l
+    }
+    const clean = String(raw || '').trim().replace(/^\*\./, '').replace(/^\.+|\.+$/g, '').toLowerCase()
+    if (!clean) return 0
+    if (parseIpv4Uint(clean) !== null) return 3_128_000 + clean.length
+    if (clean.includes('/')) {
+      const pref = Number(clean.split('/')[1] || 0)
+      return 2_000_000 + pref * 1_000 + clean.length
+    }
+    return 1_000_000 + clean.split('.').length * 1_000 + clean.length
+  }
+  let best = null
+  let bestScore = -1
+  for (const b of getEffectiveDomainBundles(status)) {
+    let bundleMax = -1
+    for (const d of b.domains) {
+      if (domainMatches(host, d)) {
+        const sc = specScore(d)
+        if (sc > bundleMax) bundleMax = sc
+      }
+    }
+    if (bundleMax < 0) continue
+    const finalScore = bundleMax + (b.isCustom ? 1 : 0)
+    if (finalScore > bestScore) {
+      bestScore = finalScore
+      best = b
+    }
+  }
+  return best
 }
 
 function showMsg(text, isErr = false) {
@@ -581,6 +613,10 @@ async function refreshAll() {
           attrEl.textContent = IS_EN
             ? `Rule: ⏱ 15m temp route (${a.ruleDomain} → ${a.lineName || a.lineId}, ~${leftMins}m left)`
             : `规则归因：⏱ 15分钟临时试走 (${a.ruleDomain} → ${a.lineName || a.lineId}，剩余约 ${leftMins} 分钟)`
+        } else if (a.source === 'physical_direct') {
+          attrEl.textContent = IS_EN
+            ? `Rule: 🏠 Physical NIC Direct (${a.ruleDomain})`
+            : `规则归因：🏠 物理网卡真直连 (${a.ruleDomain})`
         } else if (a.source === 'bypass') {
           attrEl.textContent = IS_EN
             ? `Rule: ⚡ Direct bypass (${a.ruleDomain})`
@@ -595,6 +631,21 @@ async function refreshAll() {
             : '规则归因：默认未命中（沿用当前网络）'
         }
       }
+      const directRootBtn = $('direct-root-btn')
+      if (directRootBtn) {
+        const directTarget = currentRootDomain || currentDomain
+        const isDirectActive =
+          Boolean(directTarget) &&
+          Array.isArray(status.directDomains) &&
+          status.directDomains.some((d) => domainMatches(directTarget, d))
+        directRootBtn.textContent = isDirectActive
+          ? (IS_EN ? '✓ Physical Direct (Remove)' : '✓ 已设真直连（点击取消）')
+          : (IS_EN ? '⚡ Physical Direct' : '⚡ 设物理直连')
+        directRootBtn.classList.toggle('active', isDirectActive)
+        directRootBtn.title = isDirectActive
+          ? (IS_EN ? 'Click to remove from Physical NIC Direct' : '点击从物理网卡真直连列表中移除')
+          : (IS_EN ? 'Pin to Physical NIC Direct (bypass TUN / Fake-IP)' : '加入物理网卡真直连（绕过 TUN / Fake-IP）')
+      }
       if (cfg.pacEnabled && sovereignty.hijackedByOther) {
         verdictCard.className = 'card verdict-err'
         $('cur-match').textContent = IS_EN
@@ -604,11 +655,31 @@ async function refreshAll() {
           ? '🔴 Warning: Another proxy extension or policy controls browser proxy settings. Disable conflicting extensions and re-enable PAC.'
           : '🔴 严重警告：检测到 SwitchyOmega / ZeroOmega / 其他代理扩展或系统策略接管了浏览器代理设置，AnchorIP PAC 当前无法生效！请停用冲突的代理扩展后重新启用。'
         lockAlert.classList.remove('hidden')
-      } else if (obs.directMatched && !obs.tempOverride && !matched) {
-        verdictCard.className = 'card verdict-ok'
-        $('cur-match').textContent = IS_EN
-          ? `🏠 Physical NIC Direct (${obs.directMatched}) — bypasses TUN / Fake-IP`
-          : `🏠 物理网卡真直连（命中 ${obs.directMatched} · 绕过 TUN / Fake-IP）`
+      } else if (obs.customDirectMatched && !obs.tempOverride) {
+        if (obs.overriddenPacRule) {
+          verdictCard.className = 'card verdict-warn'
+          $('cur-match').textContent = IS_EN
+            ? `⚠️ Direct override: forced DIRECT by ${obs.customDirectMatched}`
+            : `⚠️ 直连覆盖：已被自定义真直连 (${obs.customDirectMatched}) 覆盖固定 IP`
+          lockAlert.textContent = IS_EN
+            ? `⚠️ Custom direct rule "${obs.customDirectMatched}" overrides fixed-IP rule "${obs.overriddenPacRule.domain}". Click Bind Fixed IP below to clear an exact override.`
+            : `⚠️ 当前域名虽有固定 IP 规则「${obs.overriddenPacRule.domain}」，但被自定义直连规则「${obs.customDirectMatched}」覆盖（未走固定 IP）！重新点击「绑定固定 IP」可自动清除同名直连覆盖。`
+          lockAlert.classList.remove('hidden')
+        } else if (obs.physicalDirectActive) {
+          verdictCard.className = 'card verdict-ok'
+          $('cur-match').textContent = IS_EN
+            ? `🏠 Physical NIC Direct (${obs.customDirectMatched}) — bypasses TUN / Fake-IP`
+            : `🏠 物理网卡真直连（命中 ${obs.customDirectMatched} · 经智能总口绕过 TUN / Fake-IP）`
+        } else {
+          verdictCard.className = 'card verdict-warn'
+          $('cur-match').textContent = IS_EN
+            ? `⚠️ Plain DIRECT (${obs.customDirectMatched}) — Smart Router offline / TUN-bypass off`
+            : `⚠️ 普通直连（${obs.customDirectMatched} · 智能总口未开启，未穿透 TUN / Fake-IP）`
+          lockAlert.textContent = IS_EN
+            ? 'Smart Router is offline or TUN bypass is disabled in AnchorIP Studio, so this rule uses plain browser DIRECT and may still traverse TUN adapters.'
+            : '当前智能总口未监听或已关闭「穿透 TUN / Fake-IP」，浏览器仅执行普通 DIRECT，仍可能被 Clash TUN 虚拟网卡接管。'
+          lockAlert.classList.remove('hidden')
+        }
       } else if (obs.bypassedBy && !obs.tempOverride) {
         verdictCard.className = 'card verdict-warn'
         if (obs.overriddenPacRule) {
@@ -868,9 +939,11 @@ async function refreshSubdomainSniffer() {
   const boundHosts = []
   const bypassedHosts = []
   const unboundHosts = []
+  const directList = Array.isArray(latestStatus?.directDomains) ? latestStatus.directDomains : []
   for (const h of hosts) {
     const tempHit = Boolean(findActiveTempRoute(h, latestStatus))
-    if (!tempHit && isBypassedHost(h, latestStatus)) {
+    const directHit = !tempHit && directList.some((d) => domainMatches(h, d))
+    if (directHit || (!tempHit && isBypassedHost(h, latestStatus))) {
       bypassedHosts.push(h)
       continue
     }
@@ -1034,16 +1107,27 @@ async function bindTargetDomain(targetDomain) {
   const lineId = $('line-select').value
   if (!lineId) return showMsg(IS_EN ? 'Add a fixed line in AnchorIP Studio first' : '请先在客户端添加固定专线', true)
   try {
-    await apiFetch('/api/v1/pac-rules', {
+    const res = await apiFetch('/api/v1/pac-rules', {
       method: 'POST',
       body: JSON.stringify({ domain: targetDomain, lineId }),
     })
     await syncAndApplyLocalPac(true)
-    showMsg(
-      IS_EN
-        ? `✅ Bound ${targetDomain} to fixed IP & synced local PAC. Reload tab to verify.`
-        : `✅ 已将 ${targetDomain} 绑定至固定 IP 并本地同步 PAC，刷新网页即可走固定出口`,
-    )
+    const cleared = Array.isArray(res?.clearedOverrides) ? res.clearedOverrides : []
+    const childConflicts = Array.isArray(res?.childDirectConflicts) ? res.childDirectConflicts : []
+    let msg = IS_EN
+      ? `✅ Bound ${targetDomain} to fixed IP & synced local PAC. Reload tab to verify.`
+      : `✅ 已将 ${targetDomain} 绑定至固定 IP 并本地同步 PAC，刷新网页即可走固定出口`
+    if (cleared.length > 0) {
+      msg += IS_EN
+        ? ` (cleared direct/bypass override: ${cleared.join(', ')})`
+        : `（已自动清除直连/省流覆盖：${cleared.join(', ')}）`
+    }
+    if (childConflicts.length > 0) {
+      msg += IS_EN
+        ? ` ⚠️ Child direct rules still active: ${childConflicts.join(', ')}`
+        : ` ⚠️ 注意：以下子域直连规则仍优先生效：${childConflicts.join(', ')}`
+    }
+    showMsg(msg, childConflicts.length > 0)
     await refreshAll()
   } catch (err) {
     showMsg(err.message, true)
@@ -1054,16 +1138,16 @@ async function pinDirectDomain(target) {
   if (!target) return showMsg(IS_EN ? 'Cannot set direct rule for this tab' : '当前标签页无法设为物理直连', true)
   try {
     const existing = Array.isArray(latestStatus?.directDomains) ? latestStatus.directDomains : []
-    const already = existing.some((d) => String(d).toLowerCase() === target.toLowerCase())
-    if (already) {
-      await apiFetch(`/api/v1/direct-domains?domain=${encodeURIComponent(target)}`, {
+    const matchedEntry = existing.find((d) => domainMatches(target, d))
+    if (matchedEntry) {
+      await apiFetch(`/api/v1/direct-domains?domain=${encodeURIComponent(matchedEntry)}`, {
         method: 'DELETE',
       })
       await syncAndApplyLocalPac(true)
       showMsg(
         IS_EN
-          ? `Removed ${target} from Physical NIC Direct.`
-          : `已将 ${target} 移出物理真直连列表`,
+          ? `Removed ${matchedEntry} from Physical NIC Direct.`
+          : `已将 ${matchedEntry} 移出物理真直连列表`,
       )
     } else {
       await apiFetch('/api/v1/direct-domains', {
@@ -1143,6 +1227,7 @@ $('bundle-btn').addEventListener('click', async () => {
         domains: currentBundle.domains,
         lineId,
         note: bundleDisplayName(currentBundle),
+        presetId: currentBundle.presetId || undefined,
       }),
     })
     await syncAndApplyLocalPac(true)

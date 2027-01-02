@@ -26,7 +26,9 @@ import {
   addDirectDomains,
   allowDomainGuardHost,
   clearDirectDomains,
+  openBrowserExtensionStore,
   removeDirectDomain,
+  removeDirectDomains,
   saveSmartRouterSettings,
   approveExtensionPairing,
   batchDeletePacRules,
@@ -210,6 +212,8 @@ export function App() {
   const privacyMaskedRef = useRef(privacyMasked)
   const reloadSeqRef = useRef(0)
   const pollInFlightRef = useRef(false)
+  const busyDepthRef = useRef(0)
+  const toastTimerRef = useRef<number | null>(null)
   const dashboardRef = useRef<DashboardState | null>(null)
   const tabRef = useRef(tab)
   const lastSampleAt = useRef(0)
@@ -220,10 +224,24 @@ export function App() {
     privacyMaskedRef.current = privacyMasked
   }, [privacyMasked])
 
+  const enterBusy = useCallback((key: string) => {
+    busyDepthRef.current += 1
+    setBusy(key)
+  }, [])
+
+  const leaveBusy = useCallback(() => {
+    busyDepthRef.current = Math.max(0, busyDepthRef.current - 1)
+    if (busyDepthRef.current === 0) setBusy(null)
+  }, [])
+
   const notify = useCallback((kind: 'ok' | 'error', rawText: string) => {
     const text = maskFreeTextIpsAndPorts(rawText, privacyMaskedRef.current)
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current)
+    }
     setToast({ kind, text })
-    window.setTimeout(() => {
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null
       setToast((prev) => (prev?.text === text ? null : prev))
     }, 4000)
   }, [])
@@ -493,7 +511,7 @@ export function App() {
   }, [state?.config.lines, privacyMasked])
 
   const runAction = async (key: string, fn: () => Promise<string | void>, rethrow = false) => {
-    setBusy(key)
+    enterBusy(key)
     try {
       const msg = await fn()
       await reload()
@@ -502,7 +520,7 @@ export function App() {
       notify('error', String(err))
       if (rethrow) throw err
     } finally {
-      setBusy(null)
+      leaveBusy()
     }
   }
 
@@ -516,7 +534,7 @@ export function App() {
   const handleCreateAndProbeLine = async (
     line: FixedLineConfig,
   ): Promise<{ line: FixedLineConfig; report: ProbeReport | null } | null> => {
-    setBusy('createAndProbe')
+    enterBusy('createAndProbe')
     try {
       // Several accounts can share a display name, host and port.
       const id = line.id || 'line_' + Array.from(
@@ -582,25 +600,31 @@ export function App() {
       notify('error', String(err))
       return null
     } finally {
-      setBusy(null)
+      leaveBusy()
     }
   }
 
   const handleCreateWorkspaceReturning = async (
     ws: WorkspaceConfig,
   ): Promise<WorkspaceConfig | null> => {
-    setBusy('saveWs')
+    enterBusy('saveWs')
     try {
       const cfg = await upsertWorkspace(ws)
       await reload()
       const saved = cfg.workspaces[cfg.workspaces.length - 1] ?? null
-      notify('ok', bi(`工作空间「${ws.name}」已创建，点击即可打开隔离浏览器`, `Workspace "${ws.name}" created`))
+      const msg =
+        ws.kind === 'app'
+          ? bi(`桌面应用空间「${ws.name}」已创建，点击即可通过固定 IP 启动`, `App workspace "${ws.name}" created`)
+          : ws.kind === 'terminal'
+            ? bi(`CLI 终端空间「${ws.name}」已创建，点击即可打开固定 IP 终端`, `Terminal workspace "${ws.name}" created`)
+            : bi(`工作空间「${ws.name}」已创建，点击即可打开隔离浏览器`, `Workspace "${ws.name}" created`)
+      notify('ok', msg)
       return saved
     } catch (err) {
       notify('error', String(err))
       return null
     } finally {
-      setBusy(null)
+      leaveBusy()
     }
   }
 
@@ -683,7 +707,7 @@ export function App() {
   const pageSubtitle: Record<NavTab, string> = {
     dashboard: bi('全球固定 IP 航线态势与三灯全链路体检', 'Global route radar & 3-light readiness'),
     monitor: bi('实时逐条走流核验 · 智能诊断 · 平台直通矩阵', 'Live trace · Diagnostics · Platform health'),
-    'browser-rules': bi('浏览器扩展一键免码配对 · 39 款常用网站勾选分流', '1-click extension pairing · 39 site bundles'),
+    'browser-rules': bi('浏览器扩展一键免码配对 · 97 款常用网站勾选分流', '1-click extension pairing · 97 site bundles'),
     'ai-apps': bi('反重力 / Cursor / Claude 桌面端一键固定 IP 接管与 CLI 总口', '1-click AI desktop launch & Smart Router'),
     workspaces: bi('独立隔离浏览器 · Cookie / WebRTC / 时区防串号', 'Isolated browsers · Cookie & WebRTC lock'),
     'router-gateway': bi('v1.4 即将推出：华硕 Merlin / OpenWrt / NAS 常驻网关', 'Coming in v1.4: anchor-gatewayd router node'),
@@ -702,7 +726,19 @@ export function App() {
     })
   }
 
-  const handleLaunchAiClient = (appId: string, lineId?: string, useSmartRouter = true) => {
+  const handleInstallExtensionFromStore = (
+    kind: 'edge' | 'firefox' | 'chrome',
+    viaFixedLine = false,
+  ) => {
+    void runAction(`openExtStore:${kind}`, async () => {
+      return await openBrowserExtensionStore(kind, viaFixedLine)
+    })
+  }
+
+  const handleLaunchAiClient = (appId: string, lineId?: string, useSmartRouter?: boolean) => {
+    const resolvedSmart =
+      useSmartRouter ??
+      Boolean(state.smartRouterStatus?.listening || state.config.smartRouter?.enabled)
     const fallbackLine =
       lineId ||
       state.config.lines.find((l) => l.enabled && !l.standby && l.localPort > 0)?.id ||
@@ -711,7 +747,7 @@ export function App() {
       return await launchAiClientFixedIp({
         appId,
         lineId: fallbackLine || null,
-        useSmartRouter,
+        useSmartRouter: resolvedSmart,
       })
     })
   }
@@ -792,11 +828,17 @@ export function App() {
     )
   }
 
-  const handleBatchUpsertPac = async (domains: string[], lineId: string, note?: string, onlyMissing = false) => {
+  const handleBatchUpsertPac = async (
+    domains: string[],
+    lineId: string,
+    note?: string,
+    onlyMissing = false,
+    presetId?: string | null,
+  ) => {
     await runAction(
       'pacBatch',
       async () => {
-        const [count] = await batchUpsertPacRules({ domains, lineId, note, onlyMissing })
+        const [count] = await batchUpsertPacRules({ domains, lineId, note, onlyMissing, presetId })
         if (onlyMissing) {
           return bi(
             `已补全「${note ?? '网站套件'}」的 ${count} 条缺失规则，保留已有绑定`,
@@ -812,9 +854,13 @@ export function App() {
     )
   }
 
-  const handleBatchDeletePac = async (domains: string[], label?: string) => {
+  const handleBatchDeletePac = async (
+    domains: string[],
+    label?: string,
+    sourcePresetId?: string | null,
+  ) => {
     await runAction('pacBatchDel', async () => {
-      await batchDeletePacRules(domains)
+      await batchDeletePacRules(domains, sourcePresetId)
       return bi(`已取消勾选「${label ?? '网站套件'}」`, `Disabled "${label ?? 'site bundle'}"`)
     })
   }
@@ -910,7 +956,7 @@ export function App() {
   const liveConnCount = state.snapshots.reduce((sum, s) => sum + s.activeConnections, 0)
   const enabledPacCount = state.config.pacRules.filter((r) => r.enabled).length
   const bypassingAiCount = (state.runningAppRadar ?? []).filter(
-    (i) => i.category === 'ai_client' && i.status === 'bypassing',
+    (i) => i.category !== 'browser' && i.status === 'bypassing',
   ).length
   const extOfflineWithRules =
     enabledPacCount > 0 && Boolean(state.extensionStatus) && !state.extensionStatus?.online
@@ -1490,6 +1536,7 @@ export function App() {
                 setTab('pool')
               }}
               onStartBrowserPairing={handleStartBrowserPairing}
+              onInstallFromStore={handleInstallExtensionFromStore}
               onLaunchAiClient={(appId) => handleLaunchAiClient(appId)}
               onRefreshRadar={handleRefreshRadar}
               onGoAiApps={() => setTab('ai-apps')}
@@ -1559,14 +1606,19 @@ export function App() {
               }
               onGoAiApps={() => setTab('ai-apps')}
               onStartBrowserPairing={handleStartBrowserPairing}
+              onInstallFromStore={handleInstallExtensionFromStore}
               onSaveWorkspace={async (ws: WorkspaceConfig) => {
-                await runAction('saveWs', async () => {
-                  const isEdit = Boolean(ws.id)
-                  await upsertWorkspace(ws)
-                  return isEdit
-                    ? bi(`工作空间「${ws.name}」已更新`, `Workspace "${ws.name}" updated`)
-                    : bi(`工作空间「${ws.name}」已添加`, `Workspace "${ws.name}" added`)
-                })
+                await runAction(
+                  'saveWs',
+                  async () => {
+                    const isEdit = Boolean(ws.id)
+                    await upsertWorkspace(ws)
+                    return isEdit
+                      ? bi(`工作空间「${ws.name}」已更新`, `Workspace "${ws.name}" updated`)
+                      : bi(`工作空间「${ws.name}」已添加`, `Workspace "${ws.name}" added`)
+                  },
+                  true,
+                )
               }}
               onDeleteWorkspace={async (id: string) => {
                 await runAction('delWs', async () => {
@@ -1675,7 +1727,8 @@ export function App() {
               }}
               onToggleTunBypassDirect={async (enabled) => {
                 await runAction('tunBypass', async () => {
-                  const cur = state.config.smartRouter ?? {
+                  const latestCfg = (dashboardRef.current ?? state).config
+                  const cur = latestCfg.smartRouter ?? {
                     enabled: false,
                     listenPort: 18100,
                     fallbackMode: 'upstreamOrDirect' as const,
@@ -1685,7 +1738,15 @@ export function App() {
                     tunBypassDirect: true,
                     directDomains: [],
                   }
-                  await saveSmartRouterSettings({ ...cur, tunBypassDirect: enabled })
+                  const safeLanShare =
+                    cur.lanShare && (!cur.lanPassword || cur.lanPassword.trim().length < 4)
+                      ? false
+                      : cur.lanShare
+                  await saveSmartRouterSettings({
+                    ...cur,
+                    lanShare: safeLanShare,
+                    tunBypassDirect: enabled,
+                  })
                   return enabled
                     ? bi('已开启穿透 TUN / Fake-IP（物理直连经 :18100 直绑物理网卡）', 'Enabled TUN / Fake-IP bypass for Physical Direct')
                     : bi('已关闭穿透 TUN（浏览器仅返回普通 DIRECT）', 'Disabled TUN bypass (plain DIRECT in PAC)')
@@ -1708,6 +1769,15 @@ export function App() {
                 await runAction('rmDirect', async () => {
                   await removeDirectDomain(domain)
                   return bi(`已从物理直连移除 ${domain}`, `Removed ${domain} from physical direct`)
+                })
+              }}
+              onRemoveDirectDomains={async (domains) => {
+                await runAction('rmDirectBatch', async () => {
+                  await removeDirectDomains(domains)
+                  return bi(
+                    `已移除 ${domains.length} 条物理直连规则`,
+                    `Removed ${domains.length} physical direct rule(s)`,
+                  )
                 })
               }}
               onClearDirectDomains={async () => {
@@ -1799,10 +1869,14 @@ export function App() {
                 )
               }
               onSaveCustomClient={async (client) => {
-                await runAction('saveCustomAi', async () => {
-                  const saved = await saveCustomAiClient(client)
-                  return bi(`已保存自定义客户端「${saved.name}」`, `Saved custom client "${saved.name}"`)
-                })
+                await runAction(
+                  'saveCustomAi',
+                  async () => {
+                    const saved = await saveCustomAiClient(client)
+                    return bi(`已保存自定义客户端「${saved.name}」`, `Saved custom client "${saved.name}"`)
+                  },
+                  true,
+                )
               }}
               onDeleteCustomClient={async (id) => {
                 await runAction(`delCustomAi:${id}`, async () => {
@@ -1811,12 +1885,16 @@ export function App() {
                 })
               }}
               onSetBuiltinPath={async (appId, path) => {
-                await runAction(`setAiPath:${appId}`, async () => {
-                  await setBuiltinAiClientPath(appId, path)
-                  return path
-                    ? bi('已保存手动路径', 'Saved custom executable path')
-                    : bi('已恢复自动探测', 'Reset to auto-detect')
-                })
+                await runAction(
+                  `setAiPath:${appId}`,
+                  async () => {
+                    await setBuiltinAiClientPath(appId, path)
+                    return path
+                      ? bi('已保存手动路径', 'Saved custom executable path')
+                      : bi('已恢复自动探测', 'Reset to auto-detect')
+                  },
+                  true,
+                )
               }}
               onCreateWorkspace={handleCreateWorkspaceReturning}
               onRefreshRadar={handleRefreshRadar}
@@ -1943,7 +2021,7 @@ export function App() {
               focusLineId={focusLineId}
               onConsumeFocusLine={() => setFocusLineId(null)}
               onUpsertLine={async (line: FixedLineConfig, expected?: FixedLineConfig) => {
-                setBusy('upsertLine')
+                enterBusy('upsertLine')
                 try {
                   const isEdit = Boolean(line.id)
                   await upsertLine(line, expected)
@@ -1962,7 +2040,7 @@ export function App() {
                   notify('error', String(err))
                   throw err
                 } finally {
-                  setBusy(null)
+                  leaveBusy()
                 }
               }}
               onCreateAndProbeLine={handleCreateAndProbeLine}
@@ -1995,7 +2073,7 @@ export function App() {
                 cm: ChainMode,
                 opts?: { standby?: boolean; preverified?: PreverifiedBatchImportItem[] },
               ) => {
-                setBusy('batch')
+                enterBusy('batch')
                 try {
                   const [count] = await batchImportLines(raw, cm, opts)
                   await reload()
@@ -2012,7 +2090,7 @@ export function App() {
                   notify('error', String(err))
                   throw err
                 } finally {
-                  setBusy(null)
+                  leaveBusy()
                 }
               }}
               onDeleteLine={async (lineId: string) => {
@@ -2133,6 +2211,7 @@ export function App() {
               focusSection={settingsFocusSection}
               onConsumeFocusSection={() => setSettingsFocusSection(null)}
               onStartBrowserPairing={handleStartBrowserPairing}
+              onInstallFromStore={handleInstallExtensionFromStore}
               onOpenUpdateModal={() => setUpdateModalOpen(true)}
               onCheckUpdate={() =>
                 void runAction('checkUpdate', async () => {

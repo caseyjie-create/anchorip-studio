@@ -945,6 +945,7 @@ fn completion_only_inserts_missing_domains() {
         line_id: "old".into(),
         note: "keep".into(),
         enabled: false,
+        preset_id: None,
     }];
     assert_eq!(
         merge_pac_rules(
@@ -952,7 +953,8 @@ fn completion_only_inserts_missing_domains() {
             vec!["A.invalid".into(), "b.invalid".into()],
             "new".into(),
             Some("bundle".into()),
-            true
+            true,
+            None,
         ),
         1
     );

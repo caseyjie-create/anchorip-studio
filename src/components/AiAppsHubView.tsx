@@ -18,7 +18,7 @@ import {
   Zap,
 } from 'lucide-react'
 import { useMemo, useState } from 'react'
-import { maskIpDisplay } from '../data/geo-places'
+import { maskFreeTextIpsAndPorts, maskProxyUrlDisplay } from '../data/geo-places'
 import { BrandIcon } from '../data/workspace-presets'
 import type {
   AiClientCategory,
@@ -109,7 +109,9 @@ export function AiAppsHubView({
     [state.config.lines],
   )
   const [selectedLineId, setSelectedLineId] = useState<string>(() => activeLines[0]?.id ?? '')
-  const [useSmartRouter, setUseSmartRouter] = useState(true)
+  const [useSmartRouter, setUseSmartRouter] = useState<boolean>(() =>
+    Boolean(state.smartRouterStatus?.listening || state.config.smartRouter?.enabled),
+  )
   const [catFilter, setCatFilter] = useState<CategoryFilter>('all')
   const [dirOpen, setDirOpen] = useState(false)
   const [dirQuery, setDirQuery] = useState('')
@@ -159,9 +161,21 @@ export function AiAppsHubView({
     return (app.category ?? 'desktopApp') === catFilter
   }
 
+  const formatSandboxHint = (hint: string) => {
+    const localized = hint.includes('network_access = false')
+      ? bi(hint, 'Sandbox networking is disabled in ~/.codex/config.toml (network_access = false); external requests may be blocked by Codex itself.')
+      : hint.includes('.network.domains]')
+        ? bi(hint, 'Custom domain allowlist found in ~/.codex/config.toml; allow qq.com or other sites inside Codex if blocked.')
+        : hint
+    return maskFreeTextIpsAndPorts(localized, masked)
+  }
+
   const readyDesktopApps = useMemo(
-    () => desktopApps.filter((a) => (isDetected(a) || a.isCustom) && filterMatches(a)),
-    [desktopApps, catFilter],
+    () =>
+      (catFilter === 'custom'
+        ? allApps.filter((a) => Boolean(a.isCustom))
+        : desktopApps.filter((a) => (isDetected(a) || a.isCustom) && filterMatches(a))),
+    [allApps, desktopApps, catFilter],
   )
   const undetectedDesktopApps = useMemo(() => {
     const q = dirQuery.trim().toLowerCase()
@@ -186,7 +200,12 @@ export function AiAppsHubView({
     for (const a of cliApps) {
       seen.add(a.appId)
       const fb = CLI_CMD_FALLBACK[a.appId]
-      const cmdParts = [fb?.cmd?.split(' ')[0] || a.displayPath || a.appId, ...(a.extraArgs ?? [])]
+      const cmdParts = [
+        a.isCustom && a.executable
+          ? (/\s/.test(a.executable) ? `"${a.executable}"` : a.executable)
+          : (fb?.cmd?.split(' ')[0] || a.displayPath || a.appId),
+        ...(a.extraArgs ?? []),
+      ]
       list.push({
         id: a.appId,
         label: fb?.label || a.name,
@@ -463,16 +482,18 @@ export function AiAppsHubView({
                         lineHeight: 1.4,
                       }}
                     >
-                      {app.sandboxHint}
+                      {formatSandboxHint(app.sandboxHint)}
                     </div>
                   )}
 
                   {app.ideProxyConfigured && app.ideProxyValue && (
                     <div className="mono" style={{ fontSize: 11, color: 'var(--gh-success-fg)', overflowWrap: 'anywhere' }}>
-                      {app.appId === 'zed' ? 'proxy' : 'http.proxy'} ={' '}
-                      {masked
-                        ? maskIpDisplay(app.ideProxyValue, true).replace(/:(\d{2,5})\b/g, ':••••')
-                        : app.ideProxyValue}
+                      {app.ideProxyKind?.kind === 'customJsonKey'
+                        ? app.ideProxyKind.jsonKey
+                        : app.appId === 'zed'
+                          ? 'proxy'
+                          : 'http.proxy'}{' '}
+                      = {maskProxyUrlDisplay(app.ideProxyValue, masked)}
                     </div>
                   )}
 
@@ -771,7 +792,7 @@ export function AiAppsHubView({
                 )}
               </div>
               <div className="mono muted" style={{ fontSize: 11.5, overflowWrap: 'anywhere' }}>
-                {cliRunCmd}
+                {maskFreeTextIpsAndPorts(cliRunCmd, masked)}
               </div>
             </div>
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -785,6 +806,28 @@ export function AiAppsHubView({
                   <Zap size={12} />
                   {bi('打开固定 IP 终端', 'Launch Terminal')}
                 </button>
+              )}
+              {activeCli?.isCustom && activeCli.app && (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    title={bi('编辑自定义 CLI', 'Edit custom CLI')}
+                    onClick={() => setModalState({ open: true, mode: 'custom', app: activeCli.app! })}
+                  >
+                    <Pencil size={12} />
+                  </button>
+                  {onDeleteCustomClient && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      title={bi('删除自定义 CLI', 'Delete custom CLI')}
+                      onClick={() => void onDeleteCustomClient(activeCli.id)}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  )}
+                </>
               )}
               <button
                 type="button"
@@ -815,7 +858,7 @@ export function AiAppsHubView({
                 overflowWrap: 'anywhere',
               }}
             >
-              {shellSnippet}
+              {maskFreeTextIpsAndPorts(shellSnippet, masked)}
             </pre>
             <button
               type="button"
@@ -908,6 +951,7 @@ export function AiAppsHubView({
         open={modalState.open}
         mode={modalState.mode}
         initialApp={modalState.app}
+        customClients={state.config.customAiClients}
         bi={bi}
         onClose={() => setModalState({ open: false, mode: 'custom', app: null })}
         onSaveCustom={async (client) => {

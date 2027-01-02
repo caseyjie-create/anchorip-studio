@@ -15,8 +15,8 @@
 use crate::dial::{dial_direct_only, dial_for_line, dial_upstream_or_direct, ensure_no_self_loop};
 use crate::domain_guard::{
     DEFAULT_GATEWAY_HEAVY_UPDATE_DOMAINS, DomainGuardDecision, is_loopback_host,
-    match_custom_direct_domain, match_domestic_direct_domain, normalize_rule_pattern,
-    normalize_target_host, rule_matches_host,
+    match_domestic_direct_domain, normalize_rule_pattern,
+    normalize_target_host, rule_matches_host, rule_pattern_specificity,
 };
 use crate::manager::{LineRuntime, RunningLine};
 use crate::process::lookup_local_process;
@@ -202,8 +202,10 @@ impl Ipv4Subnet {
 /// Priority:
 /// 1. Loopback target -> reject if pointing to AnchorIP's own proxy ports, else direct loopback
 /// 2. Unexpired temporary overrides (browser extension 15-min trial)
-/// 3. Heavy update / user bypass domains -> fallback (never burns paid residential GBs)
-/// 4. Explicit PAC / preset routes -> matched fixed line (Fail-Closed when paused)
+/// 3. Unified specificity-ranked rules merging custom physical direct (tie-break 2), bypass (1),
+///    and explicit fixed-line routes (0), so a more-specific fixed-IP subdomain rule ALWAYS beats
+///    a broader parent direct/bypass rule (and Fail-Closes when paused)
+/// 4. Built-in domestic CN direct (when `bypass_domestic_direct` is enabled)
 /// 5. Unmatched -> fallback
 pub fn evaluate_smart_route(
     policy: &SmartRouterPolicy,
@@ -222,55 +224,119 @@ pub fn evaluate_smart_route(
         return SmartRouteDecision::DirectLoopback;
     }
 
-    for ov in &policy.temp_overrides {
+    // Tier 1: Active non-expired temporary overrides (specificity desc, normalized asc, index asc).
+    struct TempCandidate {
+        spec: (u8, usize, usize),
+        idx: usize,
+        pat: String,
+        line_id: String,
+    }
+    let mut best_temp: Option<TempCandidate> = None;
+    for (idx, ov) in policy.temp_overrides.iter().enumerate() {
         if ov.expires_at.is_some_and(|exp| exp <= now) {
             continue;
         }
         let pat = normalize_rule_pattern(&ov.pattern);
         if !pat.is_empty() && rule_matches_host(&host, &pat) {
-            return SmartRouteDecision::Line {
-                line_id: ov.line_id.clone(),
-                matched_rule: pat,
-                is_temp: true,
-            };
-        }
-    }
-
-    // Explicit user-pinned Physical NIC Direct rules (e.g. 115cdn.net / custom CDNs)
-    // take effect even when built-in `bypass_domestic_direct` is toggled off.
-    if let Some(matched) = match_custom_direct_domain(&host, &policy.direct_domains) {
-        return SmartRouteDecision::DirectDomestic {
-            matched_rule: matched,
-        };
-    }
-
-    if policy.bypass_heavy_domains {
-        for heavy in DEFAULT_GATEWAY_HEAVY_UPDATE_DOMAINS {
-            if rule_matches_host(&host, heavy) {
-                return SmartRouteDecision::BypassHeavy {
-                    matched_rule: (*heavy).to_owned(),
-                };
+            let spec = rule_pattern_specificity(&pat);
+            let better = best_temp.as_ref().is_none_or(|b| {
+                spec > b.spec
+                    || (spec == b.spec && (pat < b.pat || (pat == b.pat && idx < b.idx)))
+            });
+            if better {
+                best_temp = Some(TempCandidate {
+                    spec,
+                    idx,
+                    pat,
+                    line_id: ov.line_id.clone(),
+                });
             }
         }
     }
-    for custom_bypass in &policy.bypass_domains {
+    if let Some(best) = best_temp {
+        return SmartRouteDecision::Line {
+            line_id: best.line_id,
+            matched_rule: best.pat,
+            is_temp: true,
+        };
+    }
+
+    // Tier 2: Unified specificity-sorted merge across CustomDirect (2), Bypass (1), FixedLine (0).
+    // Specificity wins first; tier priority breaks ties ONLY for equal specificity.
+    #[derive(Clone, Eq, PartialEq)]
+    enum TierKind {
+        Direct(String),
+        Bypass(String),
+        Line(String, String),
+    }
+    struct TierCandidate {
+        spec: (u8, usize, usize),
+        prio: u8,
+        pat: String,
+        idx: usize,
+        kind: TierKind,
+    }
+    let mut best_rule: Option<TierCandidate> = None;
+    let mut consider = |pat: String, prio: u8, idx: usize, kind: TierKind| {
+        if pat.is_empty() || !rule_matches_host(&host, &pat) {
+            return;
+        }
+        let spec = rule_pattern_specificity(&pat);
+        let better = best_rule.as_ref().is_none_or(|b| {
+            spec > b.spec
+                || (spec == b.spec
+                    && (prio > b.prio
+                        || (prio == b.prio && (pat < b.pat || (pat == b.pat && idx < b.idx)))))
+        });
+        if better {
+            best_rule = Some(TierCandidate {
+                spec,
+                prio,
+                pat,
+                idx,
+                kind,
+            });
+        }
+    };
+
+    for (idx, custom) in policy.direct_domains.iter().enumerate() {
+        let pat = normalize_rule_pattern(custom);
+        consider(pat.clone(), 2, idx, TierKind::Direct(pat));
+    }
+    if policy.bypass_heavy_domains {
+        for (idx, heavy) in DEFAULT_GATEWAY_HEAVY_UPDATE_DOMAINS.iter().enumerate() {
+            let pat = (*heavy).to_owned();
+            consider(pat.clone(), 1, idx, TierKind::Bypass(pat));
+        }
+    }
+    let bypass_base = DEFAULT_GATEWAY_HEAVY_UPDATE_DOMAINS.len();
+    for (idx, custom_bypass) in policy.bypass_domains.iter().enumerate() {
         let pat = normalize_rule_pattern(custom_bypass);
-        if !pat.is_empty() && rule_matches_host(&host, &pat) {
-            return SmartRouteDecision::BypassHeavy { matched_rule: pat };
-        }
+        consider(pat.clone(), 1, bypass_base + idx, TierKind::Bypass(pat));
     }
-
-    for rule in &policy.routes {
+    for (idx, rule) in policy.routes.iter().enumerate() {
         let pat = normalize_rule_pattern(&rule.pattern);
-        if !pat.is_empty() && rule_matches_host(&host, &pat) {
-            return SmartRouteDecision::Line {
-                line_id: rule.line_id.clone(),
-                matched_rule: pat,
-                is_temp: false,
-            };
-        }
+        consider(
+            pat.clone(),
+            0,
+            idx,
+            TierKind::Line(rule.line_id.clone(), pat),
+        );
     }
 
+    if let Some(best) = best_rule {
+        return match best.kind {
+            TierKind::Direct(matched_rule) => SmartRouteDecision::DirectDomestic { matched_rule },
+            TierKind::Bypass(matched_rule) => SmartRouteDecision::BypassHeavy { matched_rule },
+            TierKind::Line(line_id, matched_rule) => SmartRouteDecision::Line {
+                line_id,
+                matched_rule,
+                is_temp: false,
+            },
+        };
+    }
+
+    // Tier 3: Built-in domestic CN direct rules (only when enabled).
     if policy.bypass_domestic_direct
         && let Some(matched) = match_domestic_direct_domain(&host, &[])
     {
@@ -280,6 +346,34 @@ pub fn evaluate_smart_route(
     }
 
     SmartRouteDecision::Fallback
+}
+
+pub const SMART_LOOPBACK_LINE_ID: &str = "__smart_loopback__";
+
+/// Returns the expected runtime tunnel `line_id` for an active Smart Router connection,
+/// or `None` if current policy rejects/blocks it (Fail-Closed).
+pub fn expected_smart_channel(
+    policy: &SmartRouterPolicy,
+    host: &str,
+    port: u16,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    match evaluate_smart_route(policy, host, port, now) {
+        SmartRouteDecision::LoopReject => None,
+        SmartRouteDecision::DirectLoopback => {
+            (policy.fallback_mode != SmartFallbackMode::FailClosedBlock)
+                .then(|| SMART_LOOPBACK_LINE_ID.to_owned())
+        }
+        SmartRouteDecision::Line { line_id, .. } => Some(line_id),
+        SmartRouteDecision::DirectDomestic { .. } => {
+            (policy.fallback_mode != SmartFallbackMode::FailClosedBlock)
+                .then(|| SMART_DIRECT_DOMESTIC_LINE_ID.to_owned())
+        }
+        SmartRouteDecision::BypassHeavy { .. } | SmartRouteDecision::Fallback => {
+            (policy.fallback_mode != SmartFallbackMode::FailClosedBlock)
+                .then(|| SMART_FALLBACK_LINE_ID.to_owned())
+        }
+    }
 }
 
 pub fn classify_peer_admission(
@@ -423,6 +517,7 @@ pub(crate) struct SmartRouterState {
     pub wsl_subnets: RwLock<Vec<Ipv4Subnet>>,
     pub last_wsl_refresh: RwLock<Option<Instant>>,
     pub fallback_runtime: Arc<LineRuntime>,
+    pub direct_runtime: Arc<LineRuntime>,
     pub bound_key: RwLock<Option<(String, u16)>>,
     pub bound_access_cfg: RwLock<Option<BoundAccessConfig>>,
     pub listener_cancel: RwLock<Option<CancellationToken>>,
@@ -457,6 +552,13 @@ impl SmartRouterState {
         };
         let fallback_runtime = Arc::new(LineRuntime::new(
             &fallback_spec,
+            Arc::clone(&connections),
+            Arc::clone(&domain_guard),
+            Arc::clone(&active_tunnels),
+        ));
+        let direct_spec = direct_domestic_line_spec(DEFAULT_SMART_ROUTER_PORT);
+        let direct_runtime = Arc::new(LineRuntime::new(
+            &direct_spec,
             connections,
             domain_guard,
             active_tunnels,
@@ -475,6 +577,7 @@ impl SmartRouterState {
             wsl_subnets: RwLock::new(Vec::new()),
             last_wsl_refresh: RwLock::new(None),
             fallback_runtime,
+            direct_runtime,
             bound_key: RwLock::new(None),
             bound_access_cfg: RwLock::new(None),
             listener_cancel: RwLock::new(None),
@@ -502,6 +605,11 @@ impl SmartRouterState {
             std::mem::replace(&mut *guard, CancellationToken::new())
         };
         old.cancel();
+        let old_direct = {
+            let mut guard = self.direct_runtime.tunnel_cancel.write();
+            std::mem::replace(&mut *guard, CancellationToken::new())
+        };
+        old_direct.cancel();
     }
 
     pub async fn stop_and_await(&self) {
@@ -908,12 +1016,14 @@ async fn handle_smart_socks5(
     let (mut policy, fallback_cancel) = ctx.request_policy();
     let initial_decision = evaluate_smart_route(&policy, &raw_host, target_port, Utc::now());
 
-    // Speculative SNI peek ONLY when client sent a literal IP on a TLS port and no IP/CIDR rule matched.
+    // Speculative SNI peek when client sent a literal IP on a TLS port and either no rule matched
+    // or only the heuristic `cn-ipv4` rule matched (explicit IP/CIDR rules pre-empt SNI).
     let should_peek_sni = is_ip_literal
-        && matches!(initial_decision, SmartRouteDecision::Fallback)
+        && (matches!(initial_decision, SmartRouteDecision::Fallback)
+            || is_heuristic_cn_ip_decision(&initial_decision))
         && SNI_PEEK_PORTS.contains(&target_port);
 
-    let (effective_host, dial_host, decision, prefix_buf, socks_reply_sent, via_sni) = if should_peek_sni {
+    let (effective_host, dial_host, decision, prefix_buf, handshake_reply_sent, via_sni) = if should_peek_sni {
         // RFC 1928 requires REP=0x00 before the client transmits TLS ClientHello.
         // If SNI resolves to a paused/blocked line, we drop the socket immediately with ZERO outbound bytes!
         ctx.guard_io(
@@ -923,24 +1033,26 @@ async fn handle_smart_socks5(
         let (peeked, sni_opt) = ctx
             .guard_io(&fallback_cancel, read_tls_sni_prefix(&mut client))
             .await?;
-        // Rules may have changed while waiting for ClientHello. Recheck IP/CIDR priority
+        // Rules may have changed while waiting for ClientHello. Recheck explicit IP/CIDR priority
         // before SNI, keeping the original cancellation token across strict-mode changes.
         policy = ctx.policy.read().clone();
         let latest = evaluate_smart_route(&policy, &raw_host, target_port, Utc::now());
-        if !matches!(latest, SmartRouteDecision::Fallback) {
+        if !matches!(latest, SmartRouteDecision::Fallback)
+            && !is_heuristic_cn_ip_decision(&latest)
+        {
             (raw_host.clone(), raw_host, latest, peeked, true, false)
         } else if let Some(sni) = sni_opt {
             let refined = evaluate_smart_route(&policy, &sni, target_port, Utc::now());
-            // Keep `raw_host` as `dial_host` when unmatched (`Fallback`) so `--resolve` / `/etc/hosts`
-            // connections to custom IPs are never redirected to an unresolvable SNI hostname.
-            // Only mark `via_sni = true` when `dial_host` was actually replaced by `sni`.
-            let is_fallback = matches!(refined, SmartRouteDecision::Fallback);
-            let next_dial = if is_fallback {
-                raw_host
-            } else {
+            // Keep `raw_host` as `dial_host` when unmatched (`Fallback`) on real IPs so `--resolve`
+            // / `/etc/hosts` keeps working; ALWAYS replace Fake-IP (`198.18.0.0/15`) with real SNI.
+            let replace_dial = !matches!(refined, SmartRouteDecision::Fallback)
+                || is_fake_ip_host(&raw_host);
+            let next_dial = if replace_dial {
                 sni.clone()
+            } else {
+                raw_host
             };
-            (sni, next_dial, refined, peeked, true, !is_fallback)
+            (sni, next_dial, refined, peeked, true, replace_dial)
         } else {
             (raw_host.clone(), raw_host, latest, peeked, true, false)
         }
@@ -959,7 +1071,7 @@ async fn handle_smart_socks5(
         target_port,
         "smart-socks5",
         prefix_buf,
-        socks_reply_sent,
+        handshake_reply_sent,
         true,
         false,
         is_loopback_peer,
@@ -968,6 +1080,29 @@ async fn handle_smart_socks5(
         client_process,
     )
     .await
+}
+
+fn is_heuristic_cn_ip_decision(d: &SmartRouteDecision) -> bool {
+    matches!(d, SmartRouteDecision::DirectDomestic { matched_rule } if matched_rule == "cn-ipv4")
+}
+
+fn is_fake_ip_host(raw: &str) -> bool {
+    let clean = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    let Ok(ip) = clean.parse::<IpAddr>() else {
+        return false;
+    };
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 198 && (o[1] == 18 || o[1] == 19)
+        }
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .is_some_and(|v4| {
+                let o = v4.octets();
+                o[0] == 198 && (o[1] == 18 || o[1] == 19)
+            }),
+    }
 }
 
 async fn handle_smart_http(
@@ -1034,23 +1169,71 @@ async fn handle_smart_http(
         (h, p, rebuilt.into_bytes())
     };
 
-    let decision = evaluate_smart_route(&policy, &target_host, target_port, Utc::now());
+    let mut policy = policy;
+    let initial_decision = evaluate_smart_route(&policy, &target_host, target_port, Utc::now());
+    let is_ip_literal = target_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+        .is_ok();
+    let should_peek_sni = is_connect
+        && is_ip_literal
+        && (matches!(initial_decision, SmartRouteDecision::Fallback)
+            || is_heuristic_cn_ip_decision(&initial_decision))
+        && SNI_PEEK_PORTS.contains(&target_port);
+
+    let (effective_host, dial_host, decision, final_prefix_buf, handshake_reply_sent, via_sni) =
+        if should_peek_sni {
+            // RFC 9110 requires 200 Connection Established before client transmits TLS ClientHello.
+            // If SNI resolves to a paused/blocked line, we drop the socket immediately with ZERO outbound bytes!
+            ctx.guard_io(
+                &fallback_cancel,
+                client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n"),
+            )
+            .await??;
+            let (peeked, sni_opt) = ctx
+                .guard_io(&fallback_cancel, read_tls_sni_prefix(&mut client))
+                .await?;
+            policy = ctx.policy.read().clone();
+            let latest = evaluate_smart_route(&policy, &target_host, target_port, Utc::now());
+            if !matches!(latest, SmartRouteDecision::Fallback)
+                && !is_heuristic_cn_ip_decision(&latest)
+            {
+                (target_host.clone(), target_host, latest, peeked, true, false)
+            } else if let Some(sni) = sni_opt {
+                let refined = evaluate_smart_route(&policy, &sni, target_port, Utc::now());
+                let replace_dial = !matches!(refined, SmartRouteDecision::Fallback)
+                    || is_fake_ip_host(&target_host);
+                let next_dial = if replace_dial {
+                    sni.clone()
+                } else {
+                    target_host
+                };
+                (sni, next_dial, refined, peeked, true, replace_dial)
+            } else {
+                (target_host.clone(), target_host, latest, peeked, true, false)
+            }
+        } else {
+            (target_host.clone(), target_host, initial_decision, prefix_buf, false, false)
+        };
+
     dispatch_smart_route(
         client,
         ctx,
         policy,
         fallback_cancel,
         decision,
-        target_host.clone(),
-        target_host,
+        effective_host,
+        dial_host,
         target_port,
         if is_connect { "smart-https" } else { "smart-http" },
-        prefix_buf,
-        false,
+        final_prefix_buf,
+        handshake_reply_sent,
         false,
         is_connect,
         is_loopback_peer,
-        false,
+        via_sni,
         client_pid,
         client_process,
     )
@@ -1069,7 +1252,7 @@ async fn dispatch_smart_route(
     target_port: u16,
     inbound_proto: &str,
     prefix_buf: Vec<u8>,
-    socks_reply_sent: bool,
+    handshake_reply_sent: bool,
     is_socks: bool,
     is_http_connect: bool,
     is_loopback_peer: bool,
@@ -1078,19 +1261,21 @@ async fn dispatch_smart_route(
     client_process: Option<String>,
 ) -> Result<()> {
     let reject_client = |mut s: TcpStream, http_code: &'static [u8], socks_rep: u8| async move {
-        if is_socks {
-            if !socks_reply_sent {
+        if !handshake_reply_sent {
+            if is_socks {
                 let _ = s
                     .write_all(&[0x05, socks_rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                     .await;
+            } else {
+                let _ = s.write_all(http_code).await;
             }
-        } else {
-            let _ = s.write_all(http_code).await;
         }
         let _ = s.shutdown().await;
     };
 
-    let reply: &[u8] = if is_socks && !socks_reply_sent {
+    let reply: &[u8] = if handshake_reply_sent {
+        &[]
+    } else if is_socks {
         &[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
     } else if is_http_connect {
         b"HTTP/1.1 200 Connection Established\r\n\r\n"
@@ -1337,6 +1522,27 @@ async fn dispatch_smart_route(
                 }
             };
 
+            // Re-verify policy & gate state after async dial so rule changes mid-handshake
+            // cannot relay a single byte onto the wrong channel.
+            let still_allowed = {
+                let latest_policy = ctx.policy.read();
+                expected_smart_channel(&latest_policy, &effective_host, target_port, Utc::now())
+                    .as_deref()
+                    == Some(target_spec.id.as_str())
+                    && target_rt.gate_state() == LineGateState::Active
+            };
+            if !still_allowed {
+                drop(outcome);
+                ctx.state.blocked_count.fetch_add(1, Ordering::Relaxed);
+                reject_client(
+                    client,
+                    b"HTTP/1.1 503 Service Unavailable\r\nX-AnchorIP-Block: route-changed\r\nContent-Length: 0\r\n\r\n",
+                    0x02,
+                )
+                .await;
+                return Ok(());
+            }
+
             *target_rt.last_error.write() = None;
             *target_rt.active_upstream.write() = outcome.via_upstream.clone();
             ctx.state
@@ -1369,9 +1575,27 @@ async fn dispatch_smart_route(
             Ok(())
         }
         SmartRouteDecision::DirectDomestic { .. } => {
+            let direct_spec = direct_domestic_line_spec(policy.listen_port);
+            if policy.fallback_mode == SmartFallbackMode::FailClosedBlock {
+                ctx.state.blocked_count.fetch_add(1, Ordering::Relaxed);
+                ctx.state.direct_runtime.record_blocked_target(
+                    &direct_spec,
+                    effective_host,
+                    target_port,
+                    client_pid,
+                    client_process,
+                    "智能总口严格白名单模式：未命中固定专线已拦截（含国内直连域）".to_owned(),
+                );
+                reject_client(
+                    client,
+                    b"HTTP/1.1 403 Forbidden\r\nX-AnchorIP-Block: smart-strict-unmatched\r\nContent-Length: 0\r\n\r\n",
+                    0x02,
+                )
+                .await;
+                return Ok(());
+            }
             let conn_id = Uuid::new_v4().to_string();
             let started_at = Utc::now();
-            let direct_spec = direct_domestic_line_spec(policy.listen_port);
             let dial_res = tokio::select! {
                 biased;
                 _ = fallback_cancel.cancelled() => return Ok(()),
@@ -1395,7 +1619,7 @@ async fn dispatch_smart_route(
                 Ok(o) => o,
                 Err(err) => {
                     let msg = err.to_string();
-                    ctx.state.fallback_runtime.push_connection(ConnectionRecord {
+                    ctx.state.direct_runtime.push_connection(ConnectionRecord {
                         id: conn_id,
                         line_id: SMART_DIRECT_DOMESTIC_LINE_ID.to_owned(),
                         line_name: SMART_DIRECT_DOMESTIC_LINE_NAME.to_owned(),
@@ -1424,6 +1648,24 @@ async fn dispatch_smart_route(
                 }
             };
 
+            let still_direct = {
+                let latest_policy = ctx.policy.read();
+                expected_smart_channel(&latest_policy, &effective_host, target_port, Utc::now())
+                    .as_deref()
+                    == Some(SMART_DIRECT_DOMESTIC_LINE_ID)
+            };
+            if !still_direct {
+                drop(outcome);
+                ctx.state.blocked_count.fetch_add(1, Ordering::Relaxed);
+                reject_client(
+                    client,
+                    b"HTTP/1.1 503 Service Unavailable\r\nX-AnchorIP-Block: route-changed\r\nContent-Length: 0\r\n\r\n",
+                    0x02,
+                )
+                .await;
+                return Ok(());
+            }
+
             ctx.state
                 .routed_to_direct_count
                 .fetch_add(1, Ordering::Relaxed);
@@ -1434,7 +1676,7 @@ async fn dispatch_smart_route(
             relay_and_track_with_options(
                 client,
                 outcome.stream,
-                Arc::clone(&ctx.state.fallback_runtime),
+                Arc::clone(&ctx.state.direct_runtime),
                 direct_spec,
                 conn_id,
                 effective_host,
@@ -1444,7 +1686,7 @@ async fn dispatch_smart_route(
                 client_process,
                 outcome.via_upstream,
                 started_at,
-                fallback_cancel,
+                fallback_cancel.child_token(),
                 Some(ctx.router_cancel.clone()),
                 initial_up,
                 None,
@@ -1530,6 +1772,24 @@ async fn dispatch_smart_route(
                 }
             };
 
+            let still_fallback = {
+                let latest_policy = ctx.policy.read();
+                expected_smart_channel(&latest_policy, &effective_host, target_port, Utc::now())
+                    .as_deref()
+                    == Some(SMART_FALLBACK_LINE_ID)
+            };
+            if !still_fallback {
+                drop(outcome);
+                ctx.state.blocked_count.fetch_add(1, Ordering::Relaxed);
+                reject_client(
+                    client,
+                    b"HTTP/1.1 503 Service Unavailable\r\nX-AnchorIP-Block: route-changed\r\nContent-Length: 0\r\n\r\n",
+                    0x02,
+                )
+                .await;
+                return Ok(());
+            }
+
             ctx.state
                 .routed_to_fallback_count
                 .fetch_add(1, Ordering::Relaxed);
@@ -1550,7 +1810,7 @@ async fn dispatch_smart_route(
                 client_process,
                 outcome.via_upstream,
                 started_at,
-                fallback_cancel,
+                fallback_cancel.child_token(),
                 Some(ctx.router_cancel.clone()),
                 initial_up,
                 None,
@@ -1986,5 +2246,274 @@ mod tests {
                 matched_rule: "custom-direct.example.com".to_owned()
             }
         );
+    }
+
+    #[tokio::test]
+    async fn fail_closed_block_rejects_domestic_direct_and_specificity_orders_routes() {
+        let now = Utc::now();
+        let policy_spec = SmartRouterPolicy {
+            routes: vec![
+                SmartRouteRule {
+                    pattern: "amazon.com".to_owned(),
+                    line_id: "line-retail".to_owned(),
+                    is_temp_override: false,
+                    expires_at: None,
+                },
+                SmartRouteRule {
+                    pattern: "aws.amazon.com".to_owned(),
+                    line_id: "line-aws".to_owned(),
+                    is_temp_override: false,
+                    expires_at: None,
+                },
+            ],
+            ..SmartRouterPolicy::default()
+        };
+        assert_eq!(
+            evaluate_smart_route(&policy_spec, "console.aws.amazon.com", 443, now),
+            SmartRouteDecision::Line {
+                line_id: "line-aws".to_owned(),
+                matched_rule: "aws.amazon.com".to_owned(),
+                is_temp: false,
+            }
+        );
+        assert_eq!(
+            evaluate_smart_route(&policy_spec, "www.amazon.com", 443, now),
+            SmartRouteDecision::Line {
+                line_id: "line-retail".to_owned(),
+                matched_rule: "amazon.com".to_owned(),
+                is_temp: false,
+            }
+        );
+
+        // FailClosedBlock must reject DirectDomestic (qq.com / .cn) with HTTP 403
+        let port = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let manager = crate::manager::GatewayManager::new();
+        manager
+            .sync_smart_router(SmartRouterPolicy {
+                enabled: true,
+                listen_port: port,
+                fallback_mode: SmartFallbackMode::FailClosedBlock,
+                bypass_domestic_direct: true,
+                reserved_local_ports: vec![port],
+                ..SmartRouterPolicy::default()
+            })
+            .await
+            .unwrap();
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        client
+            .write_all(b"CONNECT www.qq.com:443 HTTP/1.1\r\nHost: www.qq.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        let resp = read_request_header(&mut client).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 403"), "expected 403, got: {resp}");
+        assert_eq!(manager.smart_router_snapshot().blocked_count, 1);
+    }
+
+    #[tokio::test]
+    async fn http_connect_ip_literal_peeks_sni_and_blocks_paused_line_over_cn_ip() {
+        let port = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let manager = crate::manager::GatewayManager::new();
+        manager
+            .sync_smart_router(SmartRouterPolicy {
+                enabled: true,
+                listen_port: port,
+                bypass_domestic_direct: true,
+                reserved_local_ports: vec![port],
+                routes: vec![SmartRouteRule {
+                    pattern: "locked.qq.com".to_owned(),
+                    line_id: "missing-paused-line".to_owned(),
+                    is_temp_override: false,
+                    expires_at: None,
+                }],
+                ..SmartRouterPolicy::default()
+            })
+            .await
+            .unwrap();
+        // 113.96.10.10 matches heuristic cn-ipv4; SNI `locked.qq.com` MUST preempt it & fail closed.
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        client
+            .write_all(b"CONNECT 113.96.10.10:443 HTTP/1.1\r\nHost: 113.96.10.10:443\r\n\r\n")
+            .await
+            .unwrap();
+        let hdr = read_request_header(&mut client).await.unwrap();
+        assert!(hdr.starts_with("HTTP/1.1 200"));
+        client
+            .write_all(&crate::sni::build_test_client_hello("locked.qq.com"))
+            .await
+            .unwrap();
+        let mut b = [0u8; 1];
+        let n = timeout(Duration::from_secs(2), client.read(&mut b))
+            .await
+            .unwrap()
+            .unwrap_or(0);
+        assert_eq!(n, 0, "blocked SNI tunnel must close with zero outbound bytes");
+        assert_eq!(manager.smart_router_snapshot().blocked_count, 1);
+        assert!(is_fake_ip_host("198.18.0.209"));
+        assert!(!is_fake_ip_host("119.29.29.29"));
+    }
+
+    #[test]
+    fn unified_tier2_specificity_and_canonical_cidr_tie_break() {
+        let now = Utc::now();
+        // #1: More-specific fixed-IP subdomain beats broader parent direct_domains even with bypass_domestic_direct=false
+        let policy = SmartRouterPolicy {
+            bypass_domestic_direct: false,
+            direct_domains: vec!["example.com".to_owned()],
+            routes: vec![
+                SmartRouteRule {
+                    pattern: "sub.example.com".to_owned(),
+                    line_id: "line-fixed".to_owned(),
+                    is_temp_override: false,
+                    expires_at: None,
+                },
+                SmartRouteRule {
+                    pattern: "example.com".to_owned(),
+                    line_id: "line-parent".to_owned(),
+                    is_temp_override: false,
+                    expires_at: None,
+                },
+            ],
+            ..SmartRouterPolicy::default()
+        };
+        assert_eq!(
+            evaluate_smart_route(&policy, "sub.example.com", 443, now),
+            SmartRouteDecision::Line {
+                line_id: "line-fixed".to_owned(),
+                matched_rule: "sub.example.com".to_owned(),
+                is_temp: false,
+            }
+        );
+        // Equal-specificity custom direct still wins over equal-specificity fixed rule
+        assert_eq!(
+            evaluate_smart_route(&policy, "example.com", 443, now),
+            SmartRouteDecision::DirectDomestic {
+                matched_rule: "example.com".to_owned(),
+            }
+        );
+
+        // #6: IPv4 CIDR host bits are masked before tie-breaking -> original index 0 wins deterministically
+        let cidr_policy = SmartRouterPolicy {
+            routes: vec![
+                SmartRouteRule {
+                    pattern: "203.0.113.100/24".to_owned(),
+                    line_id: "line-a".to_owned(),
+                    is_temp_override: false,
+                    expires_at: None,
+                },
+                SmartRouteRule {
+                    pattern: "203.0.113.0/24".to_owned(),
+                    line_id: "line-b".to_owned(),
+                    is_temp_override: false,
+                    expires_at: None,
+                },
+            ],
+            ..SmartRouterPolicy::default()
+        };
+        assert_eq!(
+            evaluate_smart_route(&cidr_policy, "203.0.113.42", 443, now),
+            SmartRouteDecision::Line {
+                line_id: "line-a".to_owned(),
+                matched_rule: "203.0.113.0/24".to_owned(),
+                is_temp: false,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn live_fallback_tunnel_is_severed_when_route_rebinds_to_paused_line() {
+        use crate::types::{ProxyEndpoint, ProxyProtocol};
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let sr_port = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let manager = crate::manager::GatewayManager::new();
+        manager.set_upstream(UpstreamConfig {
+            primary: Some(ProxyEndpoint {
+                protocol: ProxyProtocol::Http,
+                host: "127.0.0.1".to_owned(),
+                port: upstream.local_addr().unwrap().port(),
+                username: None,
+                password: None,
+            }),
+            backup: None,
+        });
+        manager
+            .sync_smart_router(SmartRouterPolicy {
+                enabled: true,
+                listen_port: sr_port,
+                bypass_domestic_direct: false,
+                fallback_mode: SmartFallbackMode::UpstreamOrDirect,
+                reserved_local_ports: vec![sr_port],
+                ..SmartRouterPolicy::default()
+            })
+            .await
+            .unwrap();
+
+        let mut client = TcpStream::connect(("127.0.0.1", sr_port)).await.unwrap();
+        client
+            .write_all(b"CONNECT rebind.test:443 HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let (mut peer, _) = upstream.accept().await.unwrap();
+        assert!(read_request_header(&mut peer).await.unwrap().starts_with("CONNECT rebind.test:443 "));
+        peer.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        assert!(read_request_header(&mut client).await.unwrap().starts_with("HTTP/1.1 200"));
+
+        // Confirm initial Fallback tunnel passes bytes bidirectionally before rebind
+        client.write_all(b"ping").await.unwrap();
+        let mut req_buf = [0u8; 4];
+        timeout(Duration::from_secs(2), peer.read_exact(&mut req_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&req_buf, b"ping");
+        peer.write_all(b"pong").await.unwrap();
+        let mut reply_buf = [0u8; 4];
+        timeout(Duration::from_secs(2), client.read_exact(&mut reply_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&reply_buf, b"pong");
+
+        // Rebind rebind.test to a missing/paused fixed line -> active Fallback tunnel MUST be killed!
+        manager.update_smart_router_rules_in_place(
+            vec![SmartRouteRule {
+                pattern: "rebind.test".to_owned(),
+                line_id: "paused-line".to_owned(),
+                is_temp_override: false,
+                expires_at: None,
+            }],
+            vec![],
+            false,
+            vec![],
+            false,
+            vec![],
+            vec![sr_port],
+        );
+
+        let mut c_after = [0u8; 1];
+        let mut p_after = [0u8; 1];
+        match timeout(Duration::from_secs(2), client.read(&mut c_after)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => {}
+            other => panic!("expected severed client tunnel after route rebind, got: {other:?}"),
+        }
+        match timeout(Duration::from_secs(2), peer.read(&mut p_after)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => {}
+            other => panic!("expected severed upstream peer after route rebind, got: {other:?}"),
+        }
+        manager.shutdown_all();
     }
 }

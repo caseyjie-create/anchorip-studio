@@ -190,8 +190,9 @@ export function buildProxyEnvPatch(line, { nodeUseEnvProxy = true } = {}) {
     http_proxy: httpProxy,
     https_proxy: httpProxy,
     all_proxy: socksProxy,
-    NO_PROXY: '127.0.0.1,localhost,::1',
-    no_proxy: '127.0.0.1,localhost,::1',
+    NO_PROXY: '127.0.0.1,localhost,::1,[::1]',
+    no_proxy: '127.0.0.1,localhost,::1,[::1]',
+    PI_PROXY_URL: httpProxy,
     ANCHOR_IP_LINE: line.name,
     ANCHOR_IP_PORT: String(line.localPort),
   }
@@ -405,6 +406,7 @@ export async function verifySmartRouterForRun({
   port,
   token,
   nodeUseEnvProxy = true,
+  strictMode = true,
   fetchImpl = fetch,
 }) {
   const status = await fetchStudioStatus({ port, token, fetchImpl })
@@ -416,32 +418,53 @@ export async function verifySmartRouterForRun({
     err.exitCode = 2
     throw err
   }
+  const nowMs = Date.now()
   const enabledRules = (status.pacRules || []).filter((r) => r && r.enabled && r.lineId)
-  if (enabledRules.length > 0) {
-    const referencedLineIds = new Set(enabledRules.map((r) => r.lineId))
-    const snaps = status.snapshots || []
-    const lines = status.lines || []
-    const hasHealthyTarget = Array.from(referencedLineIds).some((lid) => {
-      const line = lines.find((l) => l.id === lid)
-      const snap = snaps.find((s) => s.lineId === lid)
-      return (
-        line &&
-        line.enabled &&
-        !line.standby &&
-        !line.manualPaused &&
-        !line.quotaPaused &&
-        snap &&
-        snap.listening &&
-        (snap.gateState === 'active' || snap.gateState === 'verifying')
-      )
-    })
-    if (!hasHealthyTarget) {
-      const err = new Error(
-        '[Fail-Closed 阻断] 智能总口关联的固定专线均未处于活跃监听状态，已拒绝启动以防流量跑偏',
-      )
-      err.exitCode = 2
-      throw err
-    }
+  const activeTempRoutes = (status.tempRoutes || []).filter((r) => {
+    if (!r || !r.lineId || !r.expiresAt) return false
+    const exp = Date.parse(r.expiresAt)
+    return Number.isFinite(exp) && exp > nowMs
+  })
+  const referencedLineIds = new Set([
+    ...enabledRules.map((r) => r.lineId),
+    ...activeTempRoutes.map((r) => r.lineId),
+  ])
+  if (referencedLineIds.size === 0) {
+    const err = new Error(
+      '[Fail-Closed 阻断] 智能分流总口当前没有任何已启用的固定专线分流规则或有效临时路由，已拒绝启动以防流量直连',
+    )
+    err.exitCode = 2
+    throw err
+  }
+  const snaps = status.snapshots || []
+  const lines = status.lines || []
+  const hasHealthyTarget = Array.from(referencedLineIds).some((lid) => {
+    const line = lines.find((l) => l.id === lid)
+    const snap = snaps.find((s) => s.lineId === lid)
+    const probe = status.probes?.[lid] || null
+    const probeOk =
+      !strictMode ||
+      !line?.protectionMode ||
+      line.protectionMode === 'alertOnly' ||
+      (probe && probe.ok !== false && !probe.lockTriggered && !probe.rotationDetected)
+    return (
+      line &&
+      line.enabled &&
+      !line.standby &&
+      !line.manualPaused &&
+      !line.quotaPaused &&
+      snap &&
+      snap.listening &&
+      (snap.gateState === 'active' || snap.gateState === 'verifying') &&
+      probeOk
+    )
+  })
+  if (!hasHealthyTarget) {
+    const err = new Error(
+      '[Fail-Closed 阻断] 智能总口关联的固定专线均未处于活跃监听状态，已拒绝启动以防流量跑偏',
+    )
+    err.exitCode = 2
+    throw err
   }
   const srLine = { name: 'Smart Router', localPort: Number(sr.listenPort) }
   return {

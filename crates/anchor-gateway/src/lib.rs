@@ -55,16 +55,19 @@ fn is_usable_lan_ipv4(v4: std::net::Ipv4Addr) -> bool {
 /// Filters out virtual TUN (`198.18.0.0/15`) and Tailscale/CGNAT (`100.64.0.0/10`) interfaces
 /// so mobile pairing QR codes remain reachable on local Wi-Fi even when a local TUN client is active.
 pub fn detect_lan_ipv4() -> Option<String> {
-    let probe_targets = [
+    // Try default route first (`8.8.8.8:80`); if a TUN adapter hijacks the default route,
+    // probe common RFC 1918 router LAN targets (incl. ASUS 50.1, Xiaomi 31.1, Huawei 3.1, iOS hotspot).
+    for target in [
+        "8.8.8.8:80",
+        "192.168.50.1:80",
+        "192.168.31.1:80",
+        "192.168.3.1:80",
         "192.168.1.1:80",
         "192.168.0.1:80",
+        "172.20.10.1:80",
         "10.0.0.1:80",
         "172.16.0.1:80",
-        "8.8.8.8:80",
-    ];
-    // Try default route first (`8.8.8.8:80`); if a TUN adapter hijacks the default route,
-    // probe RFC 1918 LAN targets which bypass non-LAN TUN routes on most setups.
-    for target in ["8.8.8.8:80", "192.168.1.1:80", "192.168.0.1:80", "10.0.0.1:80", "172.16.0.1:80"] {
+    ] {
         let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") else {
             continue;
         };
@@ -73,11 +76,10 @@ pub fn detect_lan_ipv4() -> Option<String> {
             && let std::net::IpAddr::V4(v4) = local.ip()
             && is_usable_lan_ipv4(v4)
         {
-            let _ = probe_targets;
             return Some(v4.to_string());
         }
     }
-    None
+    dial::discover_physical_lan_ipv4().map(|ip| ip.to_string())
 }
 
 #[cfg(test)]

@@ -491,6 +491,7 @@ export interface PacRule {
   lineId: string
   enabled: boolean
   note: string
+  presetId?: string | null
 }
 
 export type AlertChannelKind =
@@ -588,6 +589,8 @@ export interface StudioConfig {
   scenes?: SceneRoutine[]
   remotePanel?: RemotePanelSettings
   panicHotkey?: string | null
+  extensionEverConnected?: boolean
+  pairedExtensionBrowsers?: string[]
   roiBaselineAt?: string | null
   proxycheckApiKey?: string | null
   ipqsApiKey?: string | null
@@ -774,6 +777,10 @@ export interface FeatureUsageSummary {
   guardEnabled: boolean
   launchAtLogin: boolean
   webhookAlertsEnabled: boolean
+  smartRouterEnabled?: boolean
+  extensionPaired?: boolean
+  customAiClientCount?: number
+  directDomainCount?: number
 }
 
 export interface L2TelemetryPayload {
@@ -902,6 +909,8 @@ export interface InstalledAiApp {
   extraArgs?: string[]
   workingDir?: string | null
   sandboxHint?: string | null
+  ideProxyKind?: IdeProxyConfigKind
+  singleInstanceCheck?: boolean
 }
 
 export interface ExtensionStatusSummary {

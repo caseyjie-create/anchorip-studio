@@ -330,18 +330,50 @@ async function renderDefaultTabAlert(identities, containerMap, lines) {
   if (!domain) return
   const boundContainers = (identities || []).filter((id) => containerMap?.[id.cookieStoreId]?.lineId)
   if (boundContainers.length === 0) return
-  const target = boundContainers[0]
-  const line = lines.find((l) => l.id === containerMap[target.cookieStoreId]?.lineId)
   const stored = await browser.storage.local.get(['autoContainerDomains'])
-  const autoMap = stored.autoContainerDomains && typeof stored.autoContainerDomains === 'object'
-    ? stored.autoContainerDomains
+  let autoMap = stored.autoContainerDomains && typeof stored.autoContainerDomains === 'object'
+    ? { ...stored.autoContainerDomains }
     : {}
+  const target =
+    boundContainers.find((id) => autoMap[domain] === id.cookieStoreId) || boundContainers[0]
+  const line = lines.find((l) => l.id === containerMap[target.cookieStoreId]?.lineId)
 
   const title = document.createElement('strong')
   title.className = 'onboard-title'
   title.textContent = IS_ZH
     ? '当前为普通标签页（默认直连，未走固定 IP）'
     : 'Current tab is in Default context (direct, not fixed IP)'
+  box.appendChild(title)
+
+  let selectedStoreId = target.cookieStoreId
+  if (boundContainers.length > 1) {
+    const sel = document.createElement('select')
+    sel.style.cssText = 'width:100%;margin-top:6px;'
+    for (const c of boundContainers) {
+      const l = lines.find((x) => x.id === containerMap[c.cookieStoreId]?.lineId)
+      const opt = document.createElement('option')
+      opt.value = c.cookieStoreId
+      opt.textContent = `${c.name}${l ? ` (:${l.localPort})` : ''}`
+      if (c.cookieStoreId === selectedStoreId) opt.selected = true
+      sel.appendChild(opt)
+    }
+    sel.addEventListener('change', () => {
+      selectedStoreId = sel.value
+      const chosen = boundContainers.find((c) => c.cookieStoreId === selectedStoreId)
+      const chosenLine = chosen ? lines.find((x) => x.id === containerMap[chosen.cookieStoreId]?.lineId) : null
+      if (chosen) {
+        btn.textContent = IS_ZH
+          ? `⚡ 在「${chosen.name}」容器中重新打开 ${domain}${chosenLine ? ` (:${chosenLine.localPort})` : ''}`
+          : `⚡ Reopen ${domain} in "${chosen.name}" container`
+        chk.checked = autoMap[domain] === chosen.cookieStoreId
+        span.textContent = IS_ZH
+          ? `以后打开 ${domain} 自动切入「${chosen.name}」容器`
+          : `Always open ${domain} in "${chosen.name}" container`
+      }
+    })
+    box.appendChild(sel)
+  }
+
   const btn = document.createElement('button')
   btn.type = 'button'
   btn.className = 'primary w-full mt-6'
@@ -349,7 +381,7 @@ async function renderDefaultTabAlert(identities, containerMap, lines) {
     ? `⚡ 在「${target.name}」容器中重新打开 ${domain}${line ? ` (:${line.localPort})` : ''}`
     : `⚡ Reopen ${domain} in "${target.name}" container`
   btn.addEventListener('click', async () => {
-    await browser.tabs.create({ url: tab.url, cookieStoreId: target.cookieStoreId, active: true })
+    await browser.tabs.create({ url: tab.url, cookieStoreId: selectedStoreId, active: true })
     if (tab.id) await browser.tabs.remove(tab.id).catch(() => {})
     window.close()
   })
@@ -357,11 +389,12 @@ async function renderDefaultTabAlert(identities, containerMap, lines) {
   label.className = 'auto-check'
   const chk = document.createElement('input')
   chk.type = 'checkbox'
-  chk.checked = autoMap[domain] === target.cookieStoreId
+  chk.checked = autoMap[domain] === selectedStoreId
   chk.addEventListener('change', async () => {
     const next = { ...autoMap }
-    if (chk.checked) next[domain] = target.cookieStoreId
-    else delete next[domain]
+    if (chk.checked) next[domain] = selectedStoreId
+    else if (next[domain] === selectedStoreId) delete next[domain]
+    autoMap = next
     await browser.storage.local.set({ autoContainerDomains: next })
   })
   const span = document.createElement('span')
@@ -370,7 +403,6 @@ async function renderDefaultTabAlert(identities, containerMap, lines) {
     : `Always open ${domain} in "${target.name}" container`
   label.appendChild(chk)
   label.appendChild(span)
-  box.appendChild(title)
   box.appendChild(btn)
   box.appendChild(label)
   box.classList.remove('hidden')

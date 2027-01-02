@@ -9,7 +9,7 @@ const empty = () => {}
 const stub = new Proxy({}, { get: (_, name) => name })
 const browser = {
   innerWidth: 860, innerHeight: 600,
-  location: { search: '' }, addEventListener: empty, setInterval: empty, setTimeout: empty,
+  location: { search: '' }, addEventListener: empty, setInterval: empty, setTimeout: empty, clearTimeout: empty,
   matchMedia: () => ({ matches: false }),
 }
 const doc = { addEventListener: empty, documentElement: { dataset: {} } }
@@ -137,7 +137,7 @@ test('completing bundles skips split bindings and disabled rules, uses onlyMissi
   const tree = render({ state, sitePresets, subTab: 'pac', onBatchUpsertPacRules: async (...args) => calls.push(args) })
   button(tree, 'Complete All New Targets').onClick()
   await flush()
-  assert.deepEqual(calls, [[['e.invalid'], 'B', 'Partial', true]])
+  assert.deepEqual(calls, [[['e.invalid'], 'B', 'Partial', true, 'partial']])
 })
 
 test('MCP changes survive equivalent IPC objects, but follow an actual persisted change', () => {
@@ -416,7 +416,7 @@ test('guide fills only missing site targets and preserves disabled and separatel
   const tree = render({ state, onBatchUpsertPacRules: async (...args) => calls.push(args) })
   find(tree, p => p.role === 'checkbox').onClick()
   await flush()
-  assert.deepEqual(calls, [[site.domains.slice(2), 'A', site.nameEn, true]])
+  assert.deepEqual(calls, [[site.domains.slice(2), 'A', site.nameEn, true, 'site-chatgpt']])
 })
 
 test('pasting a full replacement endpoint in the guide never carries over previous credentials', () => {
@@ -619,4 +619,94 @@ test('browser-rules focus mode cross-links desktop AI clients when antigravity i
   assert.ok(btn)
   btn.onClick()
   assert.equal(openedAi, true)
+})
+
+test('maskProxyUrlDisplay redacts userinfo, password, remote hosts, and ports', () => {
+  assert.equal(
+    geo.maskProxyUrlDisplay('http://alice:secret123@proxy.example.com:8080', true),
+    'http://•••@•••:••••',
+  )
+  assert.equal(
+    geo.maskProxyUrlDisplay('http://alice:secret123@proxy.example.com:8080', false),
+    'http://alice:***@proxy.example.com:8080',
+  )
+  assert.equal(
+    geo.maskProxyUrlDisplay('http://127.0.0.1:18100', true),
+    'http://127.0.0.1:••••',
+  )
+})
+
+test('parseCliArgs and formatCliArgs round-trip quoted Windows paths and flags with spaces', () => {
+  const modal = load('components/CustomAiClientModal.tsx', {
+    react: { useState: (i) => [i, empty], useEffect: empty, useMemo: (fn) => fn() },
+    '../api': {},
+  })
+  const parsed = modal.parseCliArgs('--profile "C:\\Users\\Alice Smith\\App" --flag="a b" \'single arg\'')
+  assert.deepEqual(parsed, ['--profile', 'C:\\Users\\Alice Smith\\App', '--flag=a b', 'single arg'])
+  assert.deepEqual(modal.parseCliArgs(modal.formatCliArgs(parsed)), parsed)
+})
+
+test('WorkspacesView select-all scopes to visible folded presets and unchecking gemini clears shared residue', async () => {
+  const state = dashboard()
+  state.config.lines = [{ id: 'A', name: 'US-A', localPort: 18101, enabled: true, standby: false }]
+  const sitePresets = [
+    { id: 'site-gemini', category: 'ai', nameZh: 'Gemini', nameEn: 'Gemini', descZh: '', descEn: '', shortCode: 'GM', badgeBg: '#000', badgeFg: '#fff', featured: true, domains: ['gemini.google.com', 'generativelanguage.googleapis.com'] },
+    { id: 'site-antigravity', category: 'ai', nameZh: 'Antigravity', nameEn: 'Antigravity', descZh: '', descEn: '', shortCode: 'AG', badgeBg: '#000', badgeFg: '#fff', featured: true, domains: ['antigravity.google', 'generativelanguage.googleapis.com'] },
+    { id: 'site-hidden', category: 'ai', nameZh: 'Hidden', nameEn: 'Hidden', descZh: '', descEn: '', shortCode: 'HD', badgeBg: '#000', badgeFg: '#fff', featured: false, domains: ['hidden.example.com'] },
+  ]
+  const upserts = []
+  const deletes = []
+  const render = mount('WorkspacesView')
+  const tree1 = render({
+    state,
+    sitePresets,
+    subTab: 'pac',
+    focusMode: 'browser-rules',
+    onBatchUpsertPacRules: async (domains, lineId, note, onlyMissing, presetId) => {
+      upserts.push({ domains, lineId, note, onlyMissing, presetId })
+    },
+    onBatchDeletePacRules: async (domains, label, sourcePresetId) => {
+      deletes.push({ domains, label, sourcePresetId })
+    },
+  })
+  const tickVisible = button(tree1, 'Tick Visible (2)')
+  assert.ok(tickVisible)
+  await tickVisible.onClick()
+  assert.equal(upserts.length, 1)
+  assert.ok(!upserts[0].domains.includes('hidden.example.com'))
+
+  // Now simulate only site-gemini checked (shared domain has presetId site-gemini; antigravity.google is NOT bound)
+  state.config.pacRules = [
+    { id: 'r1', domain: 'gemini.google.com', lineId: 'A', enabled: true, note: 'Gemini', presetId: 'site-gemini' },
+    { id: 'r2', domain: 'generativelanguage.googleapis.com', lineId: 'A', enabled: true, note: 'Gemini', presetId: 'site-gemini' },
+  ]
+  const tree2 = render({
+    state,
+    sitePresets,
+    subTab: 'pac',
+    focusMode: 'browser-rules',
+    onBatchUpsertPacRules: async (domains, lineId, note, onlyMissing, presetId) => {
+      upserts.push({ domains, lineId, note, onlyMissing, presetId })
+    },
+    onBatchDeletePacRules: async (domains, label, sourcePresetId) => {
+      deletes.push({ domains, label, sourcePresetId })
+    },
+  })
+  const hasText = (node, text) => {
+    if (!node) return false
+    if (typeof node === 'string') return node.includes(text)
+    if (Array.isArray(node)) return node.some((c) => hasText(c, text))
+    return hasText(node.props?.children, text)
+  }
+  const geminiBtn = find(tree2, (p, type) =>
+    type === 'button' && p.role === 'checkbox' && hasText(p.children, 'Gemini'),
+  )
+  assert.ok(geminiBtn)
+  await geminiBtn.onClick()
+  assert.equal(deletes.length, 1)
+  assert.deepEqual(
+    [...deletes[0].domains].sort(),
+    ['gemini.google.com', 'generativelanguage.googleapis.com'],
+  )
+  assert.equal(deletes[0].sourcePresetId, 'site-gemini')
 })

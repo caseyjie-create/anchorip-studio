@@ -304,6 +304,7 @@ pub fn render_pac_script(config: &StudioConfig) -> String {
     render_pac_script_with_temp(config, &[])
 }
 
+#[allow(dead_code)]
 pub fn render_pac_script_with_temp(
     config: &StudioConfig,
     temp_routes: &[anchor_gateway::SmartRouteRule],
@@ -337,15 +338,24 @@ pub fn render_pac_script_full(
 
     // Temporary 15-min overrides from browser extension sit ABOVE bypass & permanent PAC rules
     // (100% aligned with Smart Router `:18100` precedence in `evaluate_smart_route`).
-    for tr in temp_routes {
-        let expires_ms = tr.expires_at.map(|exp| exp.timestamp_millis());
-        if expires_ms.is_some_and(|exp| exp <= now_ms) {
-            continue;
-        }
-        let target = normalize_domain(&tr.pattern);
-        if target.is_empty() {
-            continue;
-        }
+    // Within each tier, sort by rule specificity descending so `aws.amazon.com` ALWAYS beats `amazon.com`.
+    let mut active_temps: Vec<(&anchor_gateway::SmartRouteRule, String, Option<i64>)> = temp_routes
+        .iter()
+        .filter_map(|tr| {
+            let expires_ms = tr.expires_at.map(|exp| exp.timestamp_millis());
+            if expires_ms.is_some_and(|exp| exp <= now_ms) {
+                return None;
+            }
+            let target = normalize_domain(&tr.pattern);
+            (!target.is_empty()).then_some((tr, target, expires_ms))
+        })
+        .collect();
+    active_temps.sort_by(|a, b| {
+        anchor_gateway::domain_guard::rule_pattern_specificity(&b.1)
+            .cmp(&anchor_gateway::domain_guard::rule_pattern_specificity(&a.1))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    for (tr, target, expires_ms) in active_temps {
         let matched_line = config
             .lines
             .iter()
@@ -366,42 +376,55 @@ pub fn render_pac_script_full(
         ));
     }
 
-    // Explicit user-pinned Physical NIC Direct rules (when Smart Router is listening and
-    // `tun_bypass_direct` is enabled, bounce through loopback Smart Router to bypass TUN/Fake-IP).
-    let mut direct_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for d in &config.smart_router.direct_domains {
-        let clean = normalize_domain(d);
-        if !clean.is_empty() {
-            direct_set.insert(clean);
-        }
-    }
+    // Tier 2: Unified specificity-sorted merge across CustomDirect (2), Bypass (1), FixedLine (0).
+    // Specificity wins first so a more-specific fixed-IP subdomain ALWAYS beats a parent direct/bypass rule;
+    // tie-break priority applies ONLY on equal specificity.
     let effective_sr_port = sr_listening_port.filter(|&p| p > 0 && config.smart_router.tun_bypass_direct);
-    for target in &direct_set {
-        let cond = pac_condition_for_rule(target);
-        if let Some(p) = effective_sr_port {
-            rules_js.push(format!(
-                "  if ({cond}) return 'PROXY 127.0.0.1:{p}; DIRECT'; // physical direct"
-            ));
-        } else {
-            rules_js.push(format!("  if ({cond}) return 'DIRECT'; // physical direct"));
+    enum UnifiedPacEntry {
+        Direct { target: String },
+        Bypass { target: String },
+        Line { target: String, target_port: u16, matched_enabled: bool, paused: bool },
+    }
+    struct UnifiedPacRow {
+        spec: (u8, usize, usize),
+        prio: u8,
+        norm: String,
+        idx: usize,
+        entry: UnifiedPacEntry,
+    }
+    let mut unified: Vec<UnifiedPacRow> = Vec::new();
+    for (idx, d) in config.smart_router.direct_domains.iter().enumerate() {
+        let target = normalize_domain(d);
+        if !target.is_empty() {
+            let spec = anchor_gateway::domain_guard::rule_pattern_specificity(&target);
+            unified.push(UnifiedPacRow {
+                spec,
+                prio: 2,
+                norm: target.clone(),
+                idx,
+                entry: UnifiedPacEntry::Direct { target },
+            });
         }
     }
-
-    for target in &bypass_set {
-        let cond = pac_condition_for_rule(target);
-        rules_js.push(format!("  if ({cond}) return 'DIRECT';"));
+    for (idx, target) in bypass_set.iter().enumerate() {
+        let spec = anchor_gateway::domain_guard::rule_pattern_specificity(target);
+        unified.push(UnifiedPacRow {
+            spec,
+            prio: 1,
+            norm: target.clone(),
+            idx,
+            entry: UnifiedPacEntry::Bypass {
+                target: target.clone(),
+            },
+        });
     }
-
-    for rule in &config.pac_rules {
+    for (idx, rule) in config.pac_rules.iter().enumerate() {
         if !rule.enabled {
             continue;
         }
         let target = normalize_domain(&rule.domain);
         if target.is_empty() {
             continue;
-        }
-        if target == "ipwho.is" {
-            has_ipwho_rule = true;
         }
         let matched_line = config
             .lines
@@ -411,17 +434,67 @@ pub fn render_pac_script_full(
             .map(|l| l.local_port)
             .filter(|&p| p > 0)
             .unwrap_or(9);
-        if let Some(l) = matched_line.filter(|l| l.enabled && !l.standby && l.local_port > 0) {
-            if !l.manual_paused && !l.quota_paused && primary_active_pac_port.is_none() {
-                primary_active_pac_port = Some(target_port);
-            } else if fallback_enabled_pac_port.is_none() {
-                fallback_enabled_pac_port = Some(target_port);
+        let matched_enabled = matched_line.is_some_and(|l| l.enabled && !l.standby && l.local_port > 0);
+        let paused = matched_line.is_none_or(|l| l.manual_paused || l.quota_paused);
+        let spec = anchor_gateway::domain_guard::rule_pattern_specificity(&target);
+        unified.push(UnifiedPacRow {
+            spec,
+            prio: 0,
+            norm: target.clone(),
+            idx,
+            entry: UnifiedPacEntry::Line {
+                target,
+                target_port,
+                matched_enabled,
+                paused,
+            },
+        });
+    }
+    unified.sort_by(|a, b| {
+        b.spec
+            .cmp(&a.spec)
+            .then_with(|| b.prio.cmp(&a.prio))
+            .then_with(|| a.norm.cmp(&b.norm))
+            .then_with(|| a.idx.cmp(&b.idx))
+    });
+    for row in unified {
+        match row.entry {
+            UnifiedPacEntry::Direct { target } => {
+                let cond = pac_condition_for_rule(&target);
+                if let Some(p) = effective_sr_port {
+                    rules_js.push(format!(
+                        "  if ({cond}) return 'PROXY 127.0.0.1:{p}; DIRECT'; // physical direct"
+                    ));
+                } else {
+                    rules_js.push(format!("  if ({cond}) return 'DIRECT'; // physical direct"));
+                }
+            }
+            UnifiedPacEntry::Bypass { target } => {
+                let cond = pac_condition_for_rule(&target);
+                rules_js.push(format!("  if ({cond}) return 'DIRECT';"));
+            }
+            UnifiedPacEntry::Line {
+                target,
+                target_port,
+                matched_enabled,
+                paused,
+            } => {
+                if target == "ipwho.is" {
+                    has_ipwho_rule = true;
+                }
+                if matched_enabled {
+                    if !paused && primary_active_pac_port.is_none() {
+                        primary_active_pac_port = Some(target_port);
+                    } else if fallback_enabled_pac_port.is_none() {
+                        fallback_enabled_pac_port = Some(target_port);
+                    }
+                }
+                let cond = pac_condition_for_rule(&target);
+                rules_js.push(format!(
+                    "  if ({cond}) return 'PROXY 127.0.0.1:{target_port}';"
+                ));
             }
         }
-        let cond = pac_condition_for_rule(&target);
-        rules_js.push(format!(
-            "  if ({cond}) return 'PROXY 127.0.0.1:{target_port}';"
-        ));
     }
 
     // Route `ipwho.is` through an active non-paused PAC line as a dedicated in-browser PAC witness
@@ -780,6 +853,7 @@ async fn handle_http_request(
                         serde_json::json!({ "status": "expired" })
                     }
                     crate::extension_pairing::PollResult::Approved => {
+                        state.persist_extension_connected(None);
                         let (port, token) = {
                             let cfg = state.config.read();
                             let p = if cfg.local_api_port == 0 {
@@ -802,7 +876,11 @@ async fn handle_http_request(
                 let parsed: serde_json::Value =
                     serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
                 let ticket = parsed.get("ticket").and_then(|v| v.as_str()).unwrap_or("");
-                if state.extension_pairing.exchange_ticket(ticket, &client_header, &origin) {
+                if let Some(browser_label) = state
+                    .extension_pairing
+                    .exchange_ticket(ticket, &client_header, &origin)
+                {
+                    state.persist_extension_connected(Some(&browser_label));
                     let (port, token) = {
                         let cfg = state.config.read();
                         let p = if cfg.local_api_port == 0 {
@@ -862,9 +940,12 @@ async fn handle_http_request(
             write_json(socket, 200, &serde_json::json!({ "ok": true }), &cors_origin).await?;
         }
         ("GET", "/api/v1/status") => {
-            state
+            if let Some(browser_label) = state
                 .extension_pairing
-                .record_heartbeat(&client_header, &origin);
+                .record_heartbeat(&client_header, &origin)
+            {
+                state.persist_extension_connected(Some(&browser_label));
+            }
             let cfg = state.config.read().clone();
             let active_temp = state.active_temp_routes();
             let sr_snap = state.gateway.smart_router_snapshot();
@@ -945,25 +1026,77 @@ async fn handle_http_request(
             let matched_temp = (!domain.is_empty()).then(|| {
                 active_temp
                     .iter()
-                    .find(|r| domain_matches(&domain, &r.pattern))
+                    .filter(|r| domain_matches(&domain, &r.pattern))
+                    .max_by_key(|r| anchor_gateway::domain_guard::rule_pattern_specificity(&r.pattern))
                     .cloned()
             }).flatten();
-            let bypassed_by = if matched_temp.is_some() {
-                None
-            } else {
-                find_matching_bypass_domain(&cfg, &domain)
-            };
+            let raw_custom_direct = (!domain.is_empty() && matched_temp.is_none())
+                .then(|| {
+                    anchor_gateway::match_custom_direct_domain(
+                        &domain,
+                        &cfg.smart_router.direct_domains,
+                    )
+                })
+                .flatten();
+            let raw_bypass = (!domain.is_empty() && matched_temp.is_none())
+                .then(|| find_matching_bypass_domain(&cfg, &domain))
+                .flatten();
             let underlying_pac_rule = (!domain.is_empty()).then(|| {
                 cfg.pac_rules
                     .iter()
-                    .find(|r| r.enabled && domain_matches(&domain, &r.domain))
+                    .enumerate()
+                    .filter(|(_, r)| r.enabled && domain_matches(&domain, &r.domain))
+                    .max_by(|(ia, a), (ib, b)| {
+                        let na = normalize_domain(&a.domain);
+                        let nb = normalize_domain(&b.domain);
+                        anchor_gateway::domain_guard::rule_pattern_specificity(&na)
+                            .cmp(&anchor_gateway::domain_guard::rule_pattern_specificity(&nb))
+                            .then_with(|| nb.cmp(&na))
+                            .then_with(|| ib.cmp(ia))
+                    })
+                    .map(|(_, r)| r)
             }).flatten();
-            // Temp overrides sit above bypass & permanent PAC rules (matching Smart Router `:18100`).
-            let effective_matched = if matched_temp.is_some() || bypassed_by.is_some() {
-                None
-            } else {
-                underlying_pac_rule
+            // Unified specificity-merged Tier 2: specificity wins first; tie-break Direct (2) > Bypass (1) > PAC (0).
+            let direct_spec = raw_custom_direct
+                .as_deref()
+                .map(anchor_gateway::domain_guard::rule_pattern_specificity);
+            let bypass_spec = raw_bypass
+                .as_deref()
+                .map(anchor_gateway::domain_guard::rule_pattern_specificity);
+            let pac_spec = underlying_pac_rule
+                .map(|r| anchor_gateway::domain_guard::rule_pattern_specificity(&r.domain));
+            let winner_rank = |spec: Option<(u8, usize, usize)>, prio: u8| {
+                spec.map(|s| (s, prio))
             };
+            let best_t2 = [
+                (winner_rank(direct_spec, 2), "direct"),
+                (winner_rank(bypass_spec, 1), "bypass"),
+                (winner_rank(pac_spec, 0), "pac"),
+            ]
+            .into_iter()
+            .filter_map(|(k, kind)| k.map(|key| (key, kind)))
+            .max_by_key(|(key, _)| *key)
+            .map(|(_, kind)| kind);
+            let custom_direct_matched = if matched_temp.is_none() && best_t2 == Some("direct") {
+                raw_custom_direct
+            } else {
+                None
+            };
+            let bypassed_by = if matched_temp.is_none() && best_t2 == Some("bypass") {
+                raw_bypass
+            } else {
+                None
+            };
+            let effective_matched = if matched_temp.is_none() && best_t2 == Some("pac") {
+                underlying_pac_rule
+            } else {
+                None
+            };
+            let sr_snap = state.gateway.smart_router_snapshot();
+            let physical_direct_active = custom_direct_matched.is_some()
+                && sr_snap.listening
+                && sr_snap.listen_port > 0
+                && cfg.smart_router.tun_bypass_direct;
             let rule_attribution = if let Some(ref tr) = matched_temp {
                 let lname = cfg
                     .lines
@@ -976,6 +1109,14 @@ async fn handle_http_request(
                     "lineId": tr.line_id,
                     "lineName": lname,
                     "expiresAt": tr.expires_at,
+                })
+            } else if let Some(ref cd) = custom_direct_matched {
+                serde_json::json!({
+                    "source": "physical_direct",
+                    "ruleDomain": cd,
+                    "lineId": serde_json::Value::Null,
+                    "lineName": if physical_direct_active { "物理真直连" } else { "浏览器普通直连（总口未开启）" },
+                    "expiresAt": serde_json::Value::Null,
                 })
             } else if let Some(ref b) = bypassed_by {
                 serde_json::json!({
@@ -1011,28 +1152,24 @@ async fn handle_http_request(
                 .gateway
                 .recent_connections(anchor_gateway::manager::MAX_RECENT_CONNECTIONS);
             let observed_at = Utc::now().timestamp_millis();
-            let direct_matched = (!domain.is_empty())
-                .then(|| {
-                    anchor_gateway::match_custom_direct_domain(
-                        &domain,
-                        &cfg.smart_router.direct_domains,
-                    )
-                    .or_else(|| {
-                        cfg.smart_router
-                            .bypass_domestic_direct
-                            .then(|| anchor_gateway::match_domestic_direct_domain(&domain, &[]))
-                            .flatten()
-                    })
-                })
-                .flatten();
+            let direct_matched = custom_direct_matched.clone().or_else(|| {
+                (!domain.is_empty() && cfg.smart_router.bypass_domestic_direct)
+                    .then(|| anchor_gateway::match_domestic_direct_domain(&domain, &[]))
+                    .flatten()
+            });
             let mut payload = serde_json::json!({
                 "domain": domain,
                 "matchedRule": effective_matched,
                 "tempOverride": matched_temp,
                 "ruleAttribution": rule_attribution,
-                "overriddenPacRule": bypassed_by.as_ref().and(underlying_pac_rule),
+                "overriddenPacRule": (custom_direct_matched.is_some() || bypassed_by.is_some())
+                    .then_some(underlying_pac_rule)
+                    .flatten(),
                 "bypassedBy": bypassed_by,
                 "directMatched": direct_matched,
+                "customDirectMatched": custom_direct_matched,
+                "physicalDirectActive": physical_direct_active,
+                "smartRouterListening": sr_snap.listening,
                 "observedAt": observed_at,
             });
             if extract_query_param(query, "routeHits").as_deref() == Some("1") {
@@ -1257,41 +1394,106 @@ async fn handle_http_request(
             } else {
                 "Via Browser Extension"
             };
+            let req_preset_id = if batch {
+                parsed["presetId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            } else {
+                None
+            };
             let count = domains.len();
             let result = {
                 let mut guard = state.config.write();
                 if !has_pac_line(&guard, line_id) {
                     Err((409, "The selected line is no longer available."))
                 } else {
-                    let mut next = guard.pac_rules.clone();
-                    for domain in domains {
-                        if let Some(existing) = next.iter_mut()
-                            .find(|r| r.domain.eq_ignore_ascii_case(&domain))
+                    let prev_pac = guard.pac_rules.clone();
+                    let prev_direct = guard.smart_router.direct_domains.clone();
+                    let prev_bypass = guard.bypass_domains.clone();
+                    let mut cleared_overrides = Vec::new();
+                    let mut child_direct_conflicts = Vec::new();
+                    for domain in &domains {
+                        let bound_spec = anchor_gateway::domain_guard::rule_pattern_specificity(domain);
+                        guard.smart_router.direct_domains.retain(|d| {
+                            let dn = normalize_domain(d);
+                            if dn.eq_ignore_ascii_case(domain) {
+                                cleared_overrides.push(dn);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        guard.bypass_domains.retain(|d| {
+                            let dn = normalize_domain(d);
+                            if dn.eq_ignore_ascii_case(domain) {
+                                cleared_overrides.push(dn);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        for d in &guard.smart_router.direct_domains {
+                            let dn = normalize_domain(d);
+                            if !dn.is_empty()
+                                && domain_matches(&dn, domain)
+                                && anchor_gateway::domain_guard::rule_pattern_specificity(&dn) > bound_spec
+                                && !child_direct_conflicts.contains(&dn)
+                            {
+                                child_direct_conflicts.push(dn);
+                            }
+                        }
+                        if let Some(existing) = guard
+                            .pac_rules
+                            .iter_mut()
+                            .find(|r| normalize_domain(&r.domain).eq_ignore_ascii_case(domain))
                         {
                             existing.line_id = line_id.to_owned();
                             existing.enabled = true;
                             if batch {
                                 existing.note = note.to_owned();
                             }
+                            if let Some(ref pid) = req_preset_id {
+                                let is_custom_group = pid.starts_with("site-custom-");
+                                if !is_custom_group || existing.preset_id.is_some() {
+                                    existing.preset_id = Some(pid.clone());
+                                }
+                            } else {
+                                existing.preset_id = None;
+                            }
                         } else {
-                            next.push(PacRule {
+                            guard.pac_rules.push(PacRule {
                                 id: format!("pac_{}", &Uuid::new_v4().simple().to_string()[..8]),
-                                domain,
+                                domain: domain.clone(),
                                 line_id: line_id.to_owned(),
                                 enabled: true,
                                 note: note.to_owned(),
+                                preset_id: req_preset_id.clone(),
                             });
                         }
                     }
-                    persist_pac_rules(&mut guard, next, storage::save_config).map(|()| {
+                    cleared_overrides.sort();
+                    cleared_overrides.dedup();
+                    if storage::save_config(&guard).is_err() {
+                        guard.pac_rules = prev_pac;
+                        guard.smart_router.direct_domains = prev_direct;
+                        guard.bypass_domains = prev_bypass;
+                        Err((500, "Could not save PAC rules."))
+                    } else {
                         let active_temp = state.active_temp_routes();
                         let sr_snap = state.gateway.smart_router_snapshot();
                         let sr_port = sr_snap.listening.then_some(sr_snap.listen_port);
-                        (guard.pac_rules.clone(), render_pac_script_full(&guard, &active_temp, sr_port))
-                    })
+                        Ok((
+                            guard.pac_rules.clone(),
+                            render_pac_script_full(&guard, &active_temp, sr_port),
+                            cleared_overrides,
+                            child_direct_conflicts,
+                        ))
+                    }
                 }
             };
-            let (pac_rules, pac_script) = match result {
+            let (pac_rules, pac_script, cleared_overrides, child_direct_conflicts) = match result {
                 Ok(updated) => updated,
                 Err((status, message)) => {
                     write_json(socket, status, &serde_json::json!({ "ok": false, "error": message }), &cors_origin).await?;
@@ -1311,6 +1513,8 @@ async fn handle_http_request(
                     "pacRules": pac_rules,
                     "pacScript": pac_script,
                     "pacHash": pac_hash,
+                    "clearedOverrides": cleared_overrides,
+                    "childDirectConflicts": child_direct_conflicts,
                 }),
                 &cors_origin,
             )
@@ -1377,6 +1581,8 @@ async fn handle_http_request(
             }
             let save_res = {
                 let mut guard = state.config.write();
+                let previous = guard.smart_router.direct_domains.clone();
+                let mut added_any = false;
                 for raw in raw_list {
                     let norm = anchor_gateway::domain_guard::normalize_rule_pattern(&raw);
                     if norm.is_empty() || anchor_gateway::domain_guard::is_loopback_host(&norm) {
@@ -1389,14 +1595,26 @@ async fn handle_http_request(
                         .any(|d| d.eq_ignore_ascii_case(&norm))
                     {
                         guard.smart_router.direct_domains.push(norm);
+                        added_any = true;
                     }
                 }
-                let save_out = storage::save_config(&guard);
-                let need = guard.smart_router.tun_bypass_direct
+                let save_out = if added_any {
+                    match storage::save_config(&guard) {
+                        Ok(()) => Ok(()),
+                        Err(err) => {
+                            guard.smart_router.direct_domains = previous;
+                            Err(err)
+                        }
+                    }
+                } else {
+                    Ok(())
+                };
+                let need = save_out.is_ok()
+                    && guard.smart_router.tun_bypass_direct
                     && !state.gateway.smart_router_snapshot().listening;
-                (save_out, guard.smart_router.direct_domains.clone(), need)
+                (save_out, guard.smart_router.direct_domains.clone(), added_any, need)
             };
-            let (save_out, direct_domains, need_start_sr) = save_res;
+            let (save_out, direct_domains, added_any, need_start_sr) = save_res;
             if let Err(err) = save_out {
                 write_json(
                     socket,
@@ -1409,38 +1627,114 @@ async fn handle_http_request(
             }
             if need_start_sr {
                 let _ = crate::enable_smart_router_for_local_client(&state).await;
-            } else {
+            } else if added_any {
                 state.sync_smart_router_rules_in_place();
             }
+            if added_any {
+                crate::maybe_auto_push_sync_dir(&state);
+            }
+            let cfg = state.config.read().clone();
+            let active_temp = state.active_temp_routes();
+            let sr_snap = state.gateway.smart_router_snapshot();
+            let sr_port = sr_snap.listening.then_some(sr_snap.listen_port);
+            let pac_script = render_pac_script_full(&cfg, &active_temp, sr_port);
+            let pac_hash = pac_script_hash(&pac_script);
             write_json(
                 socket,
                 200,
-                &serde_json::json!({ "ok": true, "directDomains": direct_domains }),
+                &serde_json::json!({
+                    "ok": true,
+                    "directDomains": direct_domains,
+                    "pacScript": pac_script,
+                    "pacHash": pac_hash,
+                }),
                 &cors_origin,
             )
             .await?;
         }
         ("DELETE", "/api/v1/direct-domains") => {
-            let raw = extract_query_param(query, "domain").unwrap_or_default();
-            let norm = anchor_gateway::domain_guard::normalize_rule_pattern(&raw);
-            let direct_domains = {
+            let clear_all = extract_query_param(query, "all").as_deref() == Some("1");
+            let mut targets = std::collections::HashSet::new();
+            if let Some(one) = extract_query_param(query, "domain") {
+                let norm = anchor_gateway::domain_guard::normalize_rule_pattern(&one);
+                if !norm.is_empty() {
+                    targets.insert(norm.to_ascii_lowercase());
+                }
+            }
+            if let Some(many) = extract_query_param(query, "domains") {
+                for part in many.split(',') {
+                    let norm = anchor_gateway::domain_guard::normalize_rule_pattern(part);
+                    if !norm.is_empty() {
+                        targets.insert(norm.to_ascii_lowercase());
+                    }
+                }
+            }
+            if !clear_all && targets.is_empty() {
+                write_json(
+                    socket,
+                    400,
+                    &serde_json::json!({ "ok": false, "error": "valid domain or all=1 is required" }),
+                    &cors_origin,
+                )
+                .await?;
+                return Ok(());
+            }
+            let del_res = {
                 let mut guard = state.config.write();
-                if norm.is_empty() {
+                let previous = guard.smart_router.direct_domains.clone();
+                if clear_all {
                     guard.smart_router.direct_domains.clear();
                 } else {
-                    guard
-                        .smart_router
-                        .direct_domains
-                        .retain(|d| !d.eq_ignore_ascii_case(&norm) && !d.eq_ignore_ascii_case(raw.trim()));
+                    guard.smart_router.direct_domains.retain(|d| {
+                        let norm = anchor_gateway::domain_guard::normalize_rule_pattern(d)
+                            .to_ascii_lowercase();
+                        !targets.contains(&norm) && !targets.contains(&d.trim().to_ascii_lowercase())
+                    });
                 }
-                let _ = storage::save_config(&guard);
-                guard.smart_router.direct_domains.clone()
+                let changed = guard.smart_router.direct_domains.len() != previous.len();
+                let save_out = if changed {
+                    match storage::save_config(&guard) {
+                        Ok(()) => Ok(()),
+                        Err(err) => {
+                            guard.smart_router.direct_domains = previous;
+                            Err(err)
+                        }
+                    }
+                } else {
+                    Ok(())
+                };
+                (save_out, guard.smart_router.direct_domains.clone(), changed)
             };
-            state.sync_smart_router_rules_in_place();
+            let (save_out, direct_domains, changed) = del_res;
+            if let Err(err) = save_out {
+                write_json(
+                    socket,
+                    500,
+                    &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                    &cors_origin,
+                )
+                .await?;
+                return Ok(());
+            }
+            if changed {
+                state.sync_smart_router_rules_in_place();
+                crate::maybe_auto_push_sync_dir(&state);
+            }
+            let cfg = state.config.read().clone();
+            let active_temp = state.active_temp_routes();
+            let sr_snap = state.gateway.smart_router_snapshot();
+            let sr_port = sr_snap.listening.then_some(sr_snap.listen_port);
+            let pac_script = render_pac_script_full(&cfg, &active_temp, sr_port);
+            let pac_hash = pac_script_hash(&pac_script);
             write_json(
                 socket,
                 200,
-                &serde_json::json!({ "ok": true, "directDomains": direct_domains }),
+                &serde_json::json!({
+                    "ok": true,
+                    "directDomains": direct_domains,
+                    "pacScript": pac_script,
+                    "pacHash": pac_hash,
+                }),
                 &cors_origin,
             )
             .await?;
@@ -2522,10 +2816,10 @@ fn render_pair_page_html() -> &'static str {
     <p id="desc" class="muted">本页面仅在你的电脑回环地址（127.0.0.1）运行，不会向任何外部服务器发送令牌或浏览记录。</p>
     <div id="safari-note" class="muted hidden">检测到你正在使用 Safari（不支持此扩展协议）。请改用 Chrome / Edge / Firefox 打开本页，或在桌面端使用「多账号隔离空间」或 :18100 智能总口。</div>
     <div id="stores" class="stores hidden">
-      <a class="btn primary" href="https://chromewebstore.google.com/detail/kdpogkpgcchbcicaajdnbofbdhndmjph" target="_blank" rel="noopener">安装 Chrome 官方扩展 ↗</a>
-      <a class="btn" href="https://microsoftedge.microsoft.com/addons/detail/lhnegbihpbapcfdmopedepihpfmchapl" target="_blank" rel="noopener">安装 Edge 官方扩展 ↗</a>
-      <a class="btn" href="https://addons.mozilla.org/firefox/addon/anchorip-container-router/" target="_blank" rel="noopener">安装 Firefox AMO 扩展 ↗</a>
-      <button id="retry" type="button" class="btn">已安装，重试连接</button>
+      <a id="store-edge" class="btn primary" href="https://microsoftedge.microsoft.com/addons/detail/lhnegbihpbapcfdmopedepihpfmchapl" target="_blank" rel="noopener">安装 Edge 官方扩展（国内秒开）↗</a>
+      <a id="store-firefox" class="btn" href="https://addons.mozilla.org/firefox/addon/anchorip-container-router/" target="_blank" rel="noopener">安装 Firefox 官方扩展（国内秒开）↗</a>
+      <a id="store-chrome" class="btn" href="https://chromewebstore.google.com/detail/kdpogkpgcchbcicaajdnbofbdhndmjph" target="_blank" rel="noopener">安装 Chrome 官方扩展 ↗</a>
+      <button id="retry" type="button" class="btn primary">我已在商店点完添加，立即自动完成配对</button>
     </div>
   </main>
   <script>
@@ -2533,6 +2827,10 @@ fn render_pair_page_html() -> &'static str {
       const ua = navigator.userAgent || '';
       const isEn = !String(navigator.language || '').toLowerCase().startsWith('zh');
       const isSafari = /Safari\//.test(ua) && !/(Chrome|Chromium|Edg|Firefox|OPR)\//.test(ua);
+      const search = new URLSearchParams(location.search || '');
+      const installMode = search.get('mode') === 'install';
+      const preferredBrowser = (search.get('browser') || '').toLowerCase();
+      const loadedAt = Date.now();
       const badge = document.getElementById('badge');
       const title = document.getElementById('title');
       const desc = document.getElementById('desc');
@@ -2540,6 +2838,22 @@ fn render_pair_page_html() -> &'static str {
       const safariNote = document.getElementById('safari-note');
       const retry = document.getElementById('retry');
       if (retry) retry.addEventListener('click', () => location.reload());
+      if (isEn) {
+        const se = document.getElementById('store-edge');
+        const sf = document.getElementById('store-firefox');
+        const sc = document.getElementById('store-chrome');
+        if (se) se.textContent = 'Install Edge Extension ↗';
+        if (sf) sf.textContent = 'Install Firefox Extension ↗';
+        if (sc) sc.textContent = 'Install Chrome Extension ↗';
+        if (retry) retry.textContent = 'Installed? Finish Auto-Pairing Now';
+      }
+      if (preferredBrowser === 'chrome') {
+        document.getElementById('store-edge')?.classList.remove('primary');
+        document.getElementById('store-chrome')?.classList.add('primary');
+      } else if (preferredBrowser === 'firefox') {
+        document.getElementById('store-edge')?.classList.remove('primary');
+        document.getElementById('store-firefox')?.classList.add('primary');
+      }
       if (isSafari) {
         badge.className = 'pill warn';
         badge.textContent = isEn ? 'Safari Not Supported' : 'Safari 不支持扩展配对';
@@ -2548,34 +2862,87 @@ fn render_pair_page_html() -> &'static str {
         stores.classList.remove('hidden');
         return;
       }
+      if (installMode) {
+        badge.className = 'pill';
+        badge.textContent = isEn ? 'Step 1: Install · Auto-Pair Ready' : '第 1 步安装扩展 · 后台已就绪自动配对';
+        title.textContent = isEn ? 'Install from the official store, then return here' : '请在官方商店点「添加至浏览器」';
+        desc.textContent = isEn
+          ? 'Keep this tab open — as soon as the extension finishes installing and you return here, pairing completes automatically without copying any code.'
+          : '请保留本标签页：商店安装完成后切回本页（或点下方按钮），扩展将自动完成免码配对并同步全部规则。';
+        stores.classList.remove('hidden');
+      }
+      let autoReloadScheduled = false;
+      function maybeAutoReloadOnReturn() {
+        if (autoReloadScheduled || document.visibilityState !== 'visible') return;
+        if (Date.now() - loadedAt < 1800) return;
+        if (document.documentElement.dataset.anchoripPaired) return;
+        if (!location.hash.includes('ticket=')) return;
+        try {
+          const cnt = Number(sessionStorage.getItem('anchorip_pair_reloads') || '0');
+          if (cnt >= 4) return;
+          sessionStorage.setItem('anchorip_pair_reloads', String(cnt + 1));
+        } catch {}
+        autoReloadScheduled = true;
+        location.reload();
+      }
+      document.addEventListener('visibilitychange', maybeAutoReloadOnReturn);
+      window.addEventListener('focus', maybeAutoReloadOnReturn);
       let checks = 0;
       const timer = setInterval(() => {
         checks += 1;
         const status = document.documentElement.dataset.anchoripPaired;
+        const mode = document.documentElement.dataset.anchoripPairMode || '';
         if (status === 'ok') {
           clearInterval(timer);
           badge.className = 'pill ok';
-          badge.textContent = isEn ? 'Connected & Synced' : '已安全配对并同步规则';
-          title.textContent = isEn ? 'Browser extension is ready!' : '浏览器助手已连接，现在可以关闭此页';
+          if (mode === 'firefox_containers') {
+            badge.textContent = isEn ? 'Connected · Containers Ready' : '已连接 · 容器路由就绪';
+            title.textContent = isEn ? 'Firefox helper connected!' : 'Firefox 助手已连接（请按容器绑定专线）';
+            desc.textContent = isEn
+              ? 'Open the AnchorIP extension icon and bind each Firefox Multi-Account Container to a fixed-IP line (proxyDNS & Fail-Closed apply per bound container).'
+              : '请点击浏览器右上角 AnchorIP 图标，为每个 Firefox 容器单独绑定固定专线（绑定后的容器自动启用 proxyDNS 与 Fail-Closed 防漏，普通标签页默认直连）。';
+          } else {
+            badge.textContent = isEn ? 'Connected & Synced' : '已安全配对并同步规则';
+            title.textContent = isEn ? 'Browser extension is ready!' : '浏览器助手已连接，现在可以关闭此页';
+            desc.textContent = isEn
+              ? 'Your selected websites now route through your fixed residential IP with WebRTC leak protection enabled.'
+              : '你在桌面端勾选的网站现已自动走固定住宅 IP，并已开启 WebRTC 防漏锁。打开 claude.ai 即可看到右上角国家角标。';
+          }
+          stores.classList.add('hidden');
+        } else if (status === 'warn') {
+          clearInterval(timer);
+          badge.className = 'pill warn';
+          badge.textContent = isEn ? 'Paired · Conflict Detected' : '已配对，但检测到代理冲突';
+          title.textContent = isEn ? 'Another extension controls browser proxy' : '检测到其他代理扩展抢占了控制权';
           desc.textContent = isEn
-            ? 'Your selected websites now route through your fixed residential IP with WebRTC leak protection enabled.'
-            : '你在桌面端勾选的网站现已自动走固定住宅 IP，并已开启 WebRTC 防漏锁。打开 claude.ai 即可看到右上角国家角标。';
+            ? 'Pairing succeeded, but another extension or policy owns browser proxy settings. Disable conflicting proxy extensions so fixed-IP routing can activate.'
+            : '配对令牌已保存，但 SwitchyOmega / ZeroOmega 等其他扩展或策略正在接管浏览器代理。请停用冲突扩展后再点击同步，防漏保护尚未生效。';
+          stores.classList.add('hidden');
+        } else if (status === 'sync_err') {
+          clearInterval(timer);
+          badge.className = 'pill warn';
+          badge.textContent = isEn ? 'Paired · Sync Failed' : '已配对，但规则同步失败';
+          title.textContent = isEn ? 'Rules have NOT synced yet' : '规则尚未同步成功，防漏保护暂未生效';
+          desc.textContent = isEn
+            ? 'The token was exchanged, but fetching /api/v1/status failed. Ensure AnchorIP Studio is running and click the extension icon to retry syncing.'
+            : '已完成票据兑换，但随后拉取本机规则状态失败。请确认 AnchorIP Studio 正在运行，然后点击浏览器右上角扩展图标重试同步。';
+          stores.classList.add('hidden');
         } else if (status === 'err') {
           clearInterval(timer);
           badge.className = 'pill warn';
           badge.textContent = isEn ? 'Ticket Expired' : '配对票据已过期或失效';
           title.textContent = isEn ? 'Please retry from AnchorIP Studio' : '请回到桌面端重新点「一键连接浏览器」';
           desc.textContent = isEn
-            ? 'One-time pairing tickets expire after 90 seconds for security. You can also click the extension icon directly to request approval.'
-            : '出于安全考虑，一次性票据 90 秒后自动失效。你也可以直接点击浏览器右上角扩展图标发起免码配对。';
-        } else if (checks >= 12) {
+            ? 'One-time pairing tickets expire after a few minutes for security. You can also click the extension icon directly to request approval.'
+            : '出于安全考虑，一次性票据超时后自动失效。你也可以直接点击浏览器右上角扩展图标发起免码配对。';
+        } else if (!installMode && checks >= 12) {
           clearInterval(timer);
           badge.className = 'pill warn';
           badge.textContent = isEn ? 'Extension Not Detected' : '未检测到浏览器扩展';
           title.textContent = isEn ? 'Install the official extension first' : '请先从官方商店安装 AnchorIP 助手';
           desc.textContent = isEn
             ? 'After installing, click the extension icon and choose "Connect local AnchorIP Studio" — zero code copying required.'
-            : '安装完成后，直接点击浏览器右上角 AnchorIP 图标并点「连接本机 AnchorIP Studio」，无需手动复制任何令牌。';
+            : '安装完成后，切回本页或直接点击浏览器右上角 AnchorIP 图标，无需手动复制任何令牌。';
           stores.classList.remove('hidden');
         }
       }, 150);
@@ -2599,6 +2966,7 @@ mod tests {
             line_id: line.to_owned(),
             enabled: true,
             note: String::new(),
+            preset_id: None,
         };
         let mut cfg = StudioConfig {
             pac_rules: vec![
@@ -2741,6 +3109,7 @@ mod tests {
             domain: "app.test".into(),
             enabled: true,
             note: String::new(),
+            preset_id: None,
         }];
         let obs = request(&state, "GET /api/v1/observe?domain=api.app.test&since=1", 200).await;
         let selected = &obs["matchedRule"];
@@ -2796,7 +3165,7 @@ mod tests {
         assert_eq!(normalize_domain("https://Claude.ai/chat"), "claude.ai");
         assert_eq!(normalize_domain("*.openai.com"), "openai.com");
         assert_eq!(normalize_domain("203.0.113.5"), "203.0.113.5");
-        assert_eq!(normalize_domain("203.0.113.42/24"), "203.0.113.42/24");
+        assert_eq!(normalize_domain("203.0.113.42/24"), "203.0.113.0/24");
 
         let mut cfg = StudioConfig::default();
         cfg.lines.push(FixedLineConfig {
@@ -2842,9 +3211,9 @@ mod tests {
         });
         cfg.bypass_domains.push("video-cdn.example.com".to_owned());
         cfg.pac_rules = vec![
-            PacRule { id: "1".to_owned(), domain: "chatgpt.com".to_owned(), line_id: "l1".to_owned(), enabled: true, note: String::new() },
-            PacRule { id: "2".to_owned(), domain: "203.0.113.5".to_owned(), line_id: "l1".to_owned(), enabled: true, note: String::new() },
-            PacRule { id: "3".to_owned(), domain: "198.51.100.12/24".to_owned(), line_id: "missing_line".to_owned(), enabled: true, note: String::new() },
+            PacRule { id: "1".to_owned(), domain: "chatgpt.com".to_owned(), line_id: "l1".to_owned(), enabled: true, note: String::new(), preset_id: None },
+            PacRule { id: "2".to_owned(), domain: "203.0.113.5".to_owned(), line_id: "l1".to_owned(), enabled: true, note: String::new(), preset_id: None },
+            PacRule { id: "3".to_owned(), domain: "198.51.100.12/24".to_owned(), line_id: "missing_line".to_owned(), enabled: true, note: String::new(), preset_id: None },
         ];
 
         let pac = render_pac_script(&cfg);
@@ -3075,6 +3444,7 @@ mod tests {
             line_id: "sb1".to_owned(),
             enabled: true,
             note: String::new(),
+            preset_id: None,
         });
         let pac = render_pac_script(&cfg);
         assert!(pac.contains("return 'PROXY 127.0.0.1:9';"));
@@ -3209,5 +3579,200 @@ mod tests {
         assert_eq!(exs1, 200);
         assert_eq!(exj1["token"], "ast_test_pair_token");
         assert_eq!(send_raw(&state, ex_raw).await.0, 401);
+    }
+
+    #[tokio::test]
+    async fn direct_domains_delete_rejects_empty_and_observe_enforces_5_tier_precedence() {
+        let state = Arc::new(AppState::new().unwrap());
+        {
+            let mut cfg = state.config.write();
+            cfg.lines.push(FixedLineConfig {
+                id: "line_us".to_owned(),
+                name: "US".to_owned(),
+                region_tag: "US".to_owned(),
+                local_port: 18101,
+                enabled: true,
+                chain_mode: ChainMode::Direct,
+                jump: None,
+                ssh_jump: None,
+                exit: ProxyEndpoint {
+                    protocol: ProxyProtocol::Socks5,
+                    host: "198.51.100.10".to_owned(),
+                    port: 1080,
+                    username: None,
+                    password: None,
+                },
+                lan_share: false,
+                lan_username: None,
+                lan_password: None,
+                manual_paused: false,
+                quota_paused: false,
+                protection_mode: ProtectionMode::AlertOnly,
+                locked_ip: None,
+                locked_country_code: None,
+                provider_name: None,
+                expires_at: None,
+                monthly_cost_usd: None,
+                daily_traffic_limit_mb: None,
+                pause_on_traffic_limit: true,
+                billing_cycle_limit_gb: None,
+                billing_cycle_reset_day: None,
+                pause_on_cycle_limit: true,
+                tags: Vec::new(),
+                standby: false,
+                domain_guard: anchor_gateway::LineDomainGuard::default(),
+                sticky_session: None,
+                auto_failover_standby: false,
+                failover_consecutive_threshold: 3,
+                created_at: None,
+                note: String::new(),
+            });
+            cfg.smart_router.direct_domains = vec!["dl.115cdn.net".to_owned()];
+            cfg.pac_rules = vec![
+                PacRule {
+                    id: "r_amz".to_owned(),
+                    domain: "amazon.com".to_owned(),
+                    line_id: "line_us".to_owned(),
+                    enabled: true,
+                    note: String::new(),
+                    preset_id: None,
+                },
+                PacRule {
+                    id: "r_aws".to_owned(),
+                    domain: "aws.amazon.com".to_owned(),
+                    line_id: "line_us".to_owned(),
+                    enabled: true,
+                    note: String::new(),
+                    preset_id: None,
+                },
+                PacRule {
+                    id: "r_115".to_owned(),
+                    domain: "115cdn.net".to_owned(),
+                    line_id: "line_us".to_owned(),
+                    enabled: true,
+                    note: String::new(),
+                    preset_id: None,
+                },
+            ];
+        }
+
+        // Malformed / missing domain on DELETE must return 400 and NEVER wipe existing direct_domains
+        let bad_del = loopback_request(&state, "DELETE /api/v1/direct-domains?domain=///", "", 400).await;
+        assert_eq!(bad_del["ok"], false);
+        assert_eq!(state.config.read().smart_router.direct_domains, vec!["dl.115cdn.net"]);
+
+        // 5-tier precedence: custom physical_direct overrides pac_rule in /api/v1/observe
+        let obs = loopback_request(&state, "GET /api/v1/observe?domain=dl.115cdn.net", "", 200).await;
+        assert_eq!(obs["ruleAttribution"]["source"], "physical_direct");
+        assert!(obs["matchedRule"].is_null());
+        assert_eq!(obs["overriddenPacRule"]["domain"], "115cdn.net");
+        // #9: Smart Router is NOT listening in this unit test, so physicalDirectActive MUST be false
+        assert_eq!(obs["smartRouterListening"], false);
+        assert_eq!(obs["physicalDirectActive"], false);
+
+        // Specificity ordering in PAC script: aws.amazon.com MUST appear before amazon.com
+        let pac = render_pac_script(&state.config.read());
+        let aws_idx = pac.find("aws.amazon.com").expect("aws.amazon.com in PAC");
+        let amz_idx = pac.find("host === 'amazon.com'").expect("amazon.com in PAC");
+        assert!(aws_idx < amz_idx, "more-specific rule must precede parent rule in PAC");
+    }
+
+    #[tokio::test]
+    async fn pac_rules_post_clears_exact_direct_conflict_reports_child_and_preserves_manual_owner() {
+        let state = Arc::new(AppState::new().unwrap());
+        {
+            let mut cfg = state.config.write();
+            cfg.lines.push(FixedLineConfig {
+                id: "line_us".to_owned(),
+                name: "US".to_owned(),
+                region_tag: "US".to_owned(),
+                local_port: 18101,
+                enabled: true,
+                chain_mode: ChainMode::Direct,
+                jump: None,
+                ssh_jump: None,
+                exit: ProxyEndpoint {
+                    protocol: ProxyProtocol::Socks5,
+                    host: "198.51.100.10".to_owned(),
+                    port: 1080,
+                    username: None,
+                    password: None,
+                },
+                lan_share: false,
+                lan_username: None,
+                lan_password: None,
+                manual_paused: false,
+                quota_paused: false,
+                protection_mode: ProtectionMode::AlertOnly,
+                locked_ip: None,
+                locked_country_code: None,
+                provider_name: None,
+                expires_at: None,
+                monthly_cost_usd: None,
+                daily_traffic_limit_mb: None,
+                pause_on_traffic_limit: true,
+                billing_cycle_limit_gb: None,
+                billing_cycle_reset_day: None,
+                pause_on_cycle_limit: true,
+                tags: Vec::new(),
+                standby: false,
+                domain_guard: anchor_gateway::LineDomainGuard::default(),
+                sticky_session: None,
+                auto_failover_standby: false,
+                failover_consecutive_threshold: 3,
+                created_at: None,
+                note: String::new(),
+            });
+            cfg.smart_router.direct_domains = vec![
+                "example.com".to_owned(),
+                "sub.example.com".to_owned(),
+            ];
+            cfg.pac_rules = vec![PacRule {
+                id: "r_manual".to_owned(),
+                domain: "manual.example.com".to_owned(),
+                line_id: "line_us".to_owned(),
+                enabled: true,
+                note: "manual".to_owned(),
+                preset_id: None,
+            }];
+        }
+
+        // #1: Binding example.com clears exact direct entry `example.com` and reports child `sub.example.com`
+        let res = loopback_request(
+            &state,
+            "POST /api/v1/pac-rules",
+            &serde_json::json!({ "domain": "example.com", "lineId": "line_us" }).to_string(),
+            200,
+        )
+        .await;
+        assert_eq!(res["ok"], true);
+        let cleared = res["clearedOverrides"].as_array().unwrap();
+        assert!(cleared.iter().any(|v| v == "example.com"));
+        let children = res["childDirectConflicts"].as_array().unwrap();
+        assert!(children.iter().any(|v| v == "sub.example.com"));
+        assert!(!state.config.read().smart_router.direct_domains.contains(&"example.com".to_owned()));
+
+        // #4: Custom group site-custom-1 must NOT steal ownership of manual rule (preset_id: None)
+        let _ = loopback_request(
+            &state,
+            "POST /api/v1/pac-rules",
+            &serde_json::json!({
+                "domain": "manual.example.com",
+                "lineId": "line_us",
+                "presetId": "site-custom-1"
+            })
+            .to_string(),
+            200,
+        )
+        .await;
+        let manual = state
+            .config
+            .read()
+            .pac_rules
+            .iter()
+            .find(|r| r.domain == "manual.example.com")
+            .unwrap()
+            .clone();
+        assert_eq!(manual.preset_id, None);
     }
 }

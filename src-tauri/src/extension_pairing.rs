@@ -28,7 +28,7 @@ struct PairRequestRecord {
 
 #[derive(Debug, Clone)]
 struct TicketRecord {
-    created_at: Instant,
+    expires_at: Instant,
 }
 
 #[derive(Default)]
@@ -41,7 +41,8 @@ struct InnerState {
 
 impl InnerState {
     fn prune(&mut self) {
-        self.tickets.retain(|_, v| v.created_at.elapsed() < TICKET_TTL);
+        let now = Instant::now();
+        self.tickets.retain(|_, v| now < v.expires_at);
         self.pair_requests
             .retain(|_, v| v.created_at.elapsed() < PAIR_REQUEST_TTL);
     }
@@ -81,17 +82,24 @@ impl ExtensionPairingState {
         Self::default()
     }
 
-    pub(crate) fn record_heartbeat(&self, client_header: &str, origin: &str) {
+    pub(crate) fn seed_ever_connected(&self, connected: bool) {
+        if connected {
+            self.inner.lock().ever_connected = true;
+        }
+    }
+
+    pub(crate) fn record_heartbeat(&self, client_header: &str, origin: &str) -> Option<String> {
         if !origin.starts_with("chrome-extension://")
             && !origin.starts_with("moz-extension://")
             && client_header.trim().is_empty()
         {
-            return;
+            return None;
         }
         let label = sanitize_browser_label(client_header, origin);
         let mut inner = self.inner.lock();
         inner.ever_connected = true;
-        inner.seen_browsers.insert(label, Instant::now());
+        inner.seen_browsers.insert(label.clone(), Instant::now());
+        Some(label)
     }
 
     pub(crate) fn summary(&self) -> ExtensionStatusSummary {
@@ -128,6 +136,10 @@ impl ExtensionPairingState {
     }
 
     pub(crate) fn create_ticket(&self) -> String {
+        self.create_ticket_with_ttl(TICKET_TTL)
+    }
+
+    pub(crate) fn create_ticket_with_ttl(&self, ttl: Duration) -> String {
         let ticket = format!(
             "{}{}",
             Uuid::new_v4().simple(),
@@ -138,26 +150,24 @@ impl ExtensionPairingState {
         inner.tickets.insert(
             ticket.clone(),
             TicketRecord {
-                created_at: Instant::now(),
+                expires_at: Instant::now() + ttl,
             },
         );
         ticket
     }
 
-    pub(crate) fn exchange_ticket(&self, ticket: &str, client_header: &str, origin: &str) -> bool {
+    pub(crate) fn exchange_ticket(&self, ticket: &str, client_header: &str, origin: &str) -> Option<String> {
         let clean = ticket.trim();
         if clean.is_empty() {
-            return false;
+            return None;
         }
         let mut inner = self.inner.lock();
         inner.prune();
-        if inner.tickets.remove(clean).is_none() {
-            return false;
-        }
+        inner.tickets.remove(clean)?;
         let label = sanitize_browser_label(client_header, origin);
         inner.ever_connected = true;
-        inner.seen_browsers.insert(label, Instant::now());
-        true
+        inner.seen_browsers.insert(label.clone(), Instant::now());
+        Some(label)
     }
 
     pub(crate) fn create_pair_request(
@@ -273,8 +283,11 @@ mod tests {
     fn one_time_ticket_exchange_consumes_ticket() {
         let st = ExtensionPairingState::new();
         let ticket = st.create_ticket();
-        assert!(st.exchange_ticket(&ticket, "firefox-amo", "moz-extension://xyz"));
-        assert!(!st.exchange_ticket(&ticket, "firefox-amo", "moz-extension://xyz"));
+        assert_eq!(
+            st.exchange_ticket(&ticket, "firefox-amo", "moz-extension://xyz").as_deref(),
+            Some("Firefox")
+        );
+        assert!(st.exchange_ticket(&ticket, "firefox-amo", "moz-extension://xyz").is_none());
         let sum = st.summary();
         assert!(sum.online);
         assert!(sum.connected_browsers.contains(&"Firefox".to_owned()));

@@ -43,10 +43,14 @@ export const IGNORED_TRACKER_AND_COMMON_DOMAINS = new Set([
 ])
 
 export function extractSitePresetsFromTs(tsSource) {
+  const startIdx = tsSource.indexOf('export const SITE_ROUTING_PRESETS')
+  const slice = startIdx >= 0 ? tsSource.slice(startIdx) : tsSource
+  const endIdx = slice.indexOf('export const DESKTOP_APP_PRESETS')
+  const scoped = endIdx > 0 ? slice.slice(0, endIdx) : slice
   const presets = []
   const blockRe = /\{\s*id:\s*'(site-[a-z0-9-]+)'[\s\S]*?domains:\s*\[([\s\S]*?)\]/g
   let match
-  while ((match = blockRe.exec(tsSource)) !== null) {
+  while ((match = blockRe.exec(scoped)) !== null) {
     const id = match[1]
     const rawDomains = match[2]
     const domains = []

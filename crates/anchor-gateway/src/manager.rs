@@ -27,6 +27,9 @@ pub(crate) struct ActiveTunnelSample {
 
 pub(crate) struct ActiveTunnelControl {
     pub line_id: String,
+    pub target_host: String,
+    pub target_port: u16,
+    pub via_smart_router: bool,
     pub up_counter: Arc<AtomicU64>,
     pub down_counter: Arc<AtomicU64>,
     pub cancel: CancellationToken,
@@ -97,9 +100,13 @@ impl LineRuntime {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn register_active_tunnel(
         &self,
         conn_id: &str,
+        target_host: &str,
+        target_port: u16,
+        via_smart_router: bool,
         up_counter: Arc<AtomicU64>,
         down_counter: Arc<AtomicU64>,
         cancel: CancellationToken,
@@ -108,6 +115,9 @@ impl LineRuntime {
             conn_id.to_owned(),
             ActiveTunnelControl {
                 line_id: self.line_id.clone(),
+                target_host: target_host.to_owned(),
+                target_port,
+                via_smart_router,
                 up_counter,
                 down_counter,
                 cancel,
@@ -341,6 +351,7 @@ impl GatewayManager {
             }
             *current = policy;
         }
+        self.reconcile_active_smart_tunnels();
         crate::smart_router::spawn_or_reconcile_smart_router(
             Arc::clone(&self.smart_router),
             Arc::clone(&self.smart_router_policy),
@@ -348,6 +359,38 @@ impl GatewayManager {
             Arc::clone(&self.upstream),
         )
         .await
+    }
+
+    /// Severs active Smart Router tunnels whose current routing decision no longer matches
+    /// the channel they were originally dialed on (e.g., Fallback -> Fixed Line, Line A -> Line B,
+    /// or Domestic Direct -> Fixed Line).
+    pub fn reconcile_active_smart_tunnels(&self) -> usize {
+        let policy = self.smart_router_policy.read().clone();
+        let now = Utc::now();
+        let mut cancelled = 0usize;
+        let map = self.active_tunnels.read();
+        for ctrl in map.values() {
+            if !ctrl.via_smart_router {
+                continue;
+            }
+            let mismatch = if !policy.enabled {
+                true
+            } else {
+                crate::smart_router::expected_smart_channel(
+                    &policy,
+                    &ctrl.target_host,
+                    ctrl.target_port,
+                    now,
+                )
+                .as_deref()
+                    != Some(ctrl.line_id.as_str())
+            };
+            if mismatch {
+                ctrl.cancel.cancel();
+                cancelled += 1;
+            }
+        }
+        cancelled
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -361,14 +404,17 @@ impl GatewayManager {
         direct_domains: Vec<String>,
         reserved_local_ports: Vec<u16>,
     ) {
-        let mut guard = self.smart_router_policy.write();
-        guard.routes = routes;
-        guard.temp_overrides = temp_overrides;
-        guard.bypass_heavy_domains = bypass_heavy_domains;
-        guard.bypass_domains = bypass_domains;
-        guard.bypass_domestic_direct = bypass_domestic_direct;
-        guard.direct_domains = direct_domains;
-        guard.reserved_local_ports = reserved_local_ports;
+        {
+            let mut guard = self.smart_router_policy.write();
+            guard.routes = routes;
+            guard.temp_overrides = temp_overrides;
+            guard.bypass_heavy_domains = bypass_heavy_domains;
+            guard.bypass_domains = bypass_domains;
+            guard.bypass_domestic_direct = bypass_domestic_direct;
+            guard.direct_domains = direct_domains;
+            guard.reserved_local_ports = reserved_local_ports;
+        }
+        self.reconcile_active_smart_tunnels();
     }
 
     pub fn smart_router_snapshot(&self) -> crate::smart_router::SmartRouterSnapshot {
@@ -925,6 +971,7 @@ impl GatewayManager {
             self.cleanup_stopped_line_tunnels(&id);
         }
         self.cleanup_stopped_line_tunnels(crate::smart_router::SMART_FALLBACK_LINE_ID);
+        self.cleanup_stopped_line_tunnels(crate::smart_router::SMART_DIRECT_DOMESTIC_LINE_ID);
     }
 }
 

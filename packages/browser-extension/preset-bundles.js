@@ -363,9 +363,10 @@ globalThis.ANCHOR_DOMAIN_BUNDLES = [
     "name": "Cloudflare 控制台",
     "nameEn": "Cloudflare Dashboard",
     "domains": [
-      "cloudflare.com",
-      "workers.dev",
-      "pages.dev"
+      "dash.cloudflare.com",
+      "developers.cloudflare.com",
+      "api.cloudflare.com",
+      "community.cloudflare.com"
     ]
   },
   {
@@ -374,7 +375,6 @@ globalThis.ANCHOR_DOMAIN_BUNDLES = [
     "nameEn": "Vercel",
     "domains": [
       "vercel.com",
-      "vercel.app",
       "vercel.sh"
     ]
   },
@@ -883,7 +883,7 @@ globalThis.ANCHOR_DOMAIN_BUNDLES = [
       "aws.amazon.com",
       "console.aws.amazon.com",
       "signin.aws.amazon.com",
-      "amazonaws.com"
+      "awsstatic.com"
     ]
   },
   {
@@ -913,8 +913,7 @@ globalThis.ANCHOR_DOMAIN_BUNDLES = [
     "name": "Supabase",
     "nameEn": "Supabase",
     "domains": [
-      "supabase.com",
-      "supabase.co"
+      "supabase.com"
     ]
   },
   {
@@ -922,8 +921,7 @@ globalThis.ANCHOR_DOMAIN_BUNDLES = [
     "name": "Netlify",
     "nameEn": "Netlify",
     "domains": [
-      "netlify.com",
-      "netlify.app"
+      "netlify.com"
     ]
   },
   {
@@ -931,12 +929,9 @@ globalThis.ANCHOR_DOMAIN_BUNDLES = [
     "name": "Railway / Render / Fly.io",
     "nameEn": "Railway / Render / Fly.io",
     "domains": [
-      "railway.app",
       "railway.com",
       "render.com",
-      "onrender.com",
-      "fly.io",
-      "fly.dev"
+      "fly.io"
     ]
   },
   {

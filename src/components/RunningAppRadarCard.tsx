@@ -1,6 +1,7 @@
-import { AlertTriangle, CheckCircle2, Globe, Radar, RefreshCw, Sparkles, Zap } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, Download, Globe, Radar, RefreshCw, Sparkles, Zap } from 'lucide-react'
 import { useState } from 'react'
-import type { RunningAppRadarItem } from '../types'
+import type { ExtensionStatusSummary, RunningAppRadarItem } from '../types'
+import type { ExtensionStoreBrowser } from './ExtensionStoreInstallBar'
 
 const AI_LAUNCHABLE_FALLBACK = new Set([
   'antigravity',
@@ -25,6 +26,9 @@ export function RunningAppRadarCard({
   bi,
   onRefresh,
   onStartBrowserPairing,
+  onInstallFromStore,
+  extensionStatus,
+  hasActiveFixedLine = false,
   onLaunchAiClient,
   onGoAiApps,
   compact = false,
@@ -35,6 +39,9 @@ export function RunningAppRadarCard({
   bi: (zh: string, en: string) => string
   onRefresh?: () => void
   onStartBrowserPairing?: () => void
+  onInstallFromStore?: (kind: ExtensionStoreBrowser, viaFixedLine?: boolean) => void
+  extensionStatus?: ExtensionStatusSummary | null
+  hasActiveFixedLine?: boolean
   onLaunchAiClient?: (appId: string) => void
   onGoAiApps?: () => void
   compact?: boolean
@@ -195,16 +202,41 @@ export function RunningAppRadarCard({
                           : bi('待命', 'Idle')}
                   </span>
 
-                  {isBypass && isBrowser && onStartBrowserPairing && (
-                    <button
-                      type="button"
-                      className="btn btn-emerald btn-sm"
-                      disabled={busy !== null}
-                      onClick={onStartBrowserPairing}
-                    >
-                      <Zap size={12} />
-                      {bi('一键免码配对浏览器', 'Pair Extension')}
-                    </button>
+                  {isBypass && isBrowser && (onStartBrowserPairing || onInstallFromStore) && (
+                    <>
+                      {!extensionStatus?.everConnected && onInstallFromStore && (() => {
+                        const storeKind: ExtensionStoreBrowser = item.appId.includes('edge')
+                          ? 'edge'
+                          : item.appId.includes('firefox')
+                            ? 'firefox'
+                            : 'chrome'
+                        const viaFixed = storeKind === 'chrome' && hasActiveFixedLine
+                        return (
+                          <button
+                            type="button"
+                            className="btn btn-emerald btn-sm"
+                            disabled={busy !== null}
+                            onClick={() => onInstallFromStore(storeKind, viaFixed)}
+                          >
+                            <Download size={12} />
+                            {viaFixed
+                              ? bi('借用专线装扩展', 'Install via Fixed IP')
+                              : bi('直连商店安装扩展', 'Install Extension')}
+                          </button>
+                        )
+                      })()}
+                      {onStartBrowserPairing && (
+                        <button
+                          type="button"
+                          className={`btn btn-sm ${!extensionStatus?.everConnected && onInstallFromStore ? '' : 'btn-emerald'}`}
+                          disabled={busy !== null}
+                          onClick={onStartBrowserPairing}
+                        >
+                          <Zap size={12} />
+                          {bi('一键免码配对浏览器', 'Pair Extension')}
+                        </button>
+                      )}
+                    </>
                   )}
 
                   {isBypass && !isBrowser && canLaunchAi && (

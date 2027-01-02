@@ -204,6 +204,26 @@
    *   4. `ipwho.is` witness route pointing to an active non-paused PAC line
    *   5. `DIRECT` fallback
    */
+  function ruleSpecificity(raw) {
+    const target = normalizeRuleTarget(raw)
+    if (!target) return [0, 0, 0]
+    if (parseIpv4Uint(target) !== null || isValidIpv6Literal(target)) return [3, 128, target.length]
+    const cidr = /^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})$/.exec(target)
+    if (cidr) return [2, Number(cidr[2]), target.length]
+    return [1, target.split('.').length, target.length]
+  }
+
+  function compareRuleSpecificityDesc(a, b) {
+    const ca = normalizeRuleTarget(a)
+    const cb = normalizeRuleTarget(b)
+    const sa = ruleSpecificity(ca)
+    const sb = ruleSpecificity(cb)
+    if (sb[0] !== sa[0]) return sb[0] - sa[0]
+    if (sb[1] !== sa[1]) return sb[1] - sa[1]
+    if (sb[2] !== sa[2]) return sb[2] - sa[2]
+    return ca.localeCompare(cb)
+  }
+
   function buildLocalPacFromStatus(status, nowMs = Date.now()) {
     const lines = Array.isArray(status?.lines) ? status.lines : []
     const snapshots = Array.isArray(status?.snapshots) ? status.snapshots : []
@@ -244,18 +264,23 @@
       const clean = normalizeRuleTarget(d)
       if (clean) bypassSet.add(clean)
     }
-    const sortedBypass = Array.from(bypassSet).sort()
+    const sortedBypass = Array.from(bypassSet).sort(compareRuleSpecificityDesc)
 
     let hasIpwhoRule = bypassSet.has('ipwho.is')
     let primaryActivePacPort = 0
     let fallbackEnabledPacPort = 0
     const rulesJs = []
 
-    // 1. Temporary 15-min overrides sit ABOVE bypass & permanent PAC rules
-    for (const tr of tempRoutes) {
-      if (!tr?.pattern || !tr?.lineId) continue
+    // 1. Temporary 15-min overrides sit ABOVE bypass & permanent PAC rules (most-specific first)
+    const activeTemps = tempRoutes
+      .filter((tr) => {
+        if (!tr?.pattern || !tr?.lineId) return false
+        const expires = tr.expiresAt == null ? null : Date.parse(tr.expiresAt)
+        return expires === null || expires > nowMs
+      })
+      .sort((a, b) => compareRuleSpecificityDesc(a.pattern, b.pattern))
+    for (const tr of activeTemps) {
       const expires = tr.expiresAt == null ? null : Date.parse(tr.expiresAt)
-      if (expires !== null && !(expires > nowMs)) continue
       const target = normalizeRuleTarget(tr.pattern)
       if (!target) continue
       const cond = pacConditionForRule(target)
@@ -267,48 +292,57 @@
       rulesJs.push(`  if (${test}) return 'PROXY 127.0.0.1:${targetPort}'; // temp override`)
     }
 
-    // 1.5 Explicit Physical NIC Direct rules (when Smart Router is listening and TUN-bypass is on,
-    // route hostname through loopback Smart Router so it bypasses Clash Fake-IP / TUN adapters!)
-    const directSet = new Set()
-    for (const d of directDomains) {
-      const clean = normalizeRuleTarget(d)
-      if (clean) directSet.add(clean)
-    }
-    for (const target of Array.from(directSet).sort()) {
-      const cond = pacConditionForRule(target)
-      if (!cond) continue
-      if (srPort > 0) {
-        rulesJs.push(`  if (${cond}) return 'PROXY 127.0.0.1:${srPort}; DIRECT'; // physical direct`)
-      } else {
-        rulesJs.push(`  if (${cond}) return 'DIRECT'; // physical direct`)
-      }
-    }
-
-    // 2. Direct bypass domains (heavy updates + user bypass)
-    for (const target of sortedBypass) {
-      const cond = pacConditionForRule(target)
-      if (!cond) continue
-      rulesJs.push(`  if (${cond}) return 'DIRECT';`)
-    }
-
-    // 3. Permanent enabled PAC rules (FAIL-CLOSED: missing/standby line routes to closed loopback :9)
-    for (const rule of pacRules) {
-      if (!rule || rule.enabled === false) continue
+    // 2. Unified specificity-sorted merge across CustomDirect (2), Bypass (1), FixedLine (0).
+    // Specificity wins first so a more-specific fixed-IP subdomain ALWAYS beats a parent direct/bypass rule;
+    // tie-break priority applies ONLY on equal specificity.
+    const unified = []
+    directDomains.forEach((d, idx) => {
+      const target = normalizeRuleTarget(d)
+      if (!target) return
+      unified.push({ kind: 'direct', target, spec: ruleSpecificity(target), prio: 2, idx })
+    })
+    sortedBypass.forEach((target, idx) => {
+      unified.push({ kind: 'bypass', target, spec: ruleSpecificity(target), prio: 1, idx })
+    })
+    pacRules.forEach((rule, idx) => {
+      if (!rule || rule.enabled === false) return
       const target = normalizeRuleTarget(rule.domain)
-      if (!target) continue
-      if (target === 'ipwho.is') hasIpwhoRule = true
-      const cond = pacConditionForRule(target)
+      if (!target) return
+      unified.push({ kind: 'line', target, rule, spec: ruleSpecificity(target), prio: 0, idx })
+    })
+    unified.sort((a, b) => {
+      if (b.spec[0] !== a.spec[0]) return b.spec[0] - a.spec[0]
+      if (b.spec[1] !== a.spec[1]) return b.spec[1] - a.spec[1]
+      if (b.spec[2] !== a.spec[2]) return b.spec[2] - a.spec[2]
+      if (b.prio !== a.prio) return b.prio - a.prio
+      const cmp = a.target.localeCompare(b.target)
+      if (cmp !== 0) return cmp
+      return a.idx - b.idx
+    })
+    for (const entry of unified) {
+      const cond = pacConditionForRule(entry.target)
       if (!cond) continue
-      const matchedLine = findBoundLine(rule.lineId)
-      const targetPort = matchedLine ? validLocalPort(matchedLine.localPort) || 9 : 9
-      if (matchedLine && matchedLine.enabled && !matchedLine.standby && targetPort > 0) {
-        if (!isLinePaused(matchedLine) && !primaryActivePacPort) {
-          primaryActivePacPort = targetPort
-        } else if (!fallbackEnabledPacPort) {
-          fallbackEnabledPacPort = targetPort
+      if (entry.kind === 'direct') {
+        if (srPort > 0) {
+          rulesJs.push(`  if (${cond}) return 'PROXY 127.0.0.1:${srPort}; DIRECT'; // physical direct`)
+        } else {
+          rulesJs.push(`  if (${cond}) return 'DIRECT'; // physical direct`)
         }
+      } else if (entry.kind === 'bypass') {
+        rulesJs.push(`  if (${cond}) return 'DIRECT';`)
+      } else {
+        if (entry.target === 'ipwho.is') hasIpwhoRule = true
+        const matchedLine = findBoundLine(entry.rule.lineId)
+        const targetPort = matchedLine ? validLocalPort(matchedLine.localPort) || 9 : 9
+        if (matchedLine && matchedLine.enabled && !matchedLine.standby && targetPort > 0) {
+          if (!isLinePaused(matchedLine) && !primaryActivePacPort) {
+            primaryActivePacPort = targetPort
+          } else if (!fallbackEnabledPacPort) {
+            fallbackEnabledPacPort = targetPort
+          }
+        }
+        rulesJs.push(`  if (${cond}) return 'PROXY 127.0.0.1:${targetPort}';`)
       }
-      rulesJs.push(`  if (${cond}) return 'PROXY 127.0.0.1:${targetPort}';`)
     }
 
     // 4. Dedicated in-browser PAC witness (`ipwho.is`) for `127.0.0.1:<port>/verify`
@@ -358,6 +392,7 @@
     OBSERVE_WINDOW_MS,
     recentRouteHitCount,
     normalizeRuleTarget,
+    ruleSpecificity,
     pacConditionForRule,
     buildLocalPacFromStatus,
     hashPacScript,

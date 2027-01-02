@@ -7,7 +7,7 @@ From `v1.3.3` onward, every GitHub Release automatically embeds the matching bil
 
 ---
 
-## [1.3.6] - 2027-01-02
+## [1.3.6] - 2027-01-03
 
 ### 中文更新说明
 
@@ -26,7 +26,15 @@ From `v1.3.3` onward, every GitHub Release automatically embeds the matching bil
   - **穿透 Clash TUN / Fake-IP (`198.18.0.0/15`)**：`direct-domestic` 路径改为通过物理网卡直连国内公共 DNS（`223.5.5.5` / `119.29.29.29`，过滤 Fake-IP），并用 `IP_UNICAST_IF`（Windows）/ 源 IP 绑定（macOS）把 TCP Socket 直接绑到真实物理网卡出站；浏览器 PAC 开启「穿透 TUN/Fake-IP」时自动把自定义直连域送回 `:18100`。
   - 「日常浏览器分流」底部新增 **`⚡ 物理真直连 (绕过 TUN)`** 专属页签（含 6 组一键国内网盘/CDN 胶囊与自由自定义输入）；浏览器扩展新增 `⚡ 物理真直连` 按钮与子域名嗅探行 `[直连]` 快捷按钮。
   - 新增只读检测 `~/.codex/config.toml` 沙盒网络限制提示，帮助排查 Codex 内置沙盒导致的国内站访问失败。
-- **底层修复**：修复 `:18100` 智能总口启动的客户端被 `collect_audit_targets` 误报旁路泄漏；补齐 macOS Surge `6152`/`6153` 与 `1087` 代理端口旁路识别及 `.app/Contents/MacOS/` 原生包名解析；全链路补充 `NODE_USE_ENV_PROXY=1` 与 `::1` 回环排除。
+- **底层修复与 16 组安全/分流审计加固**：
+  - 统一五端（Smart Router / PAC / `/api/v1/observe` / `verify_target_route` / 浏览器扩展）Tier 2 规则优先级，避免父域名直连/省流规则覆盖更具体的固定专线子域名；显式绑定固定专线时自动清理精确直连冲突并提示子域冲突。
+  - 规则热更新（`sync_smart_router` / `update_smart_router_rules_in_place`）立即切断受影响的既有旧隧道，并在拨号后、发送首字节前二次校验策略。
+  - 严格限制进程零旁路检测仅对浏览器（且扩展在线）启用国内直连豁免，AI 客户端与隔离工作空间不再漏报公网直连。
+  - 新增 `preset_id` 规则来源归属保护，自定义网站组（`site-custom-*`）不会抢占或误删手工规则；折叠态「一键全选」严格限定于当前可见项，并修复共享域名（如 Gemini / Antigravity）取消勾选残留。
+  - 浏览器扩展（Chrome / Edge / Firefox）如实区分 `firefox_containers` / `ok` / `warn` / `sync_err`，规则同步失败不再误报防漏生效；修复 Firefox 切换容器后勾选状态内存同步问题。
+  - 跨端统一 IPv4 CIDR 主机位掩码规范化（如 `203.0.113.42/24` → `203.0.113.0/24`）；修复 AWS 控制台匹配到零售组、单实例 AI 客户端重启动端口检查、AI 启动补种跳过已禁用规则、总口离线时物理直连状态真实性及配置保存失败原子回滚。
+  - 接通 CLI 隔离工作空间 `appCommand` 与预置参数；CLI `--smart` 在规则与有效临时路由均为空时 Fail-Closed 阻断并统一注入 `PI_PROXY_URL`、`NODE_USE_ENV_PROXY=1` 与 `::1`；IDE 代理地址接入隐私打码；自定义客户端启动参数改用引号感知解析器。
+  - 修复 `:18100` 智能总口启动客户端被误报旁路泄漏，补齐 macOS Surge `6152`/`6153` 与 `1087` 代理端口旁路识别及 `.app/Contents/MacOS/` 原生包名解析。
 
 ### English Release Notes
 
@@ -45,7 +53,15 @@ This release delivers a **massive preset catalog expansion, first-class custom c
   - **Bypasses Clash TUN / Fake-IP (`198.18.0.0/15`)**: resolves via a pure-Rust RFC 1035 DNS client bound to the physical NIC (`223.5.5.5` / `119.29.29.29`, filtering Fake-IP) and pins direct TCP sockets to the physical egress NIC (`IP_UNICAST_IF` on Windows, source IP bind on macOS). Browser PAC automatically routes custom `directDomains` through `:18100` when TUN-bypass is enabled.
   - Added the **`⚡ Physical Direct (Bypass TUN)`** tab in Browser Rules (with 6 one-click cloud-drive/CDN preset packs & freeform custom input) and 1-click Physical Direct buttons in the browser extension popup and subdomain sniffer.
   - Added read-only `~/.codex/config.toml` sandbox hint to diagnose domestic-site failures inside Codex.
-- **Underlying Bug Fixes**: Fixed `:18100` false-positive leak alarms in `collect_audit_targets`, added macOS Surge `6152`/`6153` & `1087` bypass detection plus `.app/Contents/MacOS/` native bundle parsing, and standardized `NODE_USE_ENV_PROXY=1` + `::1` loopback exclusions.
+- **Underlying Bug Fixes & 16 Security/Routing Audit Fixes**:
+  - Unified Tier 2 specificity ordering across all 5 routing engines (Smart Router, PAC, `/api/v1/observe`, `verify_target_route`, and browser extensions) so broader parent direct/bypass rules never override more-specific fixed-IP subdomains; explicit fixed-IP binds automatically clear exact conflicting direct/bypass entries and surface child-domain conflicts.
+  - Hot rule updates (`sync_smart_router` / `update_smart_router_rules_in_place`) immediately sever affected active tunnels, with post-dial policy re-verification before sending initial bytes.
+  - Restricted domestic CN direct exemptions strictly to paired browser processes in zero-bypass audits so AI clients and isolated workspaces never mask direct public leaks.
+  - Added `preset_id` provenance so custom site groups (`site-custom-*`) never steal or delete manual rules; scoped folded Select-All to visible presets and eliminated shared-domain residue when unchecking overlapping presets (e.g., Gemini / Antigravity).
+  - Made Chrome, Edge, and Firefox extension pairing report `firefox_containers` / `ok` / `warn` / `sync_err` honestly when initial rule sync fails, and fixed Firefox container selector checkbox state syncing.
+  - Canonicalized IPv4 CIDR host-bit masking across Rust, TS, and JS (`203.0.113.42/24` → `203.0.113.0/24`); fixed AWS Console matching (`site-aws`), single-instance AI relaunch port guards, `only_missing` skipping disabled rules, offline Smart Router physical-direct status accuracy, and atomic rollback on config save failures.
+  - Wired `WorkspaceKind::Terminal` `appCommand` and preset args; CLI `--smart` now fails closed on empty rules/temp routes and injects `PI_PROXY_URL`, `NODE_USE_ENV_PROXY=1`, and `::1`; added `maskProxyUrlDisplay` for IDE proxy privacy masking and quote-aware CLI argument parsing (`parseCliArgs` / `formatCliArgs`).
+  - Fixed `:18100` false-positive leak alarms in `collect_audit_targets`, added macOS Surge `6152`/`6153` & `1087` bypass detection plus `.app/Contents/MacOS/` native bundle parsing.
 
 ---
 

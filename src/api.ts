@@ -435,9 +435,13 @@ export async function batchUpsertPacRules(params: {
   lineId: string
   note?: string | null
   onlyMissing?: boolean
+  presetId?: string | null
 }): Promise<[number, StudioConfig]> {
   if (!isTauri()) {
     const next = [...previewState.config.pacRules]
+    const directSet = new Set(previewState.config.smartRouter?.directDomains ?? [])
+    const bypassSet = new Set(previewState.config.bypassDomains ?? [])
+    const isCustomGroup = Boolean(params.presetId && params.presetId.startsWith('site-custom-'))
     let added = 0
     for (const raw of params.domains) {
       const clean = normalizePreviewTarget(raw)
@@ -445,10 +449,39 @@ export async function batchUpsertPacRules(params: {
       const idx = next.findIndex((r) => r.domain.toLowerCase() === clean)
       if (idx >= 0 && params.onlyMissing) continue
       added += 1
-      if (idx >= 0) next[idx] = { ...next[idx], lineId: params.lineId, enabled: true, note: params.note ?? next[idx].note }
-      else next.push({ id: `pac_${Date.now().toString(36)}_${added}`, domain: clean, lineId: params.lineId, enabled: true, note: params.note ?? '' })
+      if (idx >= 0) {
+        const keepManualOwnership = isCustomGroup && next[idx].presetId == null
+        next[idx] = {
+          ...next[idx],
+          lineId: params.lineId,
+          enabled: true,
+          note: params.note ?? next[idx].note,
+          presetId: keepManualOwnership ? next[idx].presetId : (params.presetId ?? next[idx].presetId),
+        }
+      } else {
+        next.push({
+          id: `pac_${Date.now().toString(36)}_${added}`,
+          domain: clean,
+          lineId: params.lineId,
+          enabled: true,
+          note: params.note ?? '',
+          presetId: params.presetId ?? undefined,
+        })
+      }
+      directSet.delete(clean)
+      bypassSet.delete(clean)
     }
-    previewState = { ...previewState, config: { ...previewState.config, pacRules: next } }
+    previewState = {
+      ...previewState,
+      config: {
+        ...previewState.config,
+        pacRules: next,
+        bypassDomains: Array.from(bypassSet),
+        smartRouter: previewState.config.smartRouter
+          ? { ...previewState.config.smartRouter, directDomains: Array.from(directSet) }
+          : previewState.config.smartRouter,
+      },
+    }
     return [added, previewState.config]
   }
   return invoke<[number, StudioConfig]>('batch_upsert_pac_rules', params)
@@ -746,6 +779,10 @@ export async function previewTelemetryPayload(): Promise<L2TelemetryPayload> {
         guardEnabled: cfg.guardEnabled,
         launchAtLogin: cfg.launchAtLogin,
         webhookAlertsEnabled: cfg.alerts.enabled,
+        smartRouterEnabled: Boolean(cfg.smartRouter?.enabled),
+        extensionPaired: Boolean(previewState.extensionStatus?.everConnected || previewState.extensionStatus?.online),
+        customAiClientCount: (cfg.customAiClients ?? []).length,
+        directDomainCount: (cfg.smartRouter?.directDomains ?? []).length,
       },
       exitCountries: { JP: 1, US: 1 },
       providerMix: { cliproxy: 1, ipdeep: 1 },
@@ -1753,17 +1790,24 @@ export async function upsertPacRule(
 
 export async function batchDeletePacRules(
   domains: string[],
+  sourcePresetId?: string | null,
 ): Promise<[number, StudioConfig]> {
   if (!isTauri()) {
     const targets = new Set(domains.map((d) => d.trim().toLowerCase()))
+    const isCustomGroup = Boolean(sourcePresetId && sourcePresetId.startsWith('site-custom-'))
     const before = previewState.config.pacRules.length
-    const next = previewState.config.pacRules.filter(
-      (r) => !targets.has(r.domain.trim().toLowerCase()),
-    )
+    const next = previewState.config.pacRules.filter((r) => {
+      if (!targets.has(r.domain.trim().toLowerCase())) return true
+      if (isCustomGroup) return r.presetId !== sourcePresetId
+      return false
+    })
     previewState = { ...previewState, config: { ...previewState.config, pacRules: next } }
     return [before - next.length, previewState.config]
   }
-  return invoke<[number, StudioConfig]>('batch_delete_pac_rules', { domains })
+  return invoke<[number, StudioConfig]>('batch_delete_pac_rules', {
+    domains,
+    sourcePresetId: sourcePresetId ?? null,
+  })
 }
 
 export async function deletePacRule(ruleId: string): Promise<StudioConfig> {
@@ -4044,6 +4088,52 @@ export async function removeDirectDomain(domain: string): Promise<SmartRouterSet
     return next
   }
   return invoke<SmartRouterSettings>('remove_direct_domain', { domain })
+}
+
+export async function openBrowserExtensionStore(
+  browserKind: 'edge' | 'firefox' | 'chrome',
+  viaFixedLine = false,
+): Promise<string> {
+  if (!isTauri()) {
+    const url =
+      browserKind === 'edge'
+        ? EDGE_STORE_URL
+        : browserKind === 'firefox'
+          ? FIREFOX_STORE_URL
+          : CHROME_STORE_URL
+    await openExternal(url)
+    return `预览模式：已打开 ${browserKind} 官方商店${viaFixedLine ? '（固定专线）' : ''}`
+  }
+  return invoke<string>('open_browser_extension_store', {
+    browserKind,
+    viaFixedLine,
+  })
+}
+
+export async function removeDirectDomains(domains: string[]): Promise<SmartRouterSettings> {
+  if (!isTauri()) {
+    const removeSet = new Set(domains.map((d) => d.trim().toLowerCase()).filter(Boolean))
+    const cur = previewState.config.smartRouter ?? {
+      enabled: true,
+      listenPort: 18100,
+      fallbackMode: 'upstreamOrDirect',
+      allowWslDockerBridge: false,
+      lanShare: false,
+      bypassDomesticDirect: true,
+      tunBypassDirect: true,
+      directDomains: [],
+    }
+    const next: SmartRouterSettings = {
+      ...cur,
+      directDomains: (cur.directDomains ?? []).filter((d) => !removeSet.has(d.toLowerCase())),
+    }
+    previewState = {
+      ...previewState,
+      config: { ...previewState.config, smartRouter: next },
+    }
+    return next
+  }
+  return invoke<SmartRouterSettings>('remove_direct_domains', { domains })
 }
 
 export async function clearDirectDomains(): Promise<SmartRouterSettings> {

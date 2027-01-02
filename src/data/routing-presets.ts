@@ -534,7 +534,7 @@ export const SITE_ROUTING_PRESETS: SiteRoutingPreset[] = [
     badgeBg: '#F38020',
     badgeFg: '#FFFFFF',
     shortCode: 'CF',
-    domains: ['cloudflare.com', 'workers.dev', 'pages.dev'],
+    domains: ['dash.cloudflare.com', 'developers.cloudflare.com', 'api.cloudflare.com', 'community.cloudflare.com'],
   },
   {
     id: 'site-vercel',
@@ -546,7 +546,7 @@ export const SITE_ROUTING_PRESETS: SiteRoutingPreset[] = [
     badgeBg: '#0F172A',
     badgeFg: '#FFFFFF',
     shortCode: 'VC',
-    domains: ['vercel.com', 'vercel.app', 'vercel.sh'],
+    domains: ['vercel.com', 'vercel.sh'],
   },
   {
     id: 'site-google-workspace',
@@ -1262,7 +1262,7 @@ export const SITE_ROUTING_PRESETS: SiteRoutingPreset[] = [
     badgeFg: '#111827',
     shortCode: 'AW',
     keywords: ['aws', 'amazon cloud', 'ec2', 's3'],
-    domains: ['aws.amazon.com', 'console.aws.amazon.com', 'signin.aws.amazon.com', 'amazonaws.com'],
+    domains: ['aws.amazon.com', 'console.aws.amazon.com', 'signin.aws.amazon.com', 'awsstatic.com'],
   },
   {
     id: 'site-gcp',
@@ -1302,7 +1302,7 @@ export const SITE_ROUTING_PRESETS: SiteRoutingPreset[] = [
     shortCode: 'SP',
     featured: true,
     keywords: ['supabase', 'postgres', 'baas'],
-    domains: ['supabase.com', 'supabase.co'],
+    domains: ['supabase.com'],
   },
   {
     id: 'site-netlify',
@@ -1315,7 +1315,7 @@ export const SITE_ROUTING_PRESETS: SiteRoutingPreset[] = [
     badgeFg: '#FFFFFF',
     shortCode: 'NL',
     keywords: ['netlify', 'deploy', 'hosting'],
-    domains: ['netlify.com', 'netlify.app'],
+    domains: ['netlify.com'],
   },
   {
     id: 'site-railway-render',
@@ -1328,7 +1328,7 @@ export const SITE_ROUTING_PRESETS: SiteRoutingPreset[] = [
     badgeFg: '#FFFFFF',
     shortCode: 'RW',
     keywords: ['railway', 'render', 'fly.io', 'paas'],
-    domains: ['railway.app', 'railway.com', 'render.com', 'onrender.com', 'fly.io', 'fly.dev'],
+    domains: ['railway.com', 'render.com', 'fly.io'],
   },
   {
     id: 'site-digitalocean',
@@ -1745,6 +1745,45 @@ export interface SitePresetRouteStatus {
   matchedCount: number
 }
 
+/** Normalizes a user-supplied PAC target matching Rust `normalize_rule_pattern`. */
+export function normalizePacRuleTarget(raw: string): string {
+  let s = String(raw || '').trim()
+  if (!s) return ''
+  s = s.replace(/^https?:\/\//i, '').trim()
+  if (!s) return ''
+  const cidrMatch = /^\[?(\d{1,3}(?:\.\d{1,3}){3})\]?\/(\d{1,2})$/.exec(s)
+  if (cidrMatch) {
+    const octets = cidrMatch[1].split('.').map(Number)
+    const prefix = Number(cidrMatch[2])
+    if (octets.every((o) => Number.isInteger(o) && o >= 0 && o <= 255) && prefix >= 0 && prefix <= 32) {
+      // Mask host bits to match Rust `normalize_rule_pattern` and extension `pac-builder.js`.
+      const ipUint = (((octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]) >>> 0)
+      const mask = prefix === 0 ? 0 : ((~0 << (32 - prefix)) >>> 0)
+      const net = (ipUint & mask) >>> 0
+      return `${(net >>> 24) & 255}.${(net >>> 16) & 255}.${(net >>> 8) & 255}.${net & 255}/${prefix}`
+    }
+    return ''
+  }
+  const slashIdx = s.search(/[/?#]/)
+  if (slashIdx >= 0) s = s.slice(0, slashIdx)
+  const atIdx = s.lastIndexOf('@')
+  if (atIdx >= 0) s = s.slice(atIdx + 1)
+  s = s.trim()
+  if (!s) return ''
+  if (s.startsWith('[')) {
+    const end = s.indexOf(']')
+    if (end > 0) return s.slice(1, end).toLowerCase()
+  }
+  const colonIdx = s.indexOf(':')
+  if (colonIdx > 0 && s.indexOf(':', colonIdx + 1) < 0) {
+    s = s.slice(0, colonIdx)
+  }
+  return s
+    .replace(/^\*\./, '')
+    .replace(/^\.+|\.+$/g, '')
+    .toLowerCase()
+}
+
 /** Evaluates whether ALL companion domains of a preset are bound to `targetLineId` (avoiding split-domain false positives). */
 export function evaluateSitePresetStatus(
   preset: SiteRoutingPreset,
@@ -1752,7 +1791,10 @@ export function evaluateSitePresetStatus(
   targetLineId?: string | null,
 ): SitePresetRouteStatus {
   const matched = preset.domains
-    .map((d) => pacByDomain.get(d.toLowerCase()))
+    .map((d) => {
+      const key = normalizePacRuleTarget(d) || d.toLowerCase()
+      return pacByDomain.get(key) || pacByDomain.get(d.toLowerCase())
+    })
     .filter((r): r is { lineId: string } => Boolean(r))
 
   if (matched.length === 0) {
@@ -1854,7 +1896,7 @@ export function mergeSiteRoutingPresets(
       const cleanedDomains = Array.from(
         new Set(
           (Array.isArray(patch.domains) ? patch.domains : [])
-            .map((d) => String(d).trim().toLowerCase())
+            .map((d) => normalizePacRuleTarget(String(d)))
             .filter(Boolean),
         ),
       )

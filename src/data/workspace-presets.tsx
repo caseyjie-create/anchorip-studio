@@ -735,6 +735,12 @@ export function BrandIcon({
             <path d="M16.5 9.2A5.5 5.5 0 1 0 16.5 14.8" stroke={fg} strokeWidth="2.6" strokeLinecap="round" />
           </svg>
         )
+      case 'wise':
+        return (
+          <svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+            <path d="M6 6.5h12L14 12l3 5.5H6.5l5-5.5L8 9.2" stroke={fg} strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        )
       default:
         // AnchorIP signature anchor mark
         return (

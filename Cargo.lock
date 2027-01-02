@@ -111,6 +111,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "chrono",
+ "libc",
  "parking_lot",
  "serde",
  "tokio",

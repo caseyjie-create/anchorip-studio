@@ -45,6 +45,7 @@ import { maskIpDisplay } from '../data/geo-places'
 import { buildShellProxySnippet, isMacDesktop } from '../utils/platform'
 import { RemotePanelCard } from './RemotePanelCard'
 import { SyncDirCard, type SyncUpdateReason } from './SyncDirCard'
+import { ExtensionStoreInstallBar, type ExtensionStoreBrowser } from './ExtensionStoreInstallBar'
 
 type SettingsSectionId =
   | 'upstream'
@@ -123,6 +124,7 @@ export function SettingsView({
   focusSection = null,
   onConsumeFocusSection,
   onStartBrowserPairing,
+  onInstallFromStore,
   onCheckUpdate,
   onOpenUpdateModal,
   onSaveSettings,
@@ -144,6 +146,7 @@ export function SettingsView({
   focusSection?: string | null
   onConsumeFocusSection?: () => void
   onStartBrowserPairing?: () => void
+  onInstallFromStore?: (kind: ExtensionStoreBrowser, viaFixedLine?: boolean) => void
   onCheckUpdate?: () => void
   onOpenUpdateModal?: () => void
   onSaveSettings: (patch: {
@@ -841,7 +844,7 @@ export function SettingsView({
               </div>
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                {onStartBrowserPairing && (
+                {onStartBrowserPairing && state.extensionStatus?.online && (
                   <button
                     type="button"
                     className="btn btn-emerald btn-sm"
@@ -849,7 +852,7 @@ export function SettingsView({
                     onClick={onStartBrowserPairing}
                   >
                     <Zap size={12} />
-                    {bi('一键免码配对浏览器', '1-Click Pair Browser')}
+                    {bi('重新配对浏览器', 'Re-pair Browser')}
                   </button>
                 )}
                 <button
@@ -870,32 +873,54 @@ export function SettingsView({
                 </span>
               </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-ghost"
-                  onClick={() => void openExternal(CHROME_STORE_URL)}
-                >
-                  <ExternalLink size={11} />
-                  {bi('Chrome 官方商店', 'Chrome Web Store')}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-ghost"
-                  onClick={() => void openExternal(EDGE_STORE_URL)}
-                >
-                  <ExternalLink size={11} />
-                  {bi('Edge 官方商店', 'Edge Add-ons')}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-ghost"
-                  onClick={() => void openExternal(FIREFOX_STORE_URL)}
-                >
-                  <ExternalLink size={11} />
-                  {bi('Firefox 官方商店 (AMO)', 'Firefox AMO')}
-                </button>
-              </div>
+              {onInstallFromStore && !state.extensionStatus?.online ? (
+                <ExtensionStoreInstallBar
+                  state={state}
+                  bi={bi}
+                  busy={busy}
+                  onInstallFromStore={onInstallFromStore}
+                  onStartBrowserPairing={onStartBrowserPairing}
+                />
+              ) : (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() =>
+                      onInstallFromStore
+                        ? onInstallFromStore('chrome', false)
+                        : void openExternal(CHROME_STORE_URL)
+                    }
+                  >
+                    <ExternalLink size={11} />
+                    {bi('Chrome 官方商店', 'Chrome Web Store')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() =>
+                      onInstallFromStore
+                        ? onInstallFromStore('edge', false)
+                        : void openExternal(EDGE_STORE_URL)
+                    }
+                  >
+                    <ExternalLink size={11} />
+                    {bi('Edge 官方商店', 'Edge Add-ons')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() =>
+                      onInstallFromStore
+                        ? onInstallFromStore('firefox', false)
+                        : void openExternal(FIREFOX_STORE_URL)
+                    }
+                  >
+                    <ExternalLink size={11} />
+                    {bi('Firefox 官方商店 (AMO)', 'Firefox AMO')}
+                  </button>
+                </div>
+              )}
               {state.extensionStatus?.connectedBrowsers && state.extensionStatus.connectedBrowsers.length > 0 && (
                 <div className="muted mono" style={{ fontSize: 11 }}>
                   {bi('已连接客户端：', 'Connected clients: ')}

@@ -58,6 +58,29 @@ const DEFAULT_HEAVY_BYPASS = [
   'swcdn.apple.com',
 ]
 
+function ruleSpecificityScore(raw) {
+  const pb = typeof globalThis !== 'undefined' ? globalThis.AnchorPacBuilder : null
+  const r = pb?.normalizeRuleTarget
+    ? pb.normalizeRuleTarget(raw)
+    : String(raw || '').trim().replace(/^\*\./, '').replace(/^\.+|\.+$/g, '').toLowerCase()
+  if (!r) return 0
+  if (parseIpv4Uint(r) !== null) return 30000
+  if (r.includes('/')) {
+    const prefix = Number(r.split('/')[1] || 0)
+    return 20000 + prefix * 100 + r.length
+  }
+  return 10000 + r.split('.').length * 100 + r.length
+}
+
+function isPhysicalDirectHost(hostname, status) {
+  const pool = Array.isArray(status?.directDomains)
+    ? status.directDomains
+    : Array.isArray(status?.smartRouter?.directDomains)
+      ? status.smartRouter.directDomains
+      : []
+  return pool.some((d) => domainMatches(hostname, d))
+}
+
 function isBypassedHost(hostname, status) {
   const pool = [
     ...(status?.bypassHeavyDomains !== false ? DEFAULT_HEAVY_BYPASS : []),
@@ -69,16 +92,23 @@ function isBypassedHost(hostname, status) {
 function findActiveTempRoute(hostname, status) {
   if (!hostname || !Array.isArray(status?.tempRoutes)) return null
   const now = Date.now()
-  return (
-    status.tempRoutes.find((r) => {
-      if (!r?.pattern || !r?.lineId) return false
-      if (r.expiresAt != null) {
-        const exp = Date.parse(r.expiresAt)
-        if (!(exp > now)) return false
+  let best = null
+  let bestScore = -1
+  for (const r of status.tempRoutes) {
+    if (!r?.pattern || !r?.lineId) continue
+    if (r.expiresAt != null) {
+      const exp = Date.parse(r.expiresAt)
+      if (!(exp > now)) continue
+    }
+    if (domainMatches(hostname, r.pattern)) {
+      const score = ruleSpecificityScore(r.pattern)
+      if (score > bestScore) {
+        best = r
+        bestScore = score
       }
-      return domainMatches(hostname, r.pattern)
-    }) || null
-  )
+    }
+  }
+  return best
 }
 
 async function checkProxySovereignty() {
@@ -146,10 +176,52 @@ function probeAgeSeconds(probe) {
 function matchedRoute(hostname, status) {
   const temp = findActiveTempRoute(hostname, status)
   if (temp) return temp
-  if (isBypassedHost(hostname, status)) return null
-  return Array.isArray(status?.pacRules)
-    ? status.pacRules.find((r) => r.enabled && domainMatches(hostname, r.domain))
-    : null
+  const pb = typeof globalThis !== 'undefined' ? globalThis.AnchorPacBuilder : null
+  const norm = (raw) =>
+    pb?.normalizeRuleTarget
+      ? pb.normalizeRuleTarget(raw)
+      : String(raw || '').trim().replace(/^\*\./, '').replace(/^\.+|\.+$/g, '').toLowerCase()
+
+  const candidates = []
+  const directPool = Array.isArray(status?.directDomains)
+    ? status.directDomains
+    : Array.isArray(status?.smartRouter?.directDomains)
+      ? status.smartRouter.directDomains
+      : []
+  directPool.forEach((d, idx) => {
+    const pat = norm(d)
+    if (pat && domainMatches(hostname, pat)) {
+      candidates.push({ kind: 'direct', pat, score: ruleSpecificityScore(pat), prio: 2, idx, rule: null })
+    }
+  })
+  const bypassPool = [
+    ...(status?.bypassHeavyDomains !== false ? DEFAULT_HEAVY_BYPASS : []),
+    ...(Array.isArray(status?.bypassDomains) ? status.bypassDomains : []),
+  ]
+  bypassPool.forEach((d, idx) => {
+    const pat = norm(d)
+    if (pat && domainMatches(hostname, pat)) {
+      candidates.push({ kind: 'bypass', pat, score: ruleSpecificityScore(pat), prio: 1, idx, rule: null })
+    }
+  })
+  if (Array.isArray(status?.pacRules)) {
+    status.pacRules.forEach((r, idx) => {
+      if (!r?.enabled) return
+      const pat = norm(r.domain)
+      if (pat && domainMatches(hostname, pat)) {
+        candidates.push({ kind: 'line', pat, score: ruleSpecificityScore(pat), prio: 0, idx, rule: r })
+      }
+    })
+  }
+  if (candidates.length === 0) return null
+  candidates.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score
+    if (b.prio !== a.prio) return b.prio - a.prio
+    const cmp = a.pat.localeCompare(b.pat)
+    if (cmp !== 0) return cmp
+    return a.idx - b.idx
+  })
+  return candidates[0].kind === 'line' ? candidates[0].rule : null
 }
 
 function computeTabBadge(
@@ -307,8 +379,20 @@ async function completePairedSetup(port, token) {
     offlineFailClosed: true,
   })
   await setWebrtcLockdown(true)
-  await syncWithStudio()
-  return { ok: true }
+  const synced = await syncWithStudio()
+  if (!synced) {
+    return {
+      ok: false,
+      stage: 'sync_failed',
+      error: 'Initial status sync failed; protection rules are not active yet.',
+    }
+  }
+  const stored = await chrome.storage.local.get(['proxySovereignty'])
+  const hijacked = Boolean(stored?.proxySovereignty?.hijackedByOther)
+  return {
+    ok: true,
+    mode: hijacked ? 'chrome_hijacked' : 'chromium_pac',
+  }
 }
 
 async function syncWithStudio() {

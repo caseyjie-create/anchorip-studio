@@ -383,8 +383,18 @@ pub fn resolve_app_executable_path(raw: &str) -> Result<PathBuf> {
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
     if path.is_dir() && looks_like_app {
+        // Parse `Contents/Info.plist` `CFBundleExecutable` first so JetBrains IDEs pick `idea`/`pycharm`
+        // rather than alphabetically-first helper binaries like `fsnotifier` or `printenv`.
         let macos_dir = path.join("Contents").join("MacOS");
         if macos_dir.is_dir() {
+            if let Ok(plist) = fs::read_to_string(path.join("Contents").join("Info.plist"))
+                && let Some(exe_name) = extract_plist_bundle_executable(&plist)
+            {
+                let p = macos_dir.join(exe_name);
+                if p.is_file() {
+                    return Ok(p);
+                }
+            }
             let stem = path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -419,6 +429,19 @@ pub fn resolve_app_executable_path(raw: &str) -> Result<PathBuf> {
         bail!("在应用包内未找到可执行文件: {}", path.display());
     }
     Ok(path)
+}
+
+fn extract_plist_bundle_executable(plist_xml: &str) -> Option<String> {
+    let key_idx = plist_xml.find("<key>CFBundleExecutable</key>")?;
+    let after_key = &plist_xml[key_idx + "<key>CFBundleExecutable</key>".len()..];
+    let s_start = after_key.find("<string>")? + "<string>".len();
+    let s_end = after_key[s_start..].find("</string>")?;
+    let val = after_key[s_start..s_start + s_end].trim();
+    if val.is_empty() || val.contains('/') || val.contains('\\') || val.contains("..") {
+        None
+    } else {
+        Some(val.to_owned())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -589,11 +612,7 @@ pub const BUILTIN_AI_CLIENT_SPECS: &[BuiltinAiClientSpec] = &[
         app_id: "codex-desktop",
         name: "OpenAI Codex / ChatGPT Desktop",
         category: AiClientCategory::DesktopApp,
-        launch_strategy: if cfg!(target_os = "macos") {
-            AiLaunchStrategy::NativeEnvOnly
-        } else {
-            AiLaunchStrategy::ElectronChromium
-        },
+        launch_strategy: AiLaunchStrategy::ElectronChromium,
         match_stems: &["codex", "chatgpt"],
         associated_domains: &["chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com", "oaistatsig.com", "sora.com", "chat.com"],
         default_extra_args: &[],
@@ -615,7 +634,7 @@ pub const BUILTIN_AI_CLIENT_SPECS: &[BuiltinAiClientSpec] = &[
         app_id: "opencode-desktop",
         name: "OpenCode Desktop",
         category: AiClientCategory::DesktopApp,
-        launch_strategy: AiLaunchStrategy::NativeEnvOnly,
+        launch_strategy: AiLaunchStrategy::TauriWebview,
         match_stems: &["opencode"],
         associated_domains: &["opencode.ai", "anthropic.com", "openai.com", "openrouter.ai"],
         default_extra_args: &[],
@@ -648,7 +667,7 @@ pub const BUILTIN_AI_CLIENT_SPECS: &[BuiltinAiClientSpec] = &[
         app_id: "chatwise",
         name: "ChatWise",
         category: AiClientCategory::DesktopApp,
-        launch_strategy: AiLaunchStrategy::NativeEnvOnly,
+        launch_strategy: AiLaunchStrategy::TauriWebview,
         match_stems: &["chatwise"],
         associated_domains: &["openai.com", "anthropic.com", "openrouter.ai", "chatwise.app"],
         default_extra_args: &[],
@@ -794,7 +813,118 @@ pub fn find_builtin_ai_spec(app_id: &str) -> Option<&'static BuiltinAiClientSpec
     BUILTIN_AI_CLIENT_SPECS.iter().find(|s| s.app_id == app_id)
 }
 
+const ALLOWED_CUSTOM_JSON_KEYS: &[&str] = &[
+    "http.proxy",
+    "https.proxy",
+    "proxy",
+    "proxyUrl",
+    "proxy_url",
+    "http_proxy",
+    "https_proxy",
+];
+
+fn path_has_parent_dir(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+fn is_forbidden_ide_settings_path(path: &Path) -> bool {
+    let lower = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    const FORBIDDEN_SEGMENTS: &[&str] = &[
+        "/anchoripstudio/",
+        "/anchoripstudio",
+        "/.ssh/",
+        "/.gnupg/",
+        "/.aws/",
+        "/.kube/",
+    ];
+    FORBIDDEN_SEGMENTS.iter().any(|seg| lower.contains(seg))
+}
+
+fn allowed_user_config_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for var in ["APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOME", "XDG_CONFIG_HOME"] {
+        if let Ok(val) = std::env::var(var)
+            && !val.trim().is_empty()
+        {
+            roots.push(PathBuf::from(val));
+        }
+    }
+    roots
+}
+
+/// Validates `IdeProxyConfigKind` against path traversal, arbitrary file overwrite,
+/// and non-proxy JSON key deletion (e.g. tampering with `AnchorIPStudio/config.json`).
+pub fn validate_ide_proxy_kind(kind: &IdeProxyConfigKind) -> Result<()> {
+    match kind {
+        IdeProxyConfigKind::None | IdeProxyConfigKind::ZedSettingsJson => Ok(()),
+        IdeProxyConfigKind::VscodeSettingsJson { folder } => {
+            let clean = folder.trim();
+            if clean.is_empty()
+                || clean.len() > 64
+                || clean == "."
+                || clean.eq_ignore_ascii_case("AnchorIPStudio")
+                || clean.contains('/')
+                || clean.contains('\\')
+                || clean.contains(':')
+                || clean.contains("..")
+            {
+                bail!("IDE 配置目录名不合法（禁止包含路径分隔符或 ..）");
+            }
+            Ok(())
+        }
+        IdeProxyConfigKind::CustomJsonKey {
+            settings_path,
+            json_key,
+        } => {
+            let k = json_key.trim();
+            if !ALLOWED_CUSTOM_JSON_KEYS.contains(&k) {
+                bail!(
+                    "不支持写入 JSON 键名「{k}」（仅允许 http.proxy / https.proxy / proxy / proxyUrl / proxy_url / http_proxy / https_proxy）"
+                );
+            }
+            let p_str = settings_path.trim();
+            if p_str.is_empty() {
+                bail!("IDE 配置文件路径不能为空");
+            }
+            let p = Path::new(p_str);
+            let ext_ok = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("json") || e.eq_ignore_ascii_case("jsonc"));
+            if !ext_ok {
+                bail!("仅允许读写 .json 或 .jsonc 配置文件");
+            }
+            if path_has_parent_dir(p) || is_forbidden_ide_settings_path(p) {
+                bail!("出于安全限制，禁止读写该路径下的配置文件");
+            }
+            let abs = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                bail!("自定义 JSON 配置文件必须使用绝对路径");
+            };
+            let roots = allowed_user_config_roots();
+            let norm_abs = abs.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+            let under_allowed = roots.iter().any(|r| {
+                let nr = r
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .trim_end_matches('/')
+                    .to_ascii_lowercase();
+                !nr.is_empty() && norm_abs.starts_with(&format!("{nr}/"))
+            });
+            if !roots.is_empty() && !under_allowed {
+                bail!("出于安全限制，仅允许读写当前用户目录或应用配置目录下的 JSON 设置文件");
+            }
+            Ok(())
+        }
+    }
+}
+
 fn ide_settings_json_path_for_kind(kind: &IdeProxyConfigKind) -> Option<(PathBuf, String)> {
+    if validate_ide_proxy_kind(kind).is_err() {
+        return None;
+    }
     match kind {
         IdeProxyConfigKind::None => None,
         IdeProxyConfigKind::VscodeSettingsJson { folder } => {
@@ -803,20 +933,20 @@ fn ide_settings_json_path_for_kind(kind: &IdeProxyConfigKind) -> Option<(PathBuf
             }
             #[cfg(windows)]
             let base = PathBuf::from(std::env::var("APPDATA").ok()?)
-                .join(folder)
+                .join(folder.trim())
                 .join("User")
                 .join("settings.json");
             #[cfg(target_os = "macos")]
             let base = PathBuf::from(std::env::var("HOME").ok()?)
                 .join("Library")
                 .join("Application Support")
-                .join(folder)
+                .join(folder.trim())
                 .join("User")
                 .join("settings.json");
             #[cfg(all(not(windows), not(target_os = "macos")))]
             let base = PathBuf::from(std::env::var("HOME").ok()?)
                 .join(".config")
-                .join(folder)
+                .join(folder.trim())
                 .join("User")
                 .join("settings.json");
             Some((base, "http.proxy".to_owned()))
@@ -852,9 +982,325 @@ fn ide_settings_json_path(app_id: &str) -> Option<(PathBuf, String)> {
     ide_settings_json_path_for_kind(&spec.ide_proxy_kind.to_model())
 }
 
+/// String-aware JSONC comment (`//`, `/* */`) & trailing-comma stripper for reading Zed/VS Code settings.
+fn strip_jsonc_comments_and_trailing_commas(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut no_comments = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            no_comments.push(b);
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            no_comments.push(b);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    no_comments.push(b'\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        no_comments.push(b);
+        i += 1;
+    }
+
+    // Strip trailing commas before `}` or `]` outside strings.
+    let mut out = Vec::with_capacity(no_comments.len());
+    let mut j = 0;
+    let mut s_str = false;
+    let mut s_esc = false;
+    while j < no_comments.len() {
+        let b = no_comments[j];
+        if s_str {
+            out.push(b);
+            if s_esc {
+                s_esc = false;
+            } else if b == b'\\' {
+                s_esc = true;
+            } else if b == b'"' {
+                s_str = false;
+            }
+            j += 1;
+            continue;
+        }
+        if b == b'"' {
+            s_str = true;
+            out.push(b);
+            j += 1;
+            continue;
+        }
+        if b == b',' {
+            let mut k = j + 1;
+            while k < no_comments.len() && no_comments[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < no_comments.len() && (no_comments[k] == b'}' || no_comments[k] == b']') {
+                j += 1;
+                continue;
+            }
+        }
+        out.push(b);
+        j += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn has_jsonc_comments(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*') {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Comment-preserving surgical updater for a top-level string key inside a JSONC object.
+fn upsert_or_remove_jsonc_top_level_string(
+    raw: &str,
+    json_key: &str,
+    proxy_url: Option<&str>,
+) -> Result<String> {
+    let cleaned = strip_jsonc_comments_and_trailing_commas(raw);
+    let parsed_map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&cleaned)
+        .map_err(|_| {
+            anyhow::anyhow!("配置文件不是合法的 JSON/JSONC 对象，已取消自动写入以防损坏原文件")
+        })?;
+
+    let bytes = raw.as_bytes();
+    let mut open_brace: Option<usize> = None;
+    let mut close_brace: Option<usize> = None;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut i = 0usize;
+    let mut key_value_span: Option<(usize, usize)> = None;
+    let mut key_val_only_span: Option<(usize, usize)> = None;
+
+    let read_json_string = |mut idx: usize| -> Option<(String, usize)> {
+        if bytes.get(idx) != Some(&b'"') {
+            return None;
+        }
+        idx += 1;
+        let start = idx;
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if b == b'\\' {
+                idx += 2;
+                continue;
+            }
+            if b == b'"' {
+                let s = std::str::from_utf8(&bytes[start..idx]).ok()?.to_owned();
+                return Some((s, idx + 1));
+            }
+            idx += 1;
+        }
+        None
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'{' {
+            if depth == 0 && open_brace.is_none() {
+                open_brace = Some(i);
+            }
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                close_brace = Some(i);
+                break;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' && depth == 1 && let Some((k, after_key)) = read_json_string(i) {
+            let mut cursor = after_key;
+            while cursor < bytes.len() {
+                if bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                } else if bytes[cursor] == b'/'
+                    && cursor + 1 < bytes.len()
+                    && bytes[cursor + 1] == b'/'
+                {
+                    cursor += 2;
+                    while cursor < bytes.len() && bytes[cursor] != b'\n' {
+                        cursor += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if bytes.get(cursor) == Some(&b':') && k == json_key {
+                cursor += 1;
+                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+                let val_start = cursor;
+                let mut val_end = cursor;
+                if bytes.get(cursor) == Some(&b'"')
+                    && let Some((_, end_s)) = read_json_string(cursor)
+                {
+                    val_end = end_s;
+                } else {
+                    while val_end < bytes.len()
+                        && !matches!(bytes[val_end], b',' | b'}' | b'\r' | b'\n')
+                    {
+                        val_end += 1;
+                    }
+                }
+                key_val_only_span = Some((val_start, val_end));
+                let mut full_end = val_end;
+                while full_end < bytes.len() && bytes[full_end].is_ascii_whitespace() {
+                    full_end += 1;
+                }
+                if bytes.get(full_end) == Some(&b',') {
+                    full_end += 1;
+                }
+                // Trim preceding indentation on same line if removing entire entry.
+                let mut full_start = i;
+                while full_start > 0 && matches!(bytes[full_start - 1], b' ' | b'\t') {
+                    full_start -= 1;
+                }
+                if full_end < bytes.len() && bytes[full_end] == b'\r' {
+                    full_end += 1;
+                }
+                if full_end < bytes.len() && bytes[full_end] == b'\n' {
+                    full_end += 1;
+                }
+                key_value_span = Some((full_start, full_end));
+                i = val_end;
+                continue;
+            }
+            i = after_key;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+        }
+        i += 1;
+    }
+
+    let (Some(ob), Some(cb)) = (open_brace, close_brace) else {
+        bail!("未找到 JSONC 根对象边界，已取消自动写入");
+    };
+
+    let updated = match proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(url) => {
+            let encoded_val = serde_json::to_string(url)?;
+            if let Some((vs, ve)) = key_val_only_span {
+                format!("{}{}{}", &raw[..vs], encoded_val, &raw[ve..])
+            } else {
+                let encoded_key = serde_json::to_string(json_key)?;
+                let sep = if parsed_map.is_empty() { "" } else { "," };
+                let insertion = format!("\n  {encoded_key}: {encoded_val}{sep}");
+                format!("{}{}{}", &raw[..ob + 1], insertion, &raw[ob + 1..cb + 1])
+                    + &raw[cb + 1..]
+            }
+        }
+        None => {
+            if let Some((fs, fe)) = key_value_span {
+                format!("{}{}", &raw[..fs], &raw[fe..])
+            } else {
+                raw.to_owned()
+            }
+        }
+    };
+
+    // Sanity-verify the edited JSONC still parses cleanly before returning!
+    let verify_clean = strip_jsonc_comments_and_trailing_commas(&updated);
+    let _: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&verify_clean)
+        .map_err(|_| anyhow::anyhow!("JSONC 代理键编辑后语法校验未通过，已放弃写入以保护原文件"))?;
+    Ok(updated)
+}
+
 fn read_ide_proxy_key(settings_path: &Path, json_key: &str) -> Option<String> {
     let raw = fs::read_to_string(settings_path).ok()?;
-    let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&raw).ok()?;
+    let map: serde_json::Map<String, serde_json::Value> =
+        match serde_json::from_str(&raw) {
+            Ok(m) => m,
+            Err(_) => {
+                let stripped = strip_jsonc_comments_and_trailing_commas(&raw);
+                serde_json::from_str(&stripped).ok()?
+            }
+        };
     map.get(json_key)
         .and_then(|v| v.as_str())
         .map(str::trim)
@@ -863,51 +1309,63 @@ fn read_ide_proxy_key(settings_path: &Path, json_key: &str) -> Option<String> {
 }
 
 /// Safely updates or clears a proxy key (`"http.proxy"` for VS Code forks, `"proxy"` for Zed)
-/// inside a JSON settings file.
-/// SAFETY INVARIANT: Never overwrites unparseable JSON/JSONC files with comments; fails cleanly instead.
+/// inside a JSON or commented JSONC settings file while preserving comments.
 pub fn update_ide_json_proxy_key(
     settings_path: &Path,
     json_key: &str,
     proxy_url: Option<&str>,
 ) -> Result<()> {
-    let mut map: serde_json::Map<String, serde_json::Value> = if settings_path.exists() {
-        let raw = fs::read_to_string(settings_path)
-            .with_context(|| format!("读取 IDE 配置失败: {}", settings_path.display()))?;
-        if raw.trim().is_empty() {
-            serde_json::Map::new()
-        } else {
-            serde_json::from_str(&raw).map_err(|_| {
-                anyhow::anyhow!(
-                    "检测到 {} 含注释或非标准 JSONC 格式，为避免损坏原配置已取消自动写入；请改用「用固定 IP 一键启动」",
-                    settings_path.display()
-                )
-            })?
-        }
+    let write_target = if settings_path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+        fs::canonicalize(settings_path).unwrap_or_else(|_| settings_path.to_path_buf())
     } else {
-        serde_json::Map::new()
+        settings_path.to_path_buf()
     };
 
-    match proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(url) => {
-            map.insert(
-                json_key.to_owned(),
-                serde_json::Value::String(url.to_owned()),
-            );
+    let rendered = if write_target.exists() {
+        let raw = fs::read_to_string(&write_target)
+            .with_context(|| format!("读取 IDE 配置失败: {}", write_target.display()))?;
+        if raw.trim().is_empty() {
+            let mut map = serde_json::Map::new();
+            if let Some(url) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+                map.insert(json_key.to_owned(), serde_json::Value::String(url.to_owned()));
+            }
+            serde_json::to_string_pretty(&serde_json::Value::Object(map))? + "\n"
+        } else if has_jsonc_comments(&raw) {
+            upsert_or_remove_jsonc_top_level_string(&raw, json_key, proxy_url)?
+        } else {
+            let mut map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&raw)
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "检测到 {} 非标准 JSON 格式，为避免损坏原配置已取消自动写入；请改用「用固定 IP 一键启动」",
+                        write_target.display()
+                    )
+                })?;
+            match proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(url) => {
+                    map.insert(json_key.to_owned(), serde_json::Value::String(url.to_owned()));
+                }
+                None => {
+                    map.remove(json_key);
+                }
+            }
+            serde_json::to_string_pretty(&serde_json::Value::Object(map))? + "\n"
         }
-        None => {
-            map.remove(json_key);
+    } else {
+        let mut map = serde_json::Map::new();
+        if let Some(url) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+            map.insert(json_key.to_owned(), serde_json::Value::String(url.to_owned()));
         }
-    }
+        serde_json::to_string_pretty(&serde_json::Value::Object(map))? + "\n"
+    };
 
-    if let Some(parent) = settings_path.parent() {
+    if let Some(parent) = write_target.parent() {
         fs::create_dir_all(parent)?;
     }
-    let rendered = serde_json::to_string_pretty(&serde_json::Value::Object(map))? + "\n";
-    let tmp = settings_path.with_extension("json.anchorip.tmp");
+    let tmp = write_target.with_extension("json.anchorip.tmp");
     fs::write(&tmp, rendered)
         .with_context(|| format!("写入临时配置失败: {}", tmp.display()))?;
-    fs::rename(&tmp, settings_path)
-        .with_context(|| format!("原子更新配置失败: {}", settings_path.display()))?;
+    fs::rename(&tmp, &write_target)
+        .with_context(|| format!("原子更新配置失败: {}", write_target.display()))?;
     Ok(())
 }
 
@@ -976,8 +1434,18 @@ fn find_cli_on_path(cmd_name: &str) -> Option<(PathBuf, String)> {
             dirs.push(Path::new(&home).join(".local").join("bin"));
             dirs.push(Path::new(&home).join(".cargo").join("bin"));
         }
+        let has_known_ext = [".exe", ".cmd", ".bat", ".ps1"]
+            .iter()
+            .any(|ext| cmd_name.to_ascii_lowercase().ends_with(ext));
         let exts = [".exe", ".cmd", ".bat"];
         for d in dirs {
+            if has_known_ext {
+                let p = d.join(cmd_name);
+                if p.is_file() {
+                    let display = p.display().to_string();
+                    return Some((p, display));
+                }
+            }
             for ext in exts {
                 let p = d.join(format!("{cmd_name}{ext}"));
                 if p.is_file() {
@@ -1117,6 +1585,14 @@ fn find_ai_app_executable(app_id: &str) -> Option<(PathBuf, String)> {
                         }
                     }
                 }
+                // JetBrains Toolbox 2.x installs directly under %LOCALAPPDATA%\Programs\<IDE>\bin
+                let prog_dir = Path::new(&local).join("Programs");
+                for folder in ["IntelliJ IDEA", "PyCharm", "WebStorm", "GoLand", "RustRover", "CLion"] {
+                    let bin = prog_dir.join(folder).join("bin");
+                    for exe in ["idea64.exe", "pycharm64.exe", "webstorm64.exe", "goland64.exe", "rustrover64.exe", "clion64.exe"] {
+                        list.push(bin.join(exe));
+                    }
+                }
                 list
             }
             _ => Vec::new(),
@@ -1189,8 +1665,13 @@ pub fn inspect_executable_path(raw_path: &str) -> Result<InspectedExecutableInfo
     if trimmed.is_empty() {
         bail!("路径不能为空 / Executable path cannot be empty");
     }
-    let resolved = resolve_app_executable_path(trimmed)?;
-    let exists = resolved.is_file() || Path::new(trimmed).exists();
+    let has_sep = trimmed.contains('/') || trimmed.contains('\\');
+    let mut resolved = resolve_app_executable_path(trimmed)?;
+    let mut exists = resolved.is_file();
+    if !exists && !has_sep && let Some((cli_exe, _)) = find_cli_on_path(trimmed) {
+        resolved = cli_exe;
+        exists = true;
+    }
     let input_p = Path::new(trimmed);
     let display_name = input_p
         .file_stem()
@@ -1219,14 +1700,21 @@ pub fn inspect_executable_path(raw_path: &str) -> Result<InspectedExecutableInfo
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let detected_strategy = if matches!(ext_low.as_str(), "cmd" | "bat" | "sh") {
+    let detected_strategy = if matches!(ext_low.as_str(), "cmd" | "bat" | "sh")
+        || (!has_sep && exists && resolved.parent().is_some())
+    {
         AiLaunchStrategy::TerminalCli
     } else if let Some(parent) = resolved.parent() {
         let is_mac_electron = input_p
             .join("Contents")
             .join("Frameworks")
             .join("Electron Framework.framework")
-            .is_dir();
+            .is_dir()
+            || parent
+                .join("..")
+                .join("Frameworks")
+                .join("Electron Framework.framework")
+                .is_dir();
         let is_win_electron = parent.join("chrome_100_percent.pak").is_file()
             || parent.join("resources").join("app.asar").is_file()
             || parent.join("resources").join("electron.asar").is_file();
@@ -1446,11 +1934,10 @@ fn apply_common_proxy_env(
         .env("https_proxy", proxy_http)
         .env("all_proxy", proxy_socks)
         .env("NODE_USE_ENV_PROXY", "1")
-        .env("NO_PROXY", "127.0.0.1,localhost,::1")
-        .env("no_proxy", "127.0.0.1,localhost,::1");
-    if app_id == "pi-cli" {
-        cmd.env("PI_PROXY_URL", proxy_http);
-    }
+        .env("NO_PROXY", "127.0.0.1,localhost,::1,[::1]")
+        .env("no_proxy", "127.0.0.1,localhost,::1,[::1]")
+        .env("PI_PROXY_URL", proxy_http);
+    let _ = app_id;
     match strategy {
         AiLaunchStrategy::TauriWebview => {
             cmd.env(
@@ -1506,25 +1993,12 @@ pub fn launch_ai_client_with_strategy(
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-            let ps_esc = |s: &str| s.replace('\'', "''");
-            let args_ps = app
-                .extra_args
-                .iter()
-                .map(|a| format!("'{}'", ps_esc(a)))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let run_expr = if args_ps.is_empty() {
-                format!("& '{}'", ps_esc(cli_bin))
-            } else {
-                format!("& '{}' {args_ps}", ps_esc(cli_bin))
-            };
-            let script = format!(
-                "Write-Host \"[AnchorIP Studio] 专线: $env:ANCHOR_IP_LINE | 端口: 127.0.0.1:$env:ANCHOR_IP_PORT | 启动: {name}\" -ForegroundColor Green; {run_expr}",
-                name = ps_esc(&app.name),
-            );
+            // Static PowerShell script reading strictly from env vars so smart quotes (‘/’) or
+            // arbitrary characters in app names, paths, or extra args can never break syntax.
+            const PS_SCRIPT: &str = r#"$extra = @(); $cnt = [int]$env:ANCHOR_IP_ARG_COUNT; for ($i = 0; $i -lt $cnt; $i++) { $extra += [Environment]::GetEnvironmentVariable("ANCHOR_IP_ARG_$i") }; Write-Host "[AnchorIP Studio] Line: $env:ANCHOR_IP_LINE | Port: 127.0.0.1:$env:ANCHOR_IP_PORT | Start: $env:ANCHOR_IP_CLIENT_NAME" -ForegroundColor Green; & $env:ANCHOR_IP_CLI_BIN @extra"#;
             let mut cmd = Command::new("powershell.exe");
             cmd.creation_flags(CREATE_NEW_CONSOLE);
-            cmd.args(["-NoLogo", "-NoExit", "-Command", &script]);
+            cmd.args(["-NoLogo", "-NoExit", "-Command", PS_SCRIPT]);
             if let Some(dir) = &cwd {
                 cmd.current_dir(dir);
             }
@@ -1537,7 +2011,13 @@ pub fn launch_ai_client_with_strategy(
                 eff_port,
             );
             cmd.env("ANCHOR_IP_LINE", line_name)
-                .env("ANCHOR_IP_PORT", eff_port.to_string());
+                .env("ANCHOR_IP_PORT", eff_port.to_string())
+                .env("ANCHOR_IP_CLIENT_NAME", &app.name)
+                .env("ANCHOR_IP_CLI_BIN", cli_bin)
+                .env("ANCHOR_IP_ARG_COUNT", app.extra_args.len().to_string());
+            for (idx, arg) in app.extra_args.iter().enumerate() {
+                cmd.env(format!("ANCHOR_IP_ARG_{idx}"), arg);
+            }
             let child = cmd.spawn().context("启动固定 IP CLI 终端失败")?;
             return Ok((
                 Some(child.id()),
@@ -1563,35 +2043,54 @@ pub fn launch_ai_client_with_strategy(
                 .map(|a| format!("'{}'", sh_esc(a)))
                 .collect::<Vec<_>>()
                 .join(" ");
-            let pi_line = if app.app_id == "pi-cli" {
-                format!("export PI_PROXY_URL='{}'\n", sh_esc(&proxy_http))
-            } else {
-                String::new()
-            };
+            let pi_line = format!("export PI_PROXY_URL='{}'\n", sh_esc(&proxy_http));
             let run_cmd = if args_sh.is_empty() {
                 format!("'{}'", sh_esc(cli_bin))
             } else {
                 format!("'{}' {args_sh}", sh_esc(cli_bin))
             };
             let script = format!(
-                "export HTTP_PROXY='{p_http}' HTTPS_PROXY='{p_http}' ALL_PROXY='{p_socks}' \
+                "#!/bin/sh\n\
+                 export HTTP_PROXY='{p_http}' HTTPS_PROXY='{p_http}' ALL_PROXY='{p_socks}' \
                  http_proxy='{p_http}' https_proxy='{p_http}' all_proxy='{p_socks}' \
                  NODE_USE_ENV_PROXY='1' \
-                 NO_PROXY='127.0.0.1,localhost,::1' no_proxy='127.0.0.1,localhost,::1' \
+                 NO_PROXY='127.0.0.1,localhost,::1,[::1]' no_proxy='127.0.0.1,localhost,::1,[::1]' \
                  ANCHOR_IP_LINE='{line}' ANCHOR_IP_PORT='{port}'\n\
                  {pi_line}{cd_line}\
                  printf '[AnchorIP Studio] 专线: %s (:%s) | %s\\n' '{line}' '{port}' '{name}'\n\
-                 {run_cmd}\nexec \"$SHELL\"\n",
+                 {run_cmd}\nexec \"${{SHELL:-/bin/sh}}\"\n",
                 p_http = sh_esc(&proxy_http),
                 p_socks = sh_esc(&proxy_socks),
                 line = sh_esc(line_name),
                 port = eff_port,
                 name = sh_esc(&app.name),
             );
-            let path = profiles_dir()?.join(format!("cli_{}.command", app.app_id.replace('-', "_")));
+            let safe_id: String = app
+                .app_id
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                .collect();
+            let path = profiles_dir()?.join(format!("cli_{safe_id}.command"));
             fs::write(&path, script)?;
             let _ = Command::new("chmod").arg("+x").arg(&path).status();
+            #[cfg(target_os = "macos")]
             let child = Command::new("open").arg(&path).spawn()?;
+            #[cfg(not(target_os = "macos"))]
+            let child = {
+                let mut launched = None;
+                for (term, flag) in [
+                    ("x-terminal-emulator", "-e"),
+                    ("gnome-terminal", "--"),
+                    ("konsole", "-e"),
+                    ("xfce4-terminal", "-x"),
+                ] {
+                    if let Ok(c) = Command::new(term).arg(flag).arg(&path).spawn() {
+                        launched = Some(c);
+                        break;
+                    }
+                }
+                launched.ok_or_else(|| anyhow::anyhow!("未找到系统终端模拟器，请直接运行 {}", path.display()))?
+            };
             return Ok((
                 Some(child.id()),
                 format!("已在专属固定 IP 终端启动 {}（:{}）", app.name, eff_port),
@@ -1839,42 +2338,81 @@ pub fn launch_workspace_with_overrides(
                 bail!("项目目录不存在: {}", dir.display());
             }
 
+            let preset_spec = ws.preset_id.as_deref().and_then(find_builtin_ai_spec);
+            let explicit_cmd = ws
+                .app_command
+                .as_deref()
+                .map(|s| s.trim().trim_matches('"').trim_matches('\''))
+                .filter(|s| !s.is_empty());
+            let cli_cmd_str = explicit_cmd.or_else(|| preset_spec.and_then(|s| s.cli_command));
+            let cli_extra_args: Vec<String> = preset_spec
+                .map(|s| {
+                    s.default_extra_args
+                        .iter()
+                        .map(|a| (*a).to_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let resolved_cli_bin = cli_cmd_str.and_then(|name| {
+                if let Some((exe, _)) = find_cli_on_path(name) {
+                    Some(exe.display().to_string())
+                } else if Path::new(name).is_file() {
+                    Some(name.to_owned())
+                } else {
+                    None
+                }
+            });
+
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
                 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
                 // Spawn powershell.exe directly in a dedicated console window without cmd.exe `/C start`,
-                // eliminating cmd.exe quote stripping, `|` pipe parsing crashes, and shell injection.
+                // reading CLI binary & extra args strictly from env vars to eliminate shell injection.
+                const PS_TERM_SCRIPT: &str = r#"Write-Host "[AnchorIP Studio] 专线: $env:ANCHOR_IP_LINE | 端口: 127.0.0.1:$env:ANCHOR_IP_PORT" -ForegroundColor Green; if ($env:ANCHOR_IP_CLI_BIN) { $extra = @(); $cnt = [int]$env:ANCHOR_IP_ARG_COUNT; for ($i = 0; $i -lt $cnt; $i++) { $extra += [Environment]::GetEnvironmentVariable("ANCHOR_IP_ARG_$i") }; Write-Host "[AnchorIP Studio] 启动: $env:ANCHOR_IP_CLI_BIN $($extra -join ' ')" -ForegroundColor Cyan; & $env:ANCHOR_IP_CLI_BIN @extra } elseif ($env:ANCHOR_IP_CLI_HINT) { Write-Host "[AnchorIP Studio] 环境变量已就绪（含 NODE_USE_ENV_PROXY=1 / PI_PROXY_URL），未检测到命令: $env:ANCHOR_IP_CLI_HINT" -ForegroundColor Yellow }"#;
                 let mut cmd = Command::new("powershell.exe");
                 cmd.creation_flags(CREATE_NEW_CONSOLE);
-                cmd.args([
-                    "-NoLogo",
-                    "-NoExit",
-                    "-Command",
-                    "Write-Host \"[AnchorIP Studio] 专线: $env:ANCHOR_IP_LINE | 端口: 127.0.0.1:$env:ANCHOR_IP_PORT\" -ForegroundColor Green",
-                ]);
+                cmd.args(["-NoLogo", "-NoExit", "-Command", PS_TERM_SCRIPT]);
                 if let Some(dir) = &cwd {
                     cmd.current_dir(dir);
                 }
-                cmd.env("HTTP_PROXY", &proxy_http)
-                    .env("HTTPS_PROXY", &proxy_http)
-                    .env("ALL_PROXY", &proxy_socks)
-                    .env("http_proxy", &proxy_http)
-                    .env("https_proxy", &proxy_http)
-                    .env("all_proxy", &proxy_socks)
-                    .env("NODE_USE_ENV_PROXY", "1")
-                    .env("NO_PROXY", "127.0.0.1,localhost,::1")
-                    .env("no_proxy", "127.0.0.1,localhost,::1")
-                    .env("ANCHOR_IP_LINE", &line.name)
-                    .env("ANCHOR_IP_PORT", eff_port.to_string());
+                apply_common_proxy_env(
+                    &mut cmd,
+                    &proxy_http,
+                    &proxy_socks,
+                    ws.preset_id.as_deref().unwrap_or(""),
+                    AiLaunchStrategy::TerminalCli,
+                    eff_port,
+                );
+                cmd.env("ANCHOR_IP_LINE", &line.name)
+                    .env("ANCHOR_IP_PORT", eff_port.to_string())
+                    .env("ANCHOR_IP_ARG_COUNT", cli_extra_args.len().to_string());
+                if let Some(ref bin) = resolved_cli_bin {
+                    cmd.env("ANCHOR_IP_CLI_BIN", bin);
+                    for (idx, arg) in cli_extra_args.iter().enumerate() {
+                        cmd.env(format!("ANCHOR_IP_ARG_{idx}"), arg);
+                    }
+                } else if let Some(hint) = cli_cmd_str {
+                    cmd.env("ANCHOR_IP_CLI_HINT", hint);
+                }
                 let child = cmd.spawn().context("启动独立终端失败")?;
+                let launched_note = if let Some(hint) = resolved_cli_bin.as_deref().or(cli_cmd_str) {
+                    if resolved_cli_bin.is_some() {
+                        format!("并拉起 {hint}")
+                    } else {
+                        format!("（未检测到 {hint}，已注入环境变量待手动运行）")
+                    }
+                } else {
+                    String::new()
+                };
                 Ok((
                     Some(child.id()),
                     format!(
-                        "已打开专属固定 IP 终端（PID {}，已自动注入 HTTP_PROXY / ALL_PROXY -> :{}）",
+                        "已打开专属固定 IP 终端（PID {}，已自动注入 HTTP_PROXY / ALL_PROXY / PI_PROXY_URL -> :{}{}）",
                         child.id(),
-                        eff_port
+                        eff_port,
+                        launched_note
                     ),
                 ))
             }
@@ -1886,20 +2424,41 @@ pub fn launch_workspace_with_overrides(
                     .as_ref()
                     .map(|d| format!("cd '{}'\n", sh_esc(&d.display().to_string())))
                     .unwrap_or_default();
+                let launch_line = if let Some(ref bin) = resolved_cli_bin {
+                    let args_sh = cli_extra_args
+                        .iter()
+                        .map(|a| format!("'{}'", sh_esc(a)))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if args_sh.is_empty() {
+                        format!("'{}'\n", sh_esc(bin))
+                    } else {
+                        format!("'{}' {args_sh}\n", sh_esc(bin))
+                    }
+                } else if let Some(hint) = cli_cmd_str {
+                    format!(
+                        "printf '[AnchorIP Studio] 未检测到命令: %s（环境变量已就绪）\\n' '{}'\n",
+                        sh_esc(hint)
+                    )
+                } else {
+                    String::new()
+                };
                 let script = format!(
-                    "export HTTP_PROXY='{p_http}' HTTPS_PROXY='{p_http}' ALL_PROXY='{p_socks}' \
+                    "#!/bin/sh\n\
+                     export HTTP_PROXY='{p_http}' HTTPS_PROXY='{p_http}' ALL_PROXY='{p_socks}' \
                      http_proxy='{p_http}' https_proxy='{p_http}' all_proxy='{p_socks}' \
-                     NODE_USE_ENV_PROXY='1' \
-                     NO_PROXY='127.0.0.1,localhost,::1' no_proxy='127.0.0.1,localhost,::1' \
+                     NODE_USE_ENV_PROXY='1' PI_PROXY_URL='{p_http}' \
+                     NO_PROXY='127.0.0.1,localhost,::1,[::1]' no_proxy='127.0.0.1,localhost,::1,[::1]' \
                      ANCHOR_IP_LINE='{name}' ANCHOR_IP_PORT='{port}'\n\
                      {cd_line}\
                      printf '[AnchorIP Studio] 专线: %s (:%s)\\n' '{name}' '{port}'\n\
-                     exec \"$SHELL\"\n",
+                     {launch_line}exec \"${{SHELL:-/bin/sh}}\"\n",
                     p_http = sh_esc(&proxy_http),
                     p_socks = sh_esc(&proxy_socks),
                     name = sh_esc(&line.name),
                     port = eff_port,
                     cd_line = cd_line,
+                    launch_line = launch_line,
                 );
                 let path = profiles_dir()?.join(format!("{}.command", ws.id));
                 fs::write(&path, script)?;
@@ -2292,24 +2851,16 @@ pub fn create_desktop_shortcut(
             (b.executable.clone(), joined, format!("{},0", b.executable))
         };
 
-        let ps = format!(
-            "$ws = New-Object -ComObject WScript.Shell; \
-             $sc = $ws.CreateShortcut('{}'); \
-             $sc.TargetPath = '{}'; \
-             $sc.Arguments = '{}'; \
-             $sc.IconLocation = '{}'; \
-             $sc.Description = 'AnchorIP Studio Fail-Closed Workspace ({})'; \
-             $sc.Save()",
-            lnk_path.display().to_string().replace('\'', "''"),
-            target_path.replace('\'', "''"),
-            args.replace('\'', "''"),
-            icon_location.replace('\'', "''"),
-            line.name.replace('\'', "''"),
-        );
+        const PS_SHORTCUT: &str = r#"$ws = New-Object -ComObject WScript.Shell; $sc = $ws.CreateShortcut($env:ANCHOR_IP_LNK_PATH); $sc.TargetPath = $env:ANCHOR_IP_TARGET_EXE; $sc.Arguments = $env:ANCHOR_IP_TARGET_ARGS; $sc.IconLocation = $env:ANCHOR_IP_ICON_LOC; $sc.Description = "AnchorIP Studio Fail-Closed Workspace ($env:ANCHOR_IP_LINE_NAME)"; $sc.Save()"#;
 
         let status = Command::new("powershell.exe")
             .creation_flags(CREATE_NO_WINDOW)
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .args(["-NoProfile", "-NonInteractive", "-Command", PS_SHORTCUT])
+            .env("ANCHOR_IP_LNK_PATH", lnk_path.display().to_string())
+            .env("ANCHOR_IP_TARGET_EXE", &target_path)
+            .env("ANCHOR_IP_TARGET_ARGS", &args)
+            .env("ANCHOR_IP_ICON_LOC", &icon_location)
+            .env("ANCHOR_IP_LINE_NAME", &line.name)
             .status()
             .context("调用 PowerShell 创建桌面快捷方式失败")?;
         if !status.success() {
@@ -2511,11 +3062,37 @@ mod tests {
         assert_eq!(saved["editor.fontSize"], 14);
         assert_eq!(saved["http.proxy"], "http://127.0.0.1:18101");
 
-        // Refuse to corrupt JSONC with comments
+        // Comment-preserving JSONC edit works cleanly on Zed/VS Code settings with `//` comments
         let jsonc = "{\n  // user comment\n  \"editor.fontSize\": 15,\n}\n";
         fs::write(&settings, jsonc).unwrap();
-        assert!(update_ide_http_proxy(&settings, Some("http://127.0.0.1:18100")).is_err());
-        assert_eq!(fs::read_to_string(&settings).unwrap(), jsonc);
+        update_ide_http_proxy(&settings, Some("http://127.0.0.1:18100")).unwrap();
+        let after_add = fs::read_to_string(&settings).unwrap();
+        assert!(after_add.contains("// user comment"), "comment must be preserved");
+        assert_eq!(
+            read_ide_proxy_key(&settings, "http.proxy").as_deref(),
+            Some("http://127.0.0.1:18100")
+        );
+        update_ide_http_proxy(&settings, None).unwrap();
+        let after_rm = fs::read_to_string(&settings).unwrap();
+        assert!(after_rm.contains("// user comment"), "comment must remain after removal");
+        assert_eq!(read_ide_proxy_key(&settings, "http.proxy"), None);
+
+        // Info.plist CFBundleExecutable extraction picks main IDE binary over helper binaries
+        let plist = "<plist><dict><key>CFBundleExecutable</key><string>idea</string></dict></plist>";
+        assert_eq!(extract_plist_bundle_executable(plist).as_deref(), Some("idea"));
+
+        // validate_ide_proxy_kind rejects traversal, AnchorIPStudio config, and arbitrary keys
+        assert!(validate_ide_proxy_kind(&IdeProxyConfigKind::VscodeSettingsJson {
+            folder: "../AnchorIPStudio".to_owned(),
+        }).is_err());
+        assert!(validate_ide_proxy_kind(&IdeProxyConfigKind::CustomJsonKey {
+            settings_path: tmp.join("AnchorIPStudio/config.json").display().to_string(),
+            json_key: "http.proxy".to_owned(),
+        }).is_err());
+        assert!(validate_ide_proxy_kind(&IdeProxyConfigKind::CustomJsonKey {
+            settings_path: tmp.join("app/settings.json").display().to_string(),
+            json_key: "apiToken".to_owned(),
+        }).is_err());
 
         // Zed uses top-level "proxy" key
         let zed_settings = tmp.join("zed/settings.json");

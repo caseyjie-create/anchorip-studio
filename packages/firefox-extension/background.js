@@ -153,6 +153,17 @@ browser.proxy.onRequest.addListener(
     await readyPromise
     const storeId = details.cookieStoreId
     if (!storeId || storeId === 'firefox-default') {
+      // Fail-Closed anti-leak: if this URL is configured for auto-container takeover, block the
+      // initial default-container packet while `tabs.onUpdated` migrates the tab into the container.
+      const autoMatch = findAutoContainerForUrl(details.url)
+      if (autoMatch && containerMap?.[autoMatch.cookieStoreId]?.lineId) {
+        return {
+          type: 'socks',
+          host: '127.0.0.1',
+          port: 9,
+          proxyDNS: true,
+        }
+      }
       return { type: 'direct' }
     }
     const mapping = containerMap?.[storeId]
@@ -218,8 +229,13 @@ browser.runtime.onMessage.addListener(async (msg) => {
       if (data?.status === 'approved' && data?.token) {
         await browser.storage.local.set({ studioPort: data.port || port, studioToken: data.token })
         setPairing(data.port || port, data.token)
-        await reconcileContainerPorts()
-        return { status: 'approved' }
+        const synced = await reconcileContainerPorts()
+        return {
+          status: 'approved',
+          syncOk: Boolean(synced?.ok),
+          syncError: synced?.ok ? null : (synced?.error || 'Status sync failed'),
+          mode: 'firefox_containers',
+        }
       }
       return data
     } catch {
@@ -241,8 +257,16 @@ browser.runtime.onMessage.addListener(async (msg) => {
       if (res.ok && data?.ok && data?.token) {
         await browser.storage.local.set({ studioPort: data.port || port, studioToken: data.token })
         setPairing(data.port || port, data.token)
-        await reconcileContainerPorts()
-        return { ok: true }
+        const synced = await reconcileContainerPorts()
+        if (!synced?.ok) {
+          return {
+            ok: false,
+            stage: 'sync_failed',
+            mode: 'firefox_containers',
+            error: synced?.error || 'Status sync failed',
+          }
+        }
+        return { ok: true, mode: 'firefox_containers' }
       }
       return { ok: false, error: data?.error || `HTTP ${res.status}` }
     } catch (e) {

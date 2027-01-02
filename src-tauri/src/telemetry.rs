@@ -165,6 +165,8 @@ pub struct TelemetryStore {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_heartbeat_local_date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_heartbeat_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_heartbeat_unix: Option<i64>,
     #[serde(default)]
     pub pending_partner_clicks: BTreeMap<String, u32>,
@@ -193,6 +195,7 @@ impl Default for TelemetryStore {
             total_drift_blocks: 0,
             last_heartbeat_date: None,
             last_heartbeat_local_date: None,
+            last_heartbeat_version: None,
             last_heartbeat_unix: None,
             pending_partner_clicks: BTreeMap::new(),
             star_snoozed_until: None,
@@ -228,6 +231,14 @@ pub struct FeatureUsageSummary {
     pub guard_enabled: bool,
     pub launch_at_login: bool,
     pub webhook_alerts_enabled: bool,
+    #[serde(default)]
+    pub smart_router_enabled: bool,
+    #[serde(default)]
+    pub extension_paired: bool,
+    #[serde(default)]
+    pub custom_ai_client_count: u32,
+    #[serde(default)]
+    pub direct_domain_count: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -653,6 +664,10 @@ pub(crate) fn build_l2_payload_with_hash(
             guard_enabled: cfg.guard_enabled,
             launch_at_login: cfg.launch_at_login,
             webhook_alerts_enabled: cfg.alerts.enabled,
+            smart_router_enabled: cfg.smart_router.enabled,
+            extension_paired: cfg.extension_ever_connected,
+            custom_ai_client_count: cfg.custom_ai_clients.len() as u32,
+            direct_domain_count: cfg.smart_router.direct_domains.len() as u32,
         },
         exit_countries,
         provider_mix,
@@ -928,17 +943,29 @@ pub(crate) fn build_telemetry_attestation_headers(
 /// and accumulated `active_usage_hours` sync same-day without waiting 24h for UTC midnight.
 pub const HEARTBEAT_REFRESH_INTERVAL_SECS: i64 = 6 * 3600;
 
-/// Timezone-aware heartbeat check: flushes immediately on EITHER UTC calendar day rollover OR
-/// local timezone midnight rollover (fixing the `00:00–08:00 UTC+8` DAU blind spot), on pending
-/// partner clicks, or every 6 hours while active.
+/// Timezone-aware heartbeat check: flushes immediately on EITHER UTC calendar day rollover,
+/// local timezone midnight rollover, app version upgrade (so release adoption metrics are real-time),
+/// pending partner clicks, or every 6 hours while active.
+#[allow(dead_code)]
 pub fn needs_heartbeat_flush_with_local(
     store: &TelemetryStore,
     today_utc: &str,
     today_local: &str,
     now_unix: i64,
 ) -> bool {
+    needs_heartbeat_flush_with_version(store, today_utc, today_local, env!("CARGO_PKG_VERSION"), now_unix)
+}
+
+pub fn needs_heartbeat_flush_with_version(
+    store: &TelemetryStore,
+    today_utc: &str,
+    today_local: &str,
+    current_version: &str,
+    now_unix: i64,
+) -> bool {
     store.last_heartbeat_date.as_deref() != Some(today_utc)
         || store.last_heartbeat_local_date.as_deref() != Some(today_local)
+        || store.last_heartbeat_version.as_deref() != Some(current_version)
         || !store.pending_partner_clicks.is_empty()
         || store
             .last_heartbeat_unix
@@ -1422,6 +1449,7 @@ mod tests {
 
         // Local-day rollover (`00:05 UTC+8` while UTC is still `2026-12-26`) and 6h cadence trigger flush
         store.last_heartbeat_local_date = Some("2026-12-26".to_owned());
+        store.last_heartbeat_version = Some(env!("CARGO_PKG_VERSION").to_owned());
         store.last_heartbeat_unix = Some(1_700_000_000);
         assert!(
             !needs_heartbeat_flush_with_local(&store, "2026-12-26", "2026-12-26", 1_700_000_600),
@@ -1440,6 +1468,22 @@ mod tests {
             ),
             "6h active refresh interval MUST flush updated line counts and active hours"
         );
+        // Version upgrade must flush immediately on the same day without waiting 6h
+        store.last_heartbeat_version = Some("1.3.5".to_owned());
+        assert!(needs_heartbeat_flush_with_version(
+            &store,
+            "2026-12-26",
+            "2026-12-26",
+            "1.3.6",
+            1_700_000_060
+        ));
+        assert!(!needs_heartbeat_flush_with_version(
+            &store,
+            "2026-12-26",
+            "2026-12-26",
+            "1.3.5",
+            1_700_000_060
+        ));
     }
 
     #[test]

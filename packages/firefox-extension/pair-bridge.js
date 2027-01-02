@@ -11,7 +11,13 @@
     browser.runtime
       .sendMessage({ type: 'EXCHANGE_PAIR_TICKET', port, ticket })
       .then((res) => {
-        document.documentElement.dataset.anchoripPaired = res?.ok ? 'ok' : 'err'
+        document.documentElement.dataset.anchoripPairMode = res?.mode || ''
+        if (res?.ok) {
+          document.documentElement.dataset.anchoripPaired = 'ok'
+        } else {
+          document.documentElement.dataset.anchoripPaired =
+            res?.stage === 'sync_failed' ? 'sync_err' : 'err'
+        }
       })
       .catch(() => {
         document.documentElement.dataset.anchoripPaired = 'err'

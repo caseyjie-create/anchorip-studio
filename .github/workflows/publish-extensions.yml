@@ -36,6 +36,7 @@ jobs:
         run: |
           set -euo pipefail
           node --check scripts/publish-browser-stores.mjs
+          node scripts/sync-routing-presets.mjs --check
           node --test scripts/pac-builder.test.mjs scripts/publish-browser-stores.test.mjs
           VER="$(node -p "require('./package.json').version")"
           echo "EXT_VER=$VER" >> "$GITHUB_ENV"

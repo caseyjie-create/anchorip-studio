@@ -739,6 +739,9 @@ pub(crate) async fn relay_and_track_with_options(
     // `connections` so concurrent readers never observe an active record without live byte counters.
     runtime.register_active_tunnel(
         &conn_id,
+        &target_host,
+        target_port,
+        inbound_protocol.starts_with("smart-"),
         Arc::clone(&up_counter),
         Arc::clone(&down_counter),
         conn_cancel.clone(),

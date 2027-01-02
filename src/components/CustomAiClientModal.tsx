@@ -57,6 +57,61 @@ const STRATEGY_OPTIONS: {
   },
 ]
 
+export function parseCliArgs(raw: string): string[] {
+  const args: string[] = []
+  let current = ''
+  let quote: '"' | "'" | null = null
+  let hasToken = false
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]
+    if (quote) {
+      if (ch === '\\' && quote === '"' && raw[i + 1] === '"') {
+        current += '"'
+        i += 1
+        continue
+      }
+      if (ch === quote) {
+        quote = null
+        continue
+      }
+      current += ch
+      hasToken = true
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      hasToken = true
+      continue
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken || current.length > 0) {
+        args.push(current)
+        current = ''
+        hasToken = false
+      }
+      continue
+    }
+    current += ch
+    hasToken = true
+  }
+  if (hasToken || current.length > 0) {
+    args.push(current)
+  }
+  return args
+}
+
+export function formatCliArgs(args: string[]): string {
+  return args
+    .map((arg) => {
+      if (arg.length === 0) return '""'
+      if (/[\s"']/.test(arg)) {
+        return `"${arg.replace(/"/g, '\\"')}"`
+      }
+      return arg
+    })
+    .join(' ')
+}
+
 function parseList(raw: string): string[] {
   return Array.from(
     new Set(
@@ -72,6 +127,7 @@ export function CustomAiClientModal({
   open,
   mode,
   initialApp,
+  customClients = [],
   bi,
   onClose,
   onSaveCustom,
@@ -80,15 +136,18 @@ export function CustomAiClientModal({
   open: boolean
   mode: 'custom' | 'locate'
   initialApp?: InstalledAiApp | null
+  customClients?: CustomAiClientConfig[]
   bi: (zh: string, en: string) => string
   onClose: () => void
   onSaveCustom: (client: CustomAiClientConfig) => Promise<void>
   onSetBuiltinPath: (appId: string, path: string | null) => Promise<void>
 }) {
   const [name, setName] = useState('')
+  const [nameEdited, setNameEdited] = useState(false)
   const [category, setCategory] = useState<AiClientCategory>('desktopApp')
   const [executablePath, setExecutablePath] = useState('')
   const [processNamesText, setProcessNamesText] = useState('')
+  const [procEdited, setProcEdited] = useState(false)
   const [strategy, setStrategy] = useState<AiLaunchStrategy>('nativeEnvOnly')
   const [extraArgsText, setExtraArgsText] = useState('')
   const [workingDir, setWorkingDir] = useState('')
@@ -100,37 +159,52 @@ export function CustomAiClientModal({
   const [procCandidates, setProcCandidates] = useState<RunningProcessCandidate[]>([])
   const [procMenuOpen, setProcMenuOpen] = useState(false)
 
+  const existingCustom = initialApp?.isCustom
+    ? customClients.find((c) => c.id === initialApp.appId)
+    : undefined
+
   useEffect(() => {
     if (!open) return
     setErrMsg(null)
     setProcMenuOpen(false)
     if (mode === 'locate' && initialApp) {
       setName(initialApp.name)
+      setNameEdited(true)
       setExecutablePath(initialApp.executable || '')
       setProcessNamesText((initialApp.processNames ?? []).join(', '))
+      setProcEdited(true)
       setStrategy(initialApp.launchStrategy ?? 'nativeEnvOnly')
     } else if (initialApp?.isCustom) {
+      const matched = customClients.find((c) => c.id === initialApp.appId)
       setName(initialApp.name)
+      setNameEdited(true)
       setCategory(initialApp.category ?? 'desktopApp')
       setExecutablePath(initialApp.executable || '')
       setProcessNamesText((initialApp.processNames ?? []).join(', '))
+      setProcEdited(true)
       setStrategy(initialApp.launchStrategy ?? 'nativeEnvOnly')
-      setExtraArgsText((initialApp.extraArgs ?? []).join(' '))
+      setExtraArgsText(formatCliArgs(initialApp.extraArgs ?? []))
       setWorkingDir(initialApp.workingDir ?? '')
       setDomainsText((initialApp.associatedDomains ?? []).join('\n'))
-      setSingleInstanceCheck(initialApp.launchStrategy !== 'terminalCli')
+      setSingleInstanceCheck(
+        matched?.singleInstanceCheck ??
+          initialApp.singleInstanceCheck ??
+          initialApp.launchStrategy !== 'terminalCli',
+      )
     } else {
       setName('')
+      setNameEdited(false)
       setCategory('desktopApp')
       setExecutablePath('')
       setProcessNamesText('')
+      setProcEdited(false)
       setStrategy('nativeEnvOnly')
       setExtraArgsText('')
       setWorkingDir('')
       setDomainsText('')
       setSingleInstanceCheck(true)
     }
-  }, [open, mode, initialApp])
+  }, [open, mode, initialApp, customClients])
 
   if (!open) return null
 
@@ -142,8 +216,8 @@ export function CustomAiClientModal({
   }) => {
     setExecutablePath(info.resolvedExecutable)
     if (mode === 'custom') {
-      if (!name.trim()) setName(info.displayName)
-      if (!processNamesText.trim()) setProcessNamesText(info.processNames.join(', '))
+      if (!nameEdited || !name.trim()) setName(info.displayName)
+      if (!procEdited || !processNamesText.trim()) setProcessNamesText(info.processNames.join(', '))
       setStrategy(info.detectedStrategy)
       if (info.detectedStrategy === 'terminalCli') {
         setCategory('cliAgent')
@@ -233,13 +307,10 @@ export function CustomAiClientModal({
         processNames: parseList(processNamesText),
         launchStrategy: strategy,
         workingDir: workingDir.trim() || null,
-        extraArgs: extraArgsText
-          .split(/\s+/)
-          .map((s) => s.trim())
-          .filter(Boolean),
+        extraArgs: parseCliArgs(extraArgsText),
         associatedDomains: parseList(domainsText.toLowerCase()),
         singleInstanceCheck: strategy === 'terminalCli' ? false : singleInstanceCheck,
-        ideProxyKind: { kind: 'none' },
+        ideProxyKind: existingCustom?.ideProxyKind ?? initialApp?.ideProxyKind ?? { kind: 'none' },
         enabled: true,
       })
       onClose()
@@ -290,7 +361,10 @@ export function CustomAiClientModal({
                 <input
                   className="input"
                   value={name}
-                  onChange={(e) => setName(e.target.value)}
+                  onChange={(e) => {
+                    setName(e.target.value)
+                    setNameEdited(true)
+                  }}
                   placeholder={bi('如：Codex Desktop / MyAgent', 'e.g. Codex Desktop / MyAgent')}
                 />
               </div>
@@ -376,7 +450,10 @@ export function CustomAiClientModal({
                   className="input mono"
                   style={{ fontSize: 12 }}
                   value={processNamesText}
-                  onChange={(e) => setProcessNamesText(e.target.value)}
+                  onChange={(e) => {
+                    setProcessNamesText(e.target.value)
+                    setProcEdited(true)
+                  }}
                   placeholder="Codex.exe, codex-helper.exe"
                 />
                 {procMenuOpen && (
@@ -409,8 +486,9 @@ export function CustomAiClientModal({
                             const existing = parseList(processNamesText)
                             if (!existing.includes(p.processName)) {
                               setProcessNamesText([...existing, p.processName].join(', '))
+                              setProcEdited(true)
                             }
-                            if (!name.trim()) setName(p.processName.replace(/\.exe$/i, ''))
+                            if (!nameEdited || !name.trim()) setName(p.processName.replace(/\.exe$/i, ''))
                             setProcMenuOpen(false)
                           }}
                         >

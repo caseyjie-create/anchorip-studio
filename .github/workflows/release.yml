@@ -43,6 +43,7 @@ jobs:
       - run: node --check scripts/extract-release-notes.mjs
       - run: node --check scripts/publish-browser-stores.mjs
       - run: node scripts/extract-release-notes.mjs --verify
+      - run: node scripts/sync-routing-presets.mjs --check
       - run: node --test packages/anchorip-studio-mcp/test/mcp.test.mjs
       - run: node --test packages/anchorip-cli/test/cli.test.mjs
       - run: node --test scripts/audit-routing-presets.test.mjs

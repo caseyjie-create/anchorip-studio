@@ -165,18 +165,29 @@ fn extract_unix_process_name(comm_raw: &str) -> String {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(trimmed);
-    // Extract macOS `.app` bundle name for Electron wrappers AND native macOS apps (e.g. Zed, ChatGPT, Warp)
-    if let Some(idx) = lower.find(".app/contents/") {
+    // Walk from `/Contents/MacOS/` backward to pick the innermost `.app` bundle (avoiding outer
+    // wrapper bundles when helpers live inside `Outer.app/Contents/Helpers/Inner.app/Contents/MacOS/`).
+    if let Some(macos_idx) = lower.rfind(".app/contents/macos/") {
+        let before_app = &trimmed[..macos_idx];
+        let bundle_stem = before_app
+            .rsplit('/')
+            .next()
+            .unwrap_or(before_app)
+            .trim();
+        if !bundle_stem.is_empty() {
+            return bundle_stem.to_owned();
+        }
+    }
+    if let Some(idx) = lower.rfind(".app/contents/")
+        && exe_name.eq_ignore_ascii_case("electron")
+    {
         let before_app = &trimmed[..idx];
         let bundle_stem = before_app
             .rsplit('/')
             .next()
             .unwrap_or(before_app)
             .trim();
-        if !bundle_stem.is_empty()
-            && (exe_name.eq_ignore_ascii_case("electron")
-                || lower[idx..].starts_with(".app/contents/macos/"))
-        {
+        if !bundle_stem.is_empty() {
             return bundle_stem.to_owned();
         }
     }
@@ -204,7 +215,14 @@ fn read_os_process_snapshot() -> HashMap<u32, (u32, String)> {
             continue;
         };
         let comm_raw = parts.collect::<Vec<_>>().join(" ");
-        let name = extract_unix_process_name(&comm_raw);
+        let mut name = extract_unix_process_name(&comm_raw);
+        #[cfg(target_os = "linux")]
+        if name.len() == 15
+            && let Ok(exe_path) = std::fs::read_link(format!("/proc/{pid}/exe"))
+            && let Some(stem) = exe_path.file_name().and_then(|s| s.to_str())
+        {
+            name = stem.to_owned();
+        }
         map.insert(pid, (ppid, name));
     }
     map
@@ -402,7 +420,7 @@ fn read_os_active_tcp_sockets() -> Vec<OsTcpSocket> {
 #[cfg(not(windows))]
 fn read_os_active_tcp_sockets() -> Vec<OsTcpSocket> {
     let Ok(output) = std::process::Command::new("lsof")
-        .args(["-nP", "-i", "TCP", "-s", "TCP:ESTABLISHED", "-F", "pcn"])
+        .args(["-nP", "-i", "TCP", "-s", "TCP:ESTABLISHED,SYN_SENT", "-F", "pcn"])
         .output()
     else {
         return Vec::new();
@@ -653,8 +671,10 @@ const KNOWN_RUNNING_APPS: &[KnownAppSpec] = &[
 ];
 
 fn normalize_proc_stem(raw: &str) -> String {
-    let low = raw.trim().to_ascii_lowercase();
-    low.strip_suffix(".exe").unwrap_or(&low).to_owned()
+    let base = raw.trim().rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    let low = base.to_ascii_lowercase();
+    let no_exe = low.strip_suffix(".exe").unwrap_or(&low);
+    no_exe.strip_suffix(".app").unwrap_or(no_exe).to_owned()
 }
 
 #[cfg(test)]
@@ -802,7 +822,12 @@ fn build_running_app_radar_extended(
                 disallowed_local_ports,
             ) {
                 SocketRouteClass::DirectPublicBypass => {
-                    if exempt_domestic_direct && is_likely_domestic_cn_ipv4(sock.remote_ip) {
+                    // Only daily browsers with an active PAC extension legitimately open direct domestic sockets;
+                    // fixed-line / Smart Router desktop apps & CLIs route through loopback proxy so any direct public socket is a bypass!
+                    if exempt_domestic_direct
+                        && spec.category == "browser"
+                        && is_likely_domestic_cn_ipv4(sock.remote_ip)
+                    {
                         domestic_direct_count += 1;
                     } else {
                         bypass_count += 1;
@@ -1530,10 +1555,35 @@ n192.168.1.5:50000->1.1.1.1:443
         let it = &items[0];
         assert!(it.is_custom);
         assert!(it.can_launch_fixed_ip);
-        assert_eq!(it.domestic_direct_count, 1);
-        assert_eq!(it.bypass_count, 0);
+        // Non-browser AI clients route domestic sites through Smart Router (:18100), so a direct
+        // domestic socket from the client PID MUST still be flagged as a bypass.
+        assert_eq!(it.domestic_direct_count, 0);
+        assert_eq!(it.bypass_count, 1);
         assert_eq!(it.via_anchor_count, 1);
-        assert_eq!(it.status, "routed");
+        assert_eq!(it.status, "partial_routed");
+
+        // Browser processes paired with the extension MAY exempt domestic CN direct sockets.
+        let browser_specs = vec![DynamicAppRadarSpec {
+            app_id: "custom_browser".to_owned(),
+            display_name: "My Browser".to_owned(),
+            category: "browser".to_owned(),
+            match_stems: vec!["myagentapp.exe".to_owned()],
+            is_custom: true,
+            can_launch_fixed_ip: false,
+        }];
+        let browser_items = build_running_app_radar_extended(
+            &proc_snap,
+            &sockets,
+            &browser_specs,
+            &[18100],
+            &[7897],
+            18199,
+            &recent_pids,
+            true,
+        );
+        assert_eq!(browser_items[0].domestic_direct_count, 1);
+        assert_eq!(browser_items[0].bypass_count, 0);
+        assert_eq!(browser_items[0].status, "routed");
 
         // Disallowed local upstream port (Surge 6152) MUST still count as bypass!
         let surge_socks = vec![OsTcpSocket {

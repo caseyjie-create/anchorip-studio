@@ -391,7 +391,7 @@ test('Chrome popup unbinds just the observed rule, keeping other lines and tempo
   const elements = new Map()
   function element(id) {
     if (!elements.has(id)) elements.set(id, {
-      dataset: {}, classList: { add() {}, remove() {} }, appendChild() {},
+      dataset: {}, classList: { add() {}, remove() {}, toggle() {} }, appendChild() {},
       addEventListener(key, fn) { this[key] = fn },
     })
     return elements.get(id)
@@ -455,4 +455,94 @@ test('Chrome popup unbinds just the observed rule, keeping other lines and tempo
   assert.equal(deletions.length, 3)
   assert.equal(element('unbind-btn').disabled, true)
   assert.match(element('msg').textContent, /规则已变更/)
+})
+
+test('pac-builder enforces unified Tier 2 specificity and canonical CIDR host-bit masking', () => {
+  const { pacScript } = pacBuilder.buildLocalPacFromStatus({
+    lines: [
+      { id: 'A', localPort: 18101, enabled: true },
+      { id: 'B', localPort: 18102, enabled: true },
+    ],
+    snapshots: [
+      { lineId: 'A', gateState: 'active', listening: true },
+      { lineId: 'B', gateState: 'active', listening: true },
+    ],
+    smartRouter: { listening: true, listenPort: 18100 },
+    directDomains: ['example.com'],
+    pacRules: [
+      { domain: 'sub.example.com', lineId: 'A', enabled: true },
+      { domain: '203.0.113.100/24', lineId: 'A', enabled: true },
+      { domain: '203.0.113.0/24', lineId: 'B', enabled: true },
+    ],
+  })
+  assert.equal(evaluatePac(pacScript, 'https://sub.example.com/', 'sub.example.com'), 'PROXY 127.0.0.1:18101')
+  assert.equal(evaluatePac(pacScript, 'https://example.com/', 'example.com'), 'PROXY 127.0.0.1:18100; DIRECT')
+  assert.equal(evaluatePac(pacScript, 'https://203.0.113.42/', '203.0.113.42'), 'PROXY 127.0.0.1:18101')
+})
+
+test('Chrome completePairedSetup reports sync_failed honestly when /api/v1/status fails', async () => {
+  const stored = { studioToken: 'mock', pacEnabled: true }
+  const context = vm.createContext({
+    fetch: async () => ({ ok: false, status: 503 }),
+  })
+  runScript('browser-extension/pac-builder.js', context)
+  runScript('browser-extension/background.js', context)
+  context.chrome = {
+    storage: { local: { get: async () => ({ ...stored }), set: async (patch) => Object.assign(stored, patch) } },
+    tabs: { query: async () => [] },
+    runtime: {},
+    proxy: { settings: { get: (_, done) => done({ levelOfControl: 'controlled_by_this_extension' }), set: (_, done) => done() } },
+  }
+  const result = await context.completePairedSetup('mock', 18199)
+  assert.equal(result.ok, false)
+  assert.equal(result.stage, 'sync_failed')
+})
+
+test('Chrome popup matches console.aws.amazon.com to site-aws instead of amazon retail', async () => {
+  const els = new Map()
+  const element = (id) => {
+    if (!els.has(id)) {
+      els.set(id, {
+        id, textContent: '', value: '', checked: false, disabled: false, hidden: false, style: {},
+        classList: { toggle() {}, add() {}, remove() {} },
+        addEventListener(type, fn) { this[type] = fn },
+        click() { return this.click?.() },
+        replaceChildren(...nodes) { this.children = nodes },
+        appendChild(node) { this.children = [...(this.children || []), node] },
+      })
+    }
+    return els.get(id)
+  }
+  const context = vm.createContext({
+    URL, URLSearchParams,
+    document: { getElementById: element, createElement: () => ({ className: '', textContent: '', style: {}, addEventListener() {}, appendChild() {}, replaceChildren() {} }) },
+    chrome: {
+      runtime: { sendMessage: async () => ({ ok: true }) },
+      storage: { local: { get: async () => ({ studioToken: 'tok', studioPort: 18199, pacEnabled: true }), set: async () => {} } },
+      tabs: { query: async () => [{ id: 1, url: 'https://console.aws.amazon.com/ec2' }] },
+    },
+    fetch: async (url) => {
+      if (String(url).includes('/observe')) return response({ connections: [] })
+      return response({
+        lines: [line('A', 18101)],
+        snapshots: [snapshot('A', 18101)],
+        pacRules: [],
+        sitePresets: [
+          { id: 'site-amazon', nameZh: 'Amazon', nameEn: 'Amazon', domains: ['amazon.com'] },
+          { id: 'site-aws', nameZh: 'AWS 控制台', nameEn: 'AWS Console', domains: ['aws.amazon.com', 'amazonaws.com'] },
+        ],
+      })
+    },
+  })
+  runScript('browser-extension/pac-builder.js', context)
+  runScript('browser-extension/preset-bundles.js', context)
+  await runScript('browser-extension/popup.js', context)
+  const mockStatus = {
+    lines: [line('A', 18101)],
+    snapshots: [snapshot('A', 18101)],
+    pacRules: [],
+    customSiteBundles: [],
+  }
+  const matched = context.findBundleForDomain('console.aws.amazon.com', mockStatus)
+  assert.equal(matched?.presetId, 'site-aws')
 })

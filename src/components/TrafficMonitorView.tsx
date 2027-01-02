@@ -1512,21 +1512,24 @@ export function TrafficMonitorView({
                   {bi('⚡ 一键配对浏览器扩展', 'Pair Browser Extension')}
                 </button>
               )}
-              {bypassing.find((b) => b.category === 'ai_client') && onLaunchAiClient ? (
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  onClick={() =>
-                    onLaunchAiClient(bypassing.find((b) => b.category === 'ai_client')!.appId)
-                  }
-                >
-                  {bi('退出后用固定 IP 启动', 'Quit & Launch Fixed IP')}
-                </button>
-              ) : onGoAiApps ? (
-                <button type="button" className="btn btn-sm" onClick={onGoAiApps}>
-                  {bi('前往 AI 客户端接管 →', 'Open AI Clients →')}
-                </button>
-              ) : null}
+              {(() => {
+                const launchableBypass = bypassing.find(
+                  (b) => b.category !== 'browser' && b.canLaunchFixedIp !== false,
+                )
+                return launchableBypass && onLaunchAiClient ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => onLaunchAiClient(launchableBypass.appId)}
+                  >
+                    {bi('退出后用固定 IP 启动', 'Quit & Launch Fixed IP')}
+                  </button>
+                ) : onGoAiApps ? (
+                  <button type="button" className="btn btn-sm" onClick={onGoAiApps}>
+                    {bi('前往 AI 客户端接管 →', 'Open AI Clients →')}
+                  </button>
+                ) : null
+              })()}
             </div>
           </div>
         )
@@ -1709,7 +1712,12 @@ export function TrafficMonitorView({
                   <select
                     className="select"
                     style={{ width: 'auto', maxWidth: '100%', minWidth: 0, minHeight: 26, padding: '1px 8px', fontSize: 11.5 }}
-                    value={effectiveLineFilter}
+                    value={
+                      effectiveLineFilter === '__smart_direct_cn__' ||
+                      effectiveLineFilter === '__smart_fallback__'
+                        ? 'all'
+                        : effectiveLineFilter
+                    }
                     onChange={(e) => setLineFilter(e.target.value)}
                   >
                     <option value="all">{bi('全部专线汇总', 'All Lines Summary')}</option>
@@ -2610,13 +2618,15 @@ export function TrafficMonitorView({
                                       <div style={{ color: hasErr ? 'var(--gh-danger-fg)' : 'var(--gh-fg)', overflowWrap: 'anywhere' }}>
                                         {hasErr
                                           ? maskTextIps(c.error, masked)
-                                          : !hasVerifiedProbe
-                                            ? `${maskTextIps(c.lineName, masked)} · ${bi('待体检核实真实出口', 'Pending exit verification')}`
-                                            : `${verifiedIp} · ${
-                                                [probe?.country, probe?.city, probe?.asn]
-                                                  .filter(Boolean)
-                                                  .join(' · ') || maskTextIps(c.lineName, masked)
-                                              }`}
+                                          : c.lineId === '__smart_direct_cn__' || c.viaUpstream === 'direct-domestic'
+                                            ? bi('本机物理网卡真直连（绕过 TUN / Fake-IP）', 'Physical NIC Direct (bypasses TUN / Fake-IP)')
+                                            : !hasVerifiedProbe
+                                              ? `${maskTextIps(c.lineName, masked)} · ${bi('待体检核实真实出口', 'Pending exit verification')}`
+                                              : `${verifiedIp} · ${
+                                                  [probe?.country, probe?.city, probe?.asn]
+                                                    .filter(Boolean)
+                                                    .join(' · ') || maskTextIps(c.lineName, masked)
+                                                }`}
                                       </div>
                                     </div>
                                   </div>
@@ -3365,7 +3375,13 @@ export function TrafficMonitorView({
         open={recorderOpen}
         config={config}
         initialConnections={connections}
-        defaultLineId={effectiveLineFilter === 'all' ? activeVerifyLine?.id : effectiveLineFilter}
+        defaultLineId={
+          effectiveLineFilter === 'all' ||
+          effectiveLineFilter === '__smart_direct_cn__' ||
+          effectiveLineFilter === '__smart_fallback__'
+            ? activeVerifyLine?.id
+            : effectiveLineFilter
+        }
         masked={masked}
         bi={bi}
         onClose={() => setRecorderOpen(false)}

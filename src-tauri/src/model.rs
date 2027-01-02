@@ -378,6 +378,8 @@ pub struct PacRule {
     pub enabled: bool,
     #[serde(default)]
     pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -556,6 +558,11 @@ pub struct StudioConfig {
     /// Machine-local user-added custom AI desktop apps & CLI coding agents (excluded from cross-machine sync_dir).
     #[serde(default)]
     pub custom_ai_clients: Vec<CustomAiClientConfig>,
+    /// Persisted browser extension pairing marker so restarts retain "already installed" UX state.
+    #[serde(default)]
+    pub extension_ever_connected: bool,
+    #[serde(default)]
+    pub paired_extension_browsers: Vec<String>,
     #[serde(default = "default_local_api_port")]
     pub local_api_port: u16,
     // A missing field must follow the same persisted migration as an empty token.
@@ -598,6 +605,8 @@ impl Default for StudioConfig {
             app_routes: Vec::new(),
             ai_client_paths: std::collections::BTreeMap::new(),
             custom_ai_clients: Vec::new(),
+            extension_ever_connected: false,
+            paired_extension_browsers: Vec::new(),
             local_api_port: default_local_api_port(),
             api_token: default_api_token(),
         }

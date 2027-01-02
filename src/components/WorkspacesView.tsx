@@ -31,11 +31,13 @@ import {
 import { useEffect, useMemo, useState } from 'react'
 import { CHROME_STORE_URL, EDGE_STORE_URL, FIREFOX_STORE_URL, openExternal } from '../api'
 import { actionMenuStyle, listenForMenuDismiss, type ActionMenuStyle } from '../utils/action-menu'
+import { ExtensionStoreInstallBar, type ExtensionStoreBrowser } from './ExtensionStoreInstallBar'
 import { maskFreeTextIpsAndPorts, maskIpDisplay } from '../data/geo-places'
 import {
   APP_PRESET_CATEGORIES,
   DESKTOP_APP_PRESETS,
   evaluateSitePresetStatus,
+  normalizePacRuleTarget,
   SITE_PRESET_CATEGORIES,
   SITE_ROUTING_PRESETS,
   splitCustomPacTargets,
@@ -116,6 +118,7 @@ export function WorkspacesView({
   focusMode = 'all',
   onGoAiApps,
   onStartBrowserPairing,
+  onInstallFromStore,
   onSaveWorkspace,
   onDeleteWorkspace,
   onLaunch,
@@ -131,6 +134,7 @@ export function WorkspacesView({
   onToggleTunBypassDirect,
   onAddDirectDomains,
   onRemoveDirectDomain,
+  onRemoveDirectDomains,
   onClearDirectDomains,
   onCreateShortcut,
   onClearCache,
@@ -162,6 +166,7 @@ export function WorkspacesView({
   focusMode?: 'all' | 'browser-rules' | 'isolated'
   onGoAiApps?: () => void
   onStartBrowserPairing?: () => void
+  onInstallFromStore?: (kind: ExtensionStoreBrowser, viaFixedLine?: boolean) => void
   onSaveWorkspace: (ws: WorkspaceConfig) => Promise<void>
   onDeleteWorkspace: (id: string) => Promise<void>
   onLaunch: (id: string) => void
@@ -181,13 +186,24 @@ export function WorkspacesView({
   onToggleTunBypassDirect?: (enabled: boolean) => Promise<void>
   onAddDirectDomains?: (domains: string[]) => Promise<void>
   onRemoveDirectDomain?: (domain: string) => Promise<void>
+  onRemoveDirectDomains?: (domains: string[]) => Promise<void>
   onClearDirectDomains?: () => Promise<void>
   onCreateShortcut: (id: string) => void
   onClearCache: (id: string) => void
   onOpenProfileDir: (id: string) => void
   onUpsertPacRule: (domain: string, lineId: string, note?: string) => Promise<void>
-  onBatchUpsertPacRules: (domains: string[], lineId: string, note?: string, onlyMissing?: boolean) => Promise<void>
-  onBatchDeletePacRules: (domains: string[], label?: string) => Promise<void>
+  onBatchUpsertPacRules: (
+    domains: string[],
+    lineId: string,
+    note?: string,
+    onlyMissing?: boolean,
+    presetId?: string | null,
+  ) => Promise<void>
+  onBatchDeletePacRules: (
+    domains: string[],
+    label?: string,
+    sourcePresetId?: string | null,
+  ) => Promise<void>
   onDeletePacRule: (ruleId: string) => Promise<void>
   onWriteProjectEnv: (projectDir: string, lineId: string) => Promise<void>
   onUpsertAppRoute: (route: AppRouteBinding) => Promise<void>
@@ -412,7 +428,7 @@ export function WorkspacesView({
 
   const handleCompleteAllPartialPresets = async () => {
     for (const { preset, missing, lineId } of partialSitePresets) {
-      await onBatchUpsertPacRules(missing, lineId, bi(preset.nameZh, preset.nameEn), true)
+      await onBatchUpsertPacRules(missing, lineId, bi(preset.nameZh, preset.nameEn), true, preset.id)
     }
   }
 
@@ -434,6 +450,32 @@ export function WorkspacesView({
     setCustomGroupModalOpen(true)
   }
 
+  const getProtectedDomains = (
+    excludedPresetIds: Set<string>,
+    removingDomains?: Set<string>,
+  ): Set<string> => {
+    const protectedSet = new Set<string>()
+    for (const p of sitePresets) {
+      if (excludedPresetIds.has(p.id)) continue
+      const st = evaluateSitePresetStatus(p, pacByDomain).state
+      let isActive = st === 'checked' || st === 'other-line'
+      if (!isActive && st === 'partial') {
+        isActive = p.domains.some((raw) => {
+          const norm = normalizePacRuleTarget(raw)
+          if (!norm) return false
+          const rule = pacByDomain.get(norm)
+          if (!rule) return false
+          if (rule.presetId === p.id) return true
+          return removingDomains ? !removingDomains.has(norm) : true
+        })
+      }
+      if (isActive) {
+        for (const d of p.domains) protectedSet.add(normalizePacRuleTarget(d) || d.toLowerCase())
+      }
+    }
+    return protectedSet
+  }
+
   const handleSaveCustomGroup = async () => {
     setCgError(null)
     const trimmedName = cgName.trim()
@@ -441,7 +483,13 @@ export function WorkspacesView({
       setCgError(bi('请输入网站组名称', 'Please enter a site group name'))
       return
     }
-    const domains = splitCustomPacTargets(cgDomainsText).map((d) => d.toLowerCase())
+    const domains = Array.from(
+      new Set(
+        splitCustomPacTargets(cgDomainsText)
+          .map((d) => normalizePacRuleTarget(d))
+          .filter(Boolean),
+      ),
+    )
     if (domains.length === 0) {
       setCgError(bi('请至少输入一个域名、IP 或 CIDR', 'Enter at least one domain, IP, or CIDR'))
       return
@@ -449,6 +497,9 @@ export function WorkspacesView({
     setCgSaving(true)
     try {
       const id = editingCustomGroupId || `site-custom-${Date.now().toString(36)}`
+      const existingCustom = editingCustomGroupId
+        ? (localPresets?.presets?.sitePresets ?? []).find((p) => p.id === editingCustomGroupId)
+        : undefined
       const shortCode = trimmedName
         .replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '')
         .slice(0, 2)
@@ -465,11 +516,11 @@ export function WorkspacesView({
         category: cgCategory,
         nameZh: trimmedName,
         nameEn: trimmedName,
-        descZh: bi('自定义网站组', 'Custom site group'),
-        descEn: 'Custom site group',
+        descZh: existingCustom?.descZh ?? '自定义网站组',
+        descEn: existingCustom?.descEn ?? 'Custom site group',
         shortCode,
-        badgeBg: '#2563EB',
-        badgeFg: '#FFFFFF',
+        badgeBg: existingCustom?.badgeBg ?? '#2563EB',
+        badgeFg: existingCustom?.badgeFg ?? '#FFFFFF',
         domains,
         hidden: false,
       }
@@ -482,8 +533,19 @@ export function WorkspacesView({
       if (onSaveLocalPresets) {
         await onSaveLocalPresets(baseLayer)
       }
+      if (existingCustom?.domains?.length) {
+        const nextSet = new Set(domains.map((d) => d.toLowerCase()))
+        const candidateOrphans = existingCustom.domains
+          .map((d) => normalizePacRuleTarget(d))
+          .filter((d) => d && !nextSet.has(d))
+        const protectedSet = getProtectedDomains(new Set([id]), new Set(candidateOrphans))
+        const orphaned = candidateOrphans.filter((d) => !protectedSet.has(d))
+        if (orphaned.length > 0) {
+          await onBatchDeletePacRules(orphaned, trimmedName, id)
+        }
+      }
       if (cgBindNow && effectivePacLine) {
-        await onBatchUpsertPacRules(domains, effectivePacLine, trimmedName)
+        await onBatchUpsertPacRules(domains, effectivePacLine, trimmedName, false, id)
       }
       setCustomGroupModalOpen(false)
     } catch (err) {
@@ -503,7 +565,16 @@ export function WorkspacesView({
       heavyBypassDomains: [...(localPresets?.presets?.heavyBypassDomains ?? [])],
     }
     await onSaveLocalPresets(baseLayer)
-    await onBatchDeletePacRules(preset.domains, bi(preset.nameZh, preset.nameEn))
+    const removingSet = new Set(
+      preset.domains.map((d) => normalizePacRuleTarget(d) || d.toLowerCase()),
+    )
+    const protectedSet = getProtectedDomains(new Set([preset.id]), removingSet)
+    const removable = preset.domains.filter(
+      (d) => !protectedSet.has(normalizePacRuleTarget(d) || d.toLowerCase()),
+    )
+    if (removable.length > 0) {
+      await onBatchDeletePacRules(removable, bi(preset.nameZh, preset.nameEn), preset.id)
+    }
   }
 
   const filteredSitePresets = useMemo(() => {
@@ -545,30 +616,42 @@ export function WorkspacesView({
   }, [canFoldSites, showAllSites, filteredSitePresets, pacByDomain])
   const hiddenSitePresetCount = Math.max(0, filteredSitePresets.length - visibleSitePresets.length)
 
-  const allFilteredCheckedOnCurrentLine = useMemo(
+  const allVisibleCheckedOnCurrentLine = useMemo(
     () =>
       Boolean(effectivePacLine) &&
-      filteredSitePresets.length > 0 &&
-      filteredSitePresets.every(
+      visibleSitePresets.length > 0 &&
+      visibleSitePresets.every(
         (p) => evaluateSitePresetStatus(p, pacByDomain, effectivePacLine).state === 'checked',
       ),
-    [filteredSitePresets, pacByDomain, effectivePacLine],
+    [visibleSitePresets, pacByDomain, effectivePacLine],
   )
 
   const handleToggleAllFilteredSites = async () => {
-    if (!effectivePacLine || filteredSitePresets.length === 0) return
-    const domains = Array.from(new Set(filteredSitePresets.flatMap((p) => p.domains)))
+    if (!effectivePacLine || visibleSitePresets.length === 0) return
+    const domains = Array.from(new Set(visibleSitePresets.flatMap((p) => p.domains)))
     const catLabel =
       siteCat === 'all'
-        ? bi('全部常用网站', 'All Websites')
+        ? hiddenSitePresetCount > 0
+          ? bi(`当前显示的 ${visibleSitePresets.length} 组网站`, `${visibleSitePresets.length} Visible Websites`)
+          : bi('全部常用网站', 'All Websites')
         : siteCat === 'enabled'
           ? bi('已启用网站', 'Enabled Websites')
           : bi(
               SITE_PRESET_CATEGORIES.find((c) => c.id === siteCat)?.zh ?? '当前分类',
               SITE_PRESET_CATEGORIES.find((c) => c.id === siteCat)?.en ?? 'Current Category',
             )
-    if (allFilteredCheckedOnCurrentLine) {
-      await onBatchDeletePacRules(domains, catLabel)
+    if (allVisibleCheckedOnCurrentLine) {
+      const excludedIds = new Set(visibleSitePresets.map((p) => p.id))
+      const removingSet = new Set(
+        domains.map((d) => normalizePacRuleTarget(d) || d.toLowerCase()),
+      )
+      const protectedSet = getProtectedDomains(excludedIds, removingSet)
+      const removable = domains.filter(
+        (d) => !protectedSet.has(normalizePacRuleTarget(d) || d.toLowerCase()),
+      )
+      if (removable.length > 0) {
+        await onBatchDeletePacRules(removable, catLabel)
+      }
     } else {
       await onBatchUpsertPacRules(domains, effectivePacLine, catLabel)
     }
@@ -578,17 +661,31 @@ export function WorkspacesView({
     if (!effectivePacLine) return
     const status = evaluateSitePresetStatus(preset, pacByDomain, effectivePacLine)
     if (status.state === 'checked') {
-      // Uncheck: remove all companion domains of this preset
-      await onBatchDeletePacRules(preset.domains, bi(preset.nameZh, preset.nameEn))
+      // Uncheck: preserve domains still shared by any other active preset
+      const removingSet = new Set(
+        preset.domains.map((d) => normalizePacRuleTarget(d) || d.toLowerCase()),
+      )
+      const protectedSet = getProtectedDomains(new Set([preset.id]), removingSet)
+      const removable = preset.domains.filter(
+        (d) => !protectedSet.has(normalizePacRuleTarget(d) || d.toLowerCase()),
+      )
+      if (removable.length > 0) {
+        await onBatchDeletePacRules(removable, bi(preset.nameZh, preset.nameEn), preset.id)
+      }
       return
     }
     const missing = preset.domains.filter((d) => !configuredDomains.has(d.toLowerCase()))
     const complete = status.state === 'partial' && missing.length > 0
+    const targetLineId =
+      complete && status.otherLineId && activeLines.some((l) => l.id === status.otherLineId)
+        ? status.otherLineId
+        : effectivePacLine
     await onBatchUpsertPacRules(
       complete ? missing : preset.domains,
-      effectivePacLine,
+      targetLineId,
       bi(preset.nameZh, preset.nameEn),
       complete,
+      preset.id,
     )
   }
 
@@ -825,7 +922,7 @@ export function WorkspacesView({
               .filter(Boolean)
           : [],
       projectDir: kind !== 'browser' ? projectDir.trim() || null : null,
-      appCommand: kind === 'app' ? appCommand.trim() || null : null,
+      appCommand: kind !== 'browser' ? appCommand.trim() || null : null,
       preflightCheck,
       blockWebrtcLeak,
       disableQuic,
@@ -966,14 +1063,14 @@ export function WorkspacesView({
                     </strong>
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    {onStartBrowserPairing && (
+                    {onStartBrowserPairing && state.extensionStatus?.online && (
                       <button
                         type="button"
                         className="btn btn-emerald btn-sm"
                         disabled={busy !== null}
                         onClick={onStartBrowserPairing}
                       >
-                        {bi('⚡ 一键免码配对浏览器', '⚡ 1-Click Pair Browser')}
+                        {bi('⚡ 重新配对浏览器', '⚡ Re-pair Browser')}
                       </button>
                     )}
                     <button
@@ -991,19 +1088,31 @@ export function WorkspacesView({
                     </button>
                   </div>
                 </div>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', fontSize: 11.5 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <span className="muted">{bi('官方商店安装：', 'Official stores:')}</span>
-                    <button type="button" className="btn btn-sm btn-ghost" style={{ height: 24, padding: '0 8px' }} onClick={() => void openExternal(CHROME_STORE_URL)}>
-                      <ExternalLink size={11} /> Chrome
-                    </button>
-                    <button type="button" className="btn btn-sm btn-ghost" style={{ height: 24, padding: '0 8px' }} onClick={() => void openExternal(EDGE_STORE_URL)}>
-                      <ExternalLink size={11} /> Edge
-                    </button>
-                    <button type="button" className="btn btn-sm btn-ghost" style={{ height: 24, padding: '0 8px' }} onClick={() => void openExternal(FIREFOX_STORE_URL)}>
-                      <ExternalLink size={11} /> Firefox AMO
-                    </button>
+                {onInstallFromStore && !state.extensionStatus?.online ? (
+                  <ExtensionStoreInstallBar
+                    state={state}
+                    bi={bi}
+                    busy={busy}
+                    onInstallFromStore={onInstallFromStore}
+                    onStartBrowserPairing={onStartBrowserPairing}
+                  />
+                ) : (
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', fontSize: 11.5 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <span className="muted">{bi('官方商店安装：', 'Official stores:')}</span>
+                      <button type="button" className="btn btn-sm btn-ghost" style={{ height: 24, padding: '0 8px' }} onClick={() => onInstallFromStore ? onInstallFromStore('chrome', false) : void openExternal(CHROME_STORE_URL)}>
+                        <ExternalLink size={11} /> Chrome
+                      </button>
+                      <button type="button" className="btn btn-sm btn-ghost" style={{ height: 24, padding: '0 8px' }} onClick={() => onInstallFromStore ? onInstallFromStore('edge', false) : void openExternal(EDGE_STORE_URL)}>
+                        <ExternalLink size={11} /> Edge
+                      </button>
+                      <button type="button" className="btn btn-sm btn-ghost" style={{ height: 24, padding: '0 8px' }} onClick={() => onInstallFromStore ? onInstallFromStore('firefox', false) : void openExternal(FIREFOX_STORE_URL)}>
+                        <ExternalLink size={11} /> Firefox AMO
+                      </button>
+                    </div>
                   </div>
+                )}
+                <div style={{ fontSize: 11.5 }}>
                   <span className="muted">
                     {bi(
                       'macOS Safari 不支持 PAC 扩展分流，请改用「多账号隔离空间」启动独立窗口。',
@@ -1297,12 +1406,16 @@ export function WorkspacesView({
                 <button
                   type="button"
                   className="btn btn-sm"
-                  disabled={busy !== null || !effectivePacLine || filteredSitePresets.length === 0}
+                  disabled={busy !== null || !effectivePacLine || visibleSitePresets.length === 0}
                   onClick={() => void handleToggleAllFilteredSites()}
                 >
-                  {allFilteredCheckedOnCurrentLine
-                    ? bi('取消全选当前列表', 'Uncheck Filtered')
-                    : bi('一键全选当前列表', 'Tick All Filtered')}
+                  {allVisibleCheckedOnCurrentLine
+                    ? hiddenSitePresetCount > 0
+                      ? bi(`取消当前显示 (${visibleSitePresets.length})`, `Uncheck Visible (${visibleSitePresets.length})`)
+                      : bi('取消全选当前列表', 'Uncheck Filtered')
+                    : hiddenSitePresetCount > 0
+                      ? bi(`一键勾选当前显示 (${visibleSitePresets.length})`, `Tick Visible (${visibleSitePresets.length})`)
+                      : bi('一键全选当前列表', 'Tick All Filtered')}
                 </button>
                 <div style={{ position: 'relative', minWidth: 180, maxWidth: 250, flex: '0 1 230px' }}>
                   <Search
@@ -1811,9 +1924,13 @@ export function WorkspacesView({
                         title={pack.domains.join(', ')}
                         onClick={() => {
                           if (allActive) {
-                            void Promise.all(
-                              pack.domains.map((d) => onRemoveDirectDomain?.(d)),
-                            )
+                            if (onRemoveDirectDomains) {
+                              void onRemoveDirectDomains(pack.domains)
+                            } else {
+                              void Promise.all(
+                                pack.domains.map((d) => onRemoveDirectDomain?.(d)),
+                              )
+                            }
                           } else {
                             void onAddDirectDomains?.(pack.domains)
                           }
@@ -1867,7 +1984,7 @@ export function WorkspacesView({
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                     {(config.smartRouter?.directDomains ?? []).map((dom) => (
                       <span key={dom} className="pill mono" style={{ gap: 5 }}>
-                        🏠 {dom}
+                        🏠 {maskFreeTextIpsAndPorts(dom, masked)}
                         <button
                           type="button"
                           style={{
@@ -1907,13 +2024,15 @@ export function WorkspacesView({
                   <button
                     type="button"
                     className="btn btn-sm"
-                    disabled={!bypassInput.trim() || busy !== null}
+                    disabled={splitCustomPacTargets(bypassInput).length === 0 || busy !== null}
                     onClick={() => {
-                      const dom = bypassInput.trim()
-                      if (!dom) return
-                      void onAddBypassDomain(dom)
-                        .then(() => setBypassInput(''))
-                        .catch(() => {})
+                      const targets = splitCustomPacTargets(bypassInput)
+                      if (targets.length === 0) return
+                      const op =
+                        targets.length > 1 && onBatchAddBypassDomains
+                          ? onBatchAddBypassDomains(targets)
+                          : onAddBypassDomain(targets[0])
+                      void op.then(() => setBypassInput('')).catch(() => {})
                     }}
                   >
                     <Plus size={12} />
@@ -1921,7 +2040,7 @@ export function WorkspacesView({
                   </button>
                   {(config.bypassDomains ?? []).map((dom) => (
                     <span key={dom} className="pill mono" style={{ gap: 5 }}>
-                      {dom}
+                      {maskFreeTextIpsAndPorts(dom, masked)}
                       <button
                         type="button"
                         style={{
@@ -2732,7 +2851,7 @@ export function WorkspacesView({
                   className="btn btn-primary btn-sm"
                   onClick={() => {
                     setPresetsModalOpen(false)
-                    setOpen(true)
+                    handleOpenCustom()
                   }}
                 >
                   <Plus size={12} />
@@ -2975,10 +3094,23 @@ export function WorkspacesView({
               </div>
             )}
 
-            {kind === 'app' && (
+            {(kind === 'app' || kind === 'terminal') && (
               <div className="field">
-                <label>{bi('应用可执行路径或命令（Cursor 留空时自动检测常见安装路径）', 'App Executable / Command (Cursor auto-detected if blank)')}</label>
-                <input className="input" value={appCommand} onChange={(e) => setAppCommand(e.target.value)} placeholder="C:\Users\...\Programs\cursor\Cursor.exe" />
+                <label>
+                  {kind === 'terminal'
+                    ? bi('CLI 启动命令或路径（留空时按预置自动使用）', 'CLI Command or Path (uses preset default if blank)')
+                    : bi('应用可执行路径或命令（Cursor 留空时自动检测常见安装路径）', 'App Executable / Command (Cursor auto-detected if blank)')}
+                </label>
+                <input
+                  className="input"
+                  value={appCommand}
+                  onChange={(e) => setAppCommand(e.target.value)}
+                  placeholder={
+                    kind === 'terminal'
+                      ? 'codex / opencode / pi / claude'
+                      : 'C:\\Users\\...\\Programs\\cursor\\Cursor.exe'
+                  }
+                />
               </div>
             )}
 

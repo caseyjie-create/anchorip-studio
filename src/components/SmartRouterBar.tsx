@@ -73,6 +73,8 @@ export function SmartRouterBar({
   const [snippet, setSnippet] = useState<WslBridgeSnippet | null>(null)
   const [snippetTab, setSnippetTab] = useState<'wsl' | 'ps' | 'docker' | 'qr'>('wsl')
 
+  const directDomainsKey = (settings.directDomains ?? []).join('\n')
+
   useEffect(() => {
     setPortText(String(settings.listenPort || 18100))
     setFallbackMode(settings.fallbackMode || 'upstreamOrDirect')
@@ -88,7 +90,7 @@ export function SmartRouterBar({
     settings.fallbackMode,
     settings.bypassDomesticDirect,
     settings.tunBypassDirect,
-    settings.directDomains,
+    directDomainsKey,
     settings.allowWslDockerBridge,
     settings.lanShare,
     settings.lanUsername,
@@ -126,46 +128,18 @@ export function SmartRouterBar({
 
   const handleToggleEnabled = async () => {
     const nextEnabled = !settings.enabled
-    const parsedPort = Number(portText)
-    if (!Number.isInteger(parsedPort) || parsedPort < 1024 || parsedPort > 65535) {
-      onNotify('error', bi('总口端口须在 1024–65535 之间', 'Port must be 1024–65535'))
-      return
-    }
-    if (lanShare && lanPass.trim().length > 0 && lanPass.trim().length < 4) {
-      onNotify(
-        'error',
-        bi('局域网共享密码至少 4 位（或留空自动生成）', 'LAN password must be at least 4 characters (or leave empty)'),
-      )
-      return
-    }
+    const savedPort = settings.listenPort || 18100
     const nextLanPass =
-      lanShare && !lanPass.trim()
+      settings.lanShare && (!settings.lanPassword || settings.lanPassword.trim().length < 4)
         ? generateLanPassword(10)
-        : lanPass.trim()
-    if (lanShare && !lanPass.trim()) {
-      setLanPass(nextLanPass)
-    }
-    const nextDispPort = masked ? '••••' : String(parsedPort)
-    const parsedDirectDomains = Array.from(
-      new Set(
-        directDomainsText
-          .split(/[\r\n,;，；\s]+/)
-          .map((d) => d.trim().toLowerCase())
-          .filter(Boolean),
-      ),
-    )
+        : settings.lanPassword ?? null
+    const nextDispPort = masked ? '••••' : String(savedPort)
     await applySettings(
       {
+        ...settings,
         enabled: nextEnabled,
-        listenPort: parsedPort,
-        fallbackMode,
-        bypassDomesticDirect,
-        tunBypassDirect,
-        directDomains: parsedDirectDomains,
-        allowWslDockerBridge: allowWsl,
-        lanShare,
-        lanUsername: lanShare ? lanUser.trim() || 'anchor' : settings.lanUsername ?? null,
-        lanPassword: lanShare ? nextLanPass : settings.lanPassword ?? null,
+        listenPort: savedPort,
+        lanPassword: nextLanPass,
       },
       nextEnabled
         ? bi(

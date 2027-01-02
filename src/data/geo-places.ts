@@ -216,3 +216,38 @@ export function maskFreeTextIpsAndPorts(
     )
   return maskAllPorts ? out.replace(/:(\d{2,5})\b/g, ':••••') : out
 }
+
+export function maskProxyUrlDisplay(raw: string | null | undefined, masked: boolean): string {
+  if (!raw) return '—'
+  const text = raw.trim()
+  if (!text) return '—'
+  const match = /^([a-z][a-z0-9+.-]*:\/\/)?(?:([^/@\s]+)@)?(\[[^\]]+\]|[^:/?\s#]+)(?::(\d{1,5}))?(.*)$/i.exec(text)
+  if (!match) {
+    return masked ? '•••' : text
+  }
+  const [, scheme = '', userinfo, host, port, rest = ''] = match
+  const isLoopback =
+    host === '127.0.0.1' ||
+    host.toLowerCase() === 'localhost' ||
+    host === '[::1]' ||
+    host === '::1'
+  let maskedUser = ''
+  if (userinfo) {
+    if (masked) {
+      maskedUser = '•••@'
+    } else {
+      const colonIdx = userinfo.indexOf(':')
+      maskedUser = colonIdx >= 0 ? `${userinfo.slice(0, colonIdx)}:***@` : `${userinfo}@`
+    }
+  }
+  const displayHost = masked
+    ? isLoopback
+      ? host
+      : host.startsWith('[')
+        ? '[•••]'
+        : '•••'
+    : host
+  const displayPort = port ? (masked ? ':••••' : `:${port}`) : ''
+  const displayRest = masked && rest ? '/•••' : rest
+  return `${scheme}${maskedUser}${displayHost}${displayPort}${displayRest}`
+}

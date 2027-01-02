@@ -13,7 +13,7 @@
 [![Zero VPN Core](https://img.shields.io/badge/Architecture-Zero%20VPN%20Core%20%7C%20Zero%20SysProxy%20Hijack-0ea5e9)](#核心安全与合规红线)
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0-64748b)](./LICENSE)
 
-⬇️ **[⚡ Windows x64 (v1.3.5)](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.5/AnchorIP-Studio_1.3.5_x64-setup.exe)** · **[🍎 macOS Apple Silicon (v1.3.5)](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.5/AnchorIP-Studio_1.3.5_aarch64.dmg)** · **[💻 macOS Intel (v1.3.5)](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.5/AnchorIP-Studio_1.3.5_x64.dmg)** · **[扩展、更新说明与 SHA-256](https://github.com/caseyjie-create/anchorip-studio/releases/tag/v1.3.5)**
+⬇️ **[⚡ Windows x64 (v1.3.6)](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.6/AnchorIP-Studio_1.3.6_x64-setup.exe)** · **[🍎 macOS Apple Silicon (v1.3.6)](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.6/AnchorIP-Studio_1.3.6_aarch64.dmg)** · **[💻 macOS Intel (v1.3.6)](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.6/AnchorIP-Studio_1.3.6_x64.dmg)** · **[扩展、更新说明与 SHA-256](https://github.com/caseyjie-create/anchorip-studio/releases/tag/v1.3.6)**
 
 🍺 **macOS 一行无弹窗安装（Homebrew）**：`brew install --cask caseyjie-create/tap/anchorip-studio`
 
@@ -30,7 +30,7 @@
 </p>
 
 > [!TIP]
-> **v1.3.5 更新（UI 4.0）** · 全新 3 组 8 栏 + 底部系统设置导航（含 `v1.4` 路由器常驻网关预告栏），新增本机运行中软件真走流体检雷达、Google Antigravity（反重力）及 AI 桌面客户端一键固定 IP 接管（39 站预设）、Chrome/Edge/Firefox 免码一键配对与离线防裸奔锁、监控页智能诊断空态及跨平台 `⌘K`/`zsh` 适配。[查看完整更新说明](./CHANGELOG.md) · [查看全部功能](https://anchor-ip.cc/features/)
+> **v1.3.6 更新** · 常用网站预置扩容至 **97 组**、AI 桌面客户端与 CLI 智能体接管扩容至 **28 款**（新增 Codex、OpenCode `--standalone`、Pi Agent `PI_PROXY_URL` 等）；新增 `+ 添加自定义客户端` 与 `+ 自定义网站/组` 弹窗、`:18100` 原生国内直连与 **穿透 Clash TUN / Fake-IP 物理真直连**、三大官方扩展商店一键直达条，以及 **16 组防漏与分流安全审计加固**。[查看完整更新说明](./CHANGELOG.md) · [查看全部功能](https://anchor-ip.cc/features/)
 
 ---
 
@@ -104,7 +104,7 @@ flowchart LR
 
 - **单端口智能分流总口（`127.0.0.1:18100`）**：单口同时支持 HTTP 与 SOCKS5，基于 TLS SNI / Host 按你的勾选规则自动将流量派发到对应静态住宅专线，未命中流量回落原网络不消耗按量住宅 GB；若命中的固定专线处于漂移暂停态，严格执行 **Fail-Closed 拒绝降级**；
 - **WSL2 / Docker 一键桥接**：自动探测宿主机 WSL2 虚拟子网，一键复制 Bash / PowerShell / `host.docker.internal:18100` 片段，仅放行虚拟桥接子网绝不公网裸奔；
-- **38 常用网站 + 16 桌面软件一键勾选（含官方 CIDR）**：Claude / Anthropic 已内置全部域名与官方入站 IPv4 网段（`160.79.104.0/23`、`153.61.224.0/22`）；支持 **规则录制器** 抓漏、**15 分钟 / 1 小时临时域名改道** 与云端/本地 JSON 热更新；
+- **97 常用网站 + 25 桌面软件一键勾选（含官方 CIDR）**：Claude / Anthropic 已内置全部域名与官方入站 IPv4 网段（`160.79.104.0/23`、`153.61.224.0/22`）；支持 **规则录制器** 抓漏、**15 分钟 / 1 小时临时域名改道**、**自定义网站/组** 与云端/本地 JSON 热更新；
 - **只读共存 + 零部署 SSH 三跳**：自动只读嗅探 **Clash Verge Rev / Mihomo / v2rayN / FlClash / Surge / Sing-box** 端口并支持主/备 40ms 自动热切；白名单三跳场景支持内置纯 Rust **`russh` 零部署 SSH 跳板**（无需在 VPS 安装任何代理服务端）。
 
 <p align="center">
@@ -183,12 +183,12 @@ flowchart LR
 ## 🚀 快速上手（60 秒按场景跑通）
 
 1. **下载安装**：
-   - **Windows x64**：点此 **[⚡ 下载 v1.3.5（内置 WebView2 引导程序）](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.5/AnchorIP-Studio_1.3.5_x64-setup.exe)**，或前往 [官网下载页](https://anchor-ip.cc/download/) / [GitHub Releases](https://github.com/caseyjie-create/anchorip-studio/releases/latest)（无需管理员权限）。
-   - **macOS（Apple Silicon M1–M4 / Intel）**：推荐用 Homebrew 一行丝滑安装（自动清理隔离属性、免 Gatekeeper 报错）：`brew install --cask caseyjie-create/tap/anchorip-studio`；也可直接下载 **[M1–M4 DMG](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.5/AnchorIP-Studio_1.3.5_aarch64.dmg)** / **[Intel DMG](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.5/AnchorIP-Studio_1.3.5_x64.dmg)**，如 macOS 15 Sequoia 提示「已损坏」，拖入「应用程序」后执行一次 `xattr -cr "/Applications/AnchorIP Studio.app"` 即可正常打开。
+   - **Windows x64**：点此 **[⚡ 下载 v1.3.6（内置 WebView2 引导程序）](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.6/AnchorIP-Studio_1.3.6_x64-setup.exe)**，或前往 [官网下载页](https://anchor-ip.cc/download/) / [GitHub Releases](https://github.com/caseyjie-create/anchorip-studio/releases/latest)（无需管理员权限）。
+   - **macOS（Apple Silicon M1–M4 / Intel）**：推荐用 Homebrew 一行丝滑安装（自动清理隔离属性、免 Gatekeeper 报错）：`brew install --cask caseyjie-create/tap/anchorip-studio`；也可直接下载 **[M1–M4 DMG](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.6/AnchorIP-Studio_1.3.6_aarch64.dmg)** / **[Intel DMG](https://github.com/caseyjie-create/anchorip-studio/releases/download/v1.3.6/AnchorIP-Studio_1.3.6_x64.dmg)**，如 macOS 15 Sequoia 提示「已损坏」，拖入「应用程序」后执行一次 `xattr -cr "/Applications/AnchorIP Studio.app"` 即可正常打开。
 2. **接入第一条静态住宅 IP**：点击「添加专线」，粘贴任意代理格式（`socks5://...`、`http://...`、`ip:port:user:pass`）；已有 Clash / Mihomo / v2rayN 选 **常规两跳（免买跳板 VPS）**，海外网络直接选 **直连模式**，自动完成 5 项纯净度验货并开启精确 IP 锁。
 3. **按你的高频场景任选一条路线**：
    - **路线 A（Cursor / Safari / CLI / WSL2 / Docker 全机零 PAC 分流）**：在「分流与场景」顶部开启 **`:18100` 智能分流总口**，勾选 Claude / ChatGPT 等站点，指向 `http://127.0.0.1:18100` 或终端执行 `anchor run -- claude`；
-   - **路线 B（日常浏览器按站分流）**：可直接前往 **[Google Chrome 官方扩展商店](https://chromewebstore.google.com/detail/kdpogkpgcchbcicaajdnbofbdhndmjph)**、**[Microsoft Edge 官方扩展商店](https://microsoftedge.microsoft.com/addons/detail/lhnegbihpbapcfdmopedepihpfmchapl)** 或 **[Mozilla Firefox 官方扩展商店 (AMO)](https://addons.mozilla.org/firefox/addon/anchorip-container-router/)** 一键安装（亦可在 [Releases](https://github.com/caseyjie-create/anchorip-studio/releases/latest) 下载离线包；[Chrome / Edge MV3 源码](./packages/browser-extension) / [Firefox 多容器源码](./packages/firefox-extension)），免码一键配对即自动同步全部 39 站规则；
+   - **路线 B（日常浏览器按站分流）**：可直接前往 **[Google Chrome 官方扩展商店](https://chromewebstore.google.com/detail/kdpogkpgcchbcicaajdnbofbdhndmjph)**、**[Microsoft Edge 官方扩展商店](https://microsoftedge.microsoft.com/addons/detail/lhnegbihpbapcfdmopedepihpfmchapl)** 或 **[Mozilla Firefox 官方扩展商店 (AMO)](https://addons.mozilla.org/firefox/addon/anchorip-container-router/)** 一键安装（亦可在 [Releases](https://github.com/caseyjie-create/anchorip-studio/releases/latest) 下载离线包；[Chrome / Edge MV3 源码](./packages/browser-extension) / [Firefox 多容器源码](./packages/firefox-extension)），免码一键配对即自动同步全部 97 组官方站规则与自定义网站组；
    - **路线 C（跨境多店 / AI Agent 自动化 / 矩阵）**：创建独立隔离浏览器（含快照与 Cookie 桥）、在设置中一键注册本地 MCP 给 Claude Code / Playwright 租借，或一键推送 `:18101+` 端口池至 AdsPower / 比特浏览器。
 
 ---

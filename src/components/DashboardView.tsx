@@ -35,6 +35,11 @@ import {
 import { OnboardingGuide } from './OnboardingGuide'
 import { formatProbeVerdict } from './PurityScorecard'
 import { RunningAppRadarCard } from './RunningAppRadarCard'
+import {
+  hasOnlineFixedLine,
+  pickPreferredStoreBrowser,
+  type ExtensionStoreBrowser,
+} from './ExtensionStoreInstallBar'
 
 function formatBytes(n: number) {
   if (n < 1024) return `${n} B`
@@ -92,6 +97,7 @@ export function DashboardView({
   onLaunchSandbox,
   onGoSettingsSection,
   onStartBrowserPairing,
+  onInstallFromStore,
   onLaunchAiClient,
   onRefreshRadar,
   onGoAiApps,
@@ -111,8 +117,18 @@ export function DashboardView({
   ) => Promise<{ line: FixedLineConfig; report: ProbeReport | null } | null>
   onCreateWorkspace: (ws: WorkspaceConfig) => Promise<WorkspaceConfig | null>
   onLaunchWorkspace: (id: string) => void
-  onBatchUpsertPacRules: (domains: string[], lineId: string, note?: string, onlyMissing?: boolean) => Promise<void>
-  onBatchDeletePacRules: (domains: string[], label?: string) => Promise<void>
+  onBatchUpsertPacRules: (
+    domains: string[],
+    lineId: string,
+    note?: string,
+    onlyMissing?: boolean,
+    presetId?: string | null,
+  ) => Promise<void>
+  onBatchDeletePacRules: (
+    domains: string[],
+    label?: string,
+    sourcePresetId?: string | null,
+  ) => Promise<void>
   onToggleLaunchAtLogin?: (enabled: boolean) => Promise<void>
   onCopyText: (text: string, label: string) => void
   onConfirmSwap: (lineId: string) => void
@@ -126,6 +142,7 @@ export function DashboardView({
   onLaunchSandbox?: (lineId: string) => void
   onGoSettingsSection?: (section: string) => void
   onStartBrowserPairing?: () => void
+  onInstallFromStore?: (kind: ExtensionStoreBrowser, viaFixedLine?: boolean) => void
   onLaunchAiClient?: (appId: string) => void
   onRefreshRadar?: () => void
   onGoAiApps?: () => void
@@ -335,6 +352,7 @@ export function DashboardView({
           onGoRoutingSites={onGoRoutingSites}
           onGoLines={onGoLines}
           onStartBrowserPairing={onStartBrowserPairing}
+          onInstallFromStore={onInstallFromStore}
           onGoAiApps={onGoAiApps}
         />
       )}
@@ -466,6 +484,9 @@ export function DashboardView({
           (i) => i.status === 'bypassing',
         )
         const extOnline = Boolean(state.extensionStatus?.online)
+        const extEverConnected = Boolean(state.extensionStatus?.everConnected)
+        const preferredBrowser = pickPreferredStoreBrowser(state)
+        const activeLineOnline = hasOnlineFixedLine(state)
         const clientsOk = extOnline && bypassingApps.length === 0
         return (
           <div
@@ -557,29 +578,48 @@ export function DashboardView({
                       ? bi(`${bypassingApps.length} 款软件绕过专线`, `${bypassingApps.length} bypassing`)
                       : extOnline
                         ? bi('扩展已连接 · 就绪', 'Extension online')
-                        : bi('浏览器扩展未连接', 'Extension unpaired')}
+                        : extEverConnected
+                          ? bi('扩展已安装 · 当前离线', 'Extension offline')
+                          : bi('未安装浏览器扩展', 'Extension not installed')}
                   </div>
                 </div>
               </div>
-              {!extOnline && onStartBrowserPairing ? (
-                <button
-                  type="button"
-                  className="btn btn-emerald btn-sm"
-                  style={{ flexShrink: 0 }}
-                  onClick={onStartBrowserPairing}
-                >
-                  {bi('配对', 'Pair')}
-                </button>
-              ) : bypassingApps.length > 0 && onGoAiApps ? (
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  style={{ flexShrink: 0 }}
-                  onClick={onGoAiApps}
-                >
-                  {bi('接管', 'Fix')}
-                </button>
-              ) : null}
+              <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+                {!extOnline && !extEverConnected && onInstallFromStore && (
+                  <button
+                    type="button"
+                    className="btn btn-emerald btn-sm"
+                    disabled={busy !== null}
+                    onClick={() =>
+                      onInstallFromStore(
+                        preferredBrowser,
+                        preferredBrowser === 'chrome' && activeLineOnline,
+                      )
+                    }
+                  >
+                    {bi('装插件', 'Install')}
+                  </button>
+                )}
+                {!extOnline && onStartBrowserPairing ? (
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${!extEverConnected && onInstallFromStore ? '' : 'btn-emerald'}`}
+                    style={{ flexShrink: 0 }}
+                    onClick={onStartBrowserPairing}
+                  >
+                    {bi('配对', 'Pair')}
+                  </button>
+                ) : bypassingApps.length > 0 && onGoAiApps ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    style={{ flexShrink: 0 }}
+                    onClick={onGoAiApps}
+                  >
+                    {bi('接管', 'Fix')}
+                  </button>
+                ) : null}
+              </div>
             </div>
           </div>
         )
@@ -1451,6 +1491,9 @@ export function DashboardView({
         bi={bi}
         onRefresh={onRefreshRadar}
         onStartBrowserPairing={onStartBrowserPairing}
+        onInstallFromStore={onInstallFromStore}
+        extensionStatus={state.extensionStatus}
+        hasActiveFixedLine={hasOnlineFixedLine(state)}
         onLaunchAiClient={onLaunchAiClient}
         onGoAiApps={onGoAiApps}
         compact
