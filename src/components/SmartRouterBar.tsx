@@ -62,6 +62,9 @@ export function SmartRouterBar({
   const [directDomainsText, setDirectDomainsText] = useState(
     (settings.directDomains ?? []).join(', '),
   )
+  const [tunBypassDirect, setTunBypassDirect] = useState(
+    settings.tunBypassDirect !== false,
+  )
   const [allowWsl, setAllowWsl] = useState(Boolean(settings.allowWslDockerBridge))
   const [lanShare, setLanShare] = useState(Boolean(settings.lanShare))
   const [lanUser, setLanUser] = useState(settings.lanUsername || 'anchor')
@@ -74,6 +77,7 @@ export function SmartRouterBar({
     setPortText(String(settings.listenPort || 18100))
     setFallbackMode(settings.fallbackMode || 'upstreamOrDirect')
     setBypassDomesticDirect(settings.bypassDomesticDirect !== false)
+    setTunBypassDirect(settings.tunBypassDirect !== false)
     setDirectDomainsText((settings.directDomains ?? []).join(', '))
     setAllowWsl(Boolean(settings.allowWslDockerBridge))
     setLanShare(Boolean(settings.lanShare))
@@ -83,6 +87,7 @@ export function SmartRouterBar({
     settings.listenPort,
     settings.fallbackMode,
     settings.bypassDomesticDirect,
+    settings.tunBypassDirect,
     settings.directDomains,
     settings.allowWslDockerBridge,
     settings.lanShare,
@@ -155,6 +160,7 @@ export function SmartRouterBar({
         listenPort: parsedPort,
         fallbackMode,
         bypassDomesticDirect,
+        tunBypassDirect,
         directDomains: parsedDirectDomains,
         allowWslDockerBridge: allowWsl,
         lanShare,
@@ -204,6 +210,7 @@ export function SmartRouterBar({
         listenPort: parsedPort,
         fallbackMode,
         bypassDomesticDirect,
+        tunBypassDirect,
         directDomains: parsedDirectDomains,
         allowWslDockerBridge: allowWsl,
         lanShare,

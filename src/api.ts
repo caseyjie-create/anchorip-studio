@@ -2199,6 +2199,7 @@ let previewState: DashboardState = {
       lanUsername: 'anchor',
       lanPassword: null,
       bypassDomesticDirect: true,
+      tunBypassDirect: true,
       directDomains: [],
     },
     aiClientPaths: {},
@@ -3997,4 +3998,63 @@ export async function setBuiltinAiClientPath(
     return
   }
   return invoke<void>('set_builtin_ai_client_path', { appId, path })
+}
+
+export async function addDirectDomains(domains: string[]): Promise<SmartRouterSettings> {
+  if (!isTauri()) {
+    const cur = previewState.config.smartRouter ?? {
+      enabled: true,
+      listenPort: 18100,
+      fallbackMode: 'upstreamOrDirect',
+      allowWslDockerBridge: false,
+      lanShare: false,
+      bypassDomesticDirect: true,
+      tunBypassDirect: true,
+      directDomains: [],
+    }
+    const existing = cur.directDomains ?? []
+    const merged = Array.from(
+      new Set([
+        ...existing,
+        ...domains.map((d) => d.trim().toLowerCase()).filter(Boolean),
+      ]),
+    )
+    const next: SmartRouterSettings = { ...cur, directDomains: merged }
+    previewState = {
+      ...previewState,
+      config: { ...previewState.config, smartRouter: next },
+    }
+    return next
+  }
+  return invoke<SmartRouterSettings>('add_direct_domains', { domains })
+}
+
+export async function removeDirectDomain(domain: string): Promise<SmartRouterSettings> {
+  if (!isTauri()) {
+    const norm = domain.trim().toLowerCase()
+    const cur = previewState.config.smartRouter!
+    const next: SmartRouterSettings = {
+      ...cur,
+      directDomains: (cur.directDomains ?? []).filter((d) => d.toLowerCase() !== norm),
+    }
+    previewState = {
+      ...previewState,
+      config: { ...previewState.config, smartRouter: next },
+    }
+    return next
+  }
+  return invoke<SmartRouterSettings>('remove_direct_domain', { domain })
+}
+
+export async function clearDirectDomains(): Promise<SmartRouterSettings> {
+  if (!isTauri()) {
+    const cur = previewState.config.smartRouter!
+    const next: SmartRouterSettings = { ...cur, directDomains: [] }
+    previewState = {
+      ...previewState,
+      config: { ...previewState.config, smartRouter: next },
+    }
+    return next
+  }
+  return invoke<SmartRouterSettings>('clear_direct_domains')
 }

@@ -170,6 +170,52 @@ test('buildLocalPacFromStatus handles IPv6 brackets, ::ffff unwrapping, undersco
   assert.equal(evaluatePac(pacScript, 'https://ipwho.is/', 'ipwho.is'), 'PROXY 127.0.0.1:18104')
 })
 
+test('buildLocalPacFromStatus routes explicit directDomains through Smart Router for TUN/Fake-IP bypass', () => {
+  const baseStatus = {
+    lines: [{ id: 'line-us', name: 'US-01', localPort: 18101, enabled: true, standby: false }],
+    snapshots: [{ lineId: 'line-us', gateState: 'active', listening: true }],
+    bypassHeavyDomains: false,
+    bypassDomains: [],
+    pacRules: [{ domain: '115.com', lineId: 'line-us', enabled: true }],
+    directDomains: ['115.com', '115cdn.net'],
+  }
+
+  // With Smart Router listening + tunBypassDirect enabled -> loop back via :18100 so gateway binds physical NIC
+  const tunOn = pacBuilder.buildLocalPacFromStatus({
+    ...baseStatus,
+    tunBypassDirect: true,
+    smartRouter: { listening: true, listenPort: 18100 },
+  })
+  assert.equal(
+    evaluatePac(tunOn.pacScript, 'https://dl.115cdn.net/file.mkv', 'dl.115cdn.net'),
+    'PROXY 127.0.0.1:18100; DIRECT',
+  )
+  assert.equal(
+    evaluatePac(tunOn.pacScript, 'https://115.com/', '115.com'),
+    'PROXY 127.0.0.1:18100; DIRECT',
+  )
+
+  // With Smart Router offline or tunBypassDirect=false -> falls back to plain DIRECT
+  const srOff = pacBuilder.buildLocalPacFromStatus({
+    ...baseStatus,
+    tunBypassDirect: true,
+    smartRouter: { listening: false, listenPort: 18100 },
+  })
+  assert.equal(
+    evaluatePac(srOff.pacScript, 'https://dl.115cdn.net/file.mkv', 'dl.115cdn.net'),
+    'DIRECT',
+  )
+  const tunOff = pacBuilder.buildLocalPacFromStatus({
+    ...baseStatus,
+    tunBypassDirect: false,
+    smartRouter: { listening: true, listenPort: 18100 },
+  })
+  assert.equal(
+    evaluatePac(tunOff.pacScript, 'https://dl.115cdn.net/file.mkv', 'dl.115cdn.net'),
+    'DIRECT',
+  )
+})
+
 function runScript(path, context) {
   const source = fs.readFileSync(new URL('../packages/' + path, import.meta.url), 'utf8')
   return vm.runInContext(source, context, { filename: path })

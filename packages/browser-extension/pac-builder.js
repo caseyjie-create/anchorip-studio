@@ -211,6 +211,11 @@
     const tempRoutes = Array.isArray(status?.tempRoutes) ? status.tempRoutes : []
     const bypassDomains = Array.isArray(status?.bypassDomains) ? status.bypassDomains : []
     const bypassHeavy = status?.bypassHeavyDomains !== false
+    const directDomains = Array.isArray(status?.directDomains) ? status.directDomains : []
+    const srPort =
+      status?.tunBypassDirect !== false && status?.smartRouter?.listening
+        ? validLocalPort(status.smartRouter.listenPort)
+        : 0
 
     const snapByLineId = new Map()
     for (const s of snapshots) {
@@ -260,6 +265,23 @@
       // A cached PAC must expire the override even when the local API is offline.
       const test = expires === null ? cond : `Date.now() < ${expires} && (${cond})`
       rulesJs.push(`  if (${test}) return 'PROXY 127.0.0.1:${targetPort}'; // temp override`)
+    }
+
+    // 1.5 Explicit Physical NIC Direct rules (when Smart Router is listening and TUN-bypass is on,
+    // route hostname through loopback Smart Router so it bypasses Clash Fake-IP / TUN adapters!)
+    const directSet = new Set()
+    for (const d of directDomains) {
+      const clean = normalizeRuleTarget(d)
+      if (clean) directSet.add(clean)
+    }
+    for (const target of Array.from(directSet).sort()) {
+      const cond = pacConditionForRule(target)
+      if (!cond) continue
+      if (srPort > 0) {
+        rulesJs.push(`  if (${cond}) return 'PROXY 127.0.0.1:${srPort}; DIRECT'; // physical direct`)
+      } else {
+        rulesJs.push(`  if (${cond}) return 'DIRECT'; // physical direct`)
+      }
     }
 
     // 2. Direct bypass domains (heavy updates + user bypass)

@@ -15,7 +15,8 @@
 use crate::dial::{dial_direct_only, dial_for_line, dial_upstream_or_direct, ensure_no_self_loop};
 use crate::domain_guard::{
     DEFAULT_GATEWAY_HEAVY_UPDATE_DOMAINS, DomainGuardDecision, is_loopback_host,
-    match_domestic_direct_domain, normalize_rule_pattern, normalize_target_host, rule_matches_host,
+    match_custom_direct_domain, match_domestic_direct_domain, normalize_rule_pattern,
+    normalize_target_host, rule_matches_host,
 };
 use crate::manager::{LineRuntime, RunningLine};
 use crate::process::lookup_local_process;
@@ -235,6 +236,14 @@ pub fn evaluate_smart_route(
         }
     }
 
+    // Explicit user-pinned Physical NIC Direct rules (e.g. 115cdn.net / custom CDNs)
+    // take effect even when built-in `bypass_domestic_direct` is toggled off.
+    if let Some(matched) = match_custom_direct_domain(&host, &policy.direct_domains) {
+        return SmartRouteDecision::DirectDomestic {
+            matched_rule: matched,
+        };
+    }
+
     if policy.bypass_heavy_domains {
         for heavy in DEFAULT_GATEWAY_HEAVY_UPDATE_DOMAINS {
             if rule_matches_host(&host, heavy) {
@@ -263,7 +272,7 @@ pub fn evaluate_smart_route(
     }
 
     if policy.bypass_domestic_direct
-        && let Some(matched) = match_domestic_direct_domain(&host, &policy.direct_domains)
+        && let Some(matched) = match_domestic_direct_domain(&host, &[])
     {
         return SmartRouteDecision::DirectDomestic {
             matched_rule: matched,
@@ -1946,11 +1955,36 @@ mod tests {
         );
         let disabled_domestic = SmartRouterPolicy {
             bypass_domestic_direct: false,
-            ..policy
+            ..policy.clone()
         };
         assert_eq!(
             evaluate_smart_route(&disabled_domestic, "www.qq.com", 443, now),
             SmartRouteDecision::Fallback
+        );
+        // Built-in 115cdn.net routes DirectDomestic when bypass_domestic_direct is enabled
+        assert_eq!(
+            evaluate_smart_route(&policy, "dl.115cdn.net", 443, now),
+            SmartRouteDecision::DirectDomestic {
+                matched_rule: "115cdn.net".to_owned()
+            }
+        );
+        // Explicit user direct_domains works even when bypass_domestic_direct is false
+        let custom_direct = SmartRouterPolicy {
+            bypass_domestic_direct: false,
+            direct_domains: vec!["dl.115cdn.net".to_owned(), "custom-direct.example.com".to_owned()],
+            ..policy
+        };
+        assert_eq!(
+            evaluate_smart_route(&custom_direct, "dl.115cdn.net", 443, now),
+            SmartRouteDecision::DirectDomestic {
+                matched_rule: "dl.115cdn.net".to_owned()
+            }
+        );
+        assert_eq!(
+            evaluate_smart_route(&custom_direct, "cdn.custom-direct.example.com", 443, now),
+            SmartRouteDecision::DirectDomestic {
+                matched_rule: "custom-direct.example.com".to_owned()
+            }
         );
     }
 }

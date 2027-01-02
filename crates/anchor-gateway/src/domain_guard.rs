@@ -128,6 +128,31 @@ pub const DEFAULT_DOMESTIC_DIRECT_DOMAINS: &[&str] = &[
     "baichuan-ai.com",
     "aliyunpan.com",
     "123pan.com",
+    "123pan.cn",
+    "115.com",
+    "115cdn.net",
+    "115cdn.com",
+    "115img.com",
+    "anxia.com",
+    "baidupcs.com",
+    "aliyundrive.com",
+    "alipan.com",
+    "quark.cn",
+    "myquark.cn",
+    "139.com",
+    "xunlei.com",
+    "sandai.net",
+    "thundercdn.com",
+    "lanzou.com",
+    "lanzoui.com",
+    "lanzoux.com",
+    "lanzouv.com",
+    "lanzouy.com",
+    "ctfile.com",
+    "steamchina.com",
+    "clngaa.com",
+    "eccdnx.com",
+    "bscstorage.net",
 ];
 
 // Sorted, non-overlapping major Mainland China APNIC/CNNIC IPv4 blocks (network u32, prefix len).
@@ -304,6 +329,22 @@ pub fn is_likely_domestic_cn_ipv4(ip: IpAddr) -> bool {
         };
         (val & mask) == (net & mask)
     })
+}
+
+/// Matches explicit user-configured physical-direct rules (exact domain, subdomain, `*.domain`,
+/// single IP, or IPv4 CIDR). Rejects empty or loopback targets.
+pub fn match_custom_direct_domain(raw_host: &str, custom_direct: &[String]) -> Option<String> {
+    let host = normalize_target_host(raw_host);
+    if host.is_empty() || is_loopback_host(&host) {
+        return None;
+    }
+    for custom in custom_direct {
+        let pat = normalize_rule_pattern(custom);
+        if !pat.is_empty() && rule_matches_host(&host, &pat) {
+            return Some(pat);
+        }
+    }
+    None
 }
 
 pub fn match_domestic_direct_domain(raw_host: &str, extra_direct: &[String]) -> Option<String> {

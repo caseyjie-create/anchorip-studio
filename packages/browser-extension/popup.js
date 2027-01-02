@@ -228,6 +228,7 @@ function applyStaticLocale() {
   setText('bind-btn', 'Subdomain Only')
   setText('unbind-btn', 'Unbind')
   setText('temp-route-btn', '⏱ 15-Min Temp Route')
+  setText('direct-root-btn', '⚡ Physical Direct')
   setText('temp-clear-btn', 'Clear Temp')
   setText('sniff-title', 'Page Subdomain Leak Sniffer')
   setText('sniff-summary', 'Analyzes third-party hosts on the active tab locally on click. Never auto-uploads.')
@@ -603,6 +604,11 @@ async function refreshAll() {
           ? '🔴 Warning: Another proxy extension or policy controls browser proxy settings. Disable conflicting extensions and re-enable PAC.'
           : '🔴 严重警告：检测到 SwitchyOmega / ZeroOmega / 其他代理扩展或系统策略接管了浏览器代理设置，AnchorIP PAC 当前无法生效！请停用冲突的代理扩展后重新启用。'
         lockAlert.classList.remove('hidden')
+      } else if (obs.directMatched && !obs.tempOverride && !matched) {
+        verdictCard.className = 'card verdict-ok'
+        $('cur-match').textContent = IS_EN
+          ? `🏠 Physical NIC Direct (${obs.directMatched}) — bypasses TUN / Fake-IP`
+          : `🏠 物理网卡真直连（命中 ${obs.directMatched} · 绕过 TUN / Fake-IP）`
       } else if (obs.bypassedBy && !obs.tempOverride) {
         verdictCard.className = 'card verdict-warn'
         if (obs.overriddenPacRule) {
@@ -914,6 +920,17 @@ async function refreshSubdomainSniffer() {
       })
       actions.appendChild(addBtn)
 
+      const directBtn = document.createElement('button')
+      directBtn.className = 'mini-btn'
+      directBtn.textContent = IS_EN ? 'Direct' : '直连'
+      directBtn.title = IS_EN
+        ? `Pin ${extractRootDomain(h) || h} to Physical NIC Direct (bypasses Clash TUN / Fake-IP)`
+        : `将 ${extractRootDomain(h) || h} 设为物理真直连（绕过 Clash TUN / Fake-IP）`
+      directBtn.addEventListener('click', () => {
+        void pinDirectDomain(extractRootDomain(h) || h)
+      })
+      actions.appendChild(directBtn)
+
       if (canSuggest) {
         const sugBtn = document.createElement('button')
         sugBtn.className = 'mini-btn'
@@ -1033,8 +1050,45 @@ async function bindTargetDomain(targetDomain) {
   }
 }
 
+async function pinDirectDomain(target) {
+  if (!target) return showMsg(IS_EN ? 'Cannot set direct rule for this tab' : '当前标签页无法设为物理直连', true)
+  try {
+    const existing = Array.isArray(latestStatus?.directDomains) ? latestStatus.directDomains : []
+    const already = existing.some((d) => String(d).toLowerCase() === target.toLowerCase())
+    if (already) {
+      await apiFetch(`/api/v1/direct-domains?domain=${encodeURIComponent(target)}`, {
+        method: 'DELETE',
+      })
+      await syncAndApplyLocalPac(true)
+      showMsg(
+        IS_EN
+          ? `Removed ${target} from Physical NIC Direct.`
+          : `已将 ${target} 移出物理真直连列表`,
+      )
+    } else {
+      await apiFetch('/api/v1/direct-domains', {
+        method: 'POST',
+        body: JSON.stringify({ domain: target }),
+      })
+      await syncAndApplyLocalPac(true)
+      showMsg(
+        IS_EN
+          ? `⚡ ${target} pinned to Physical NIC Direct (bypasses TUN / Fake-IP).`
+          : `⚡ 已将 ${target} 设为物理网卡真直连（绕过 Clash TUN / Fake-IP）`,
+      )
+    }
+    await refreshAll()
+  } catch (err) {
+    showMsg(err.message, true)
+  }
+}
+
 $('bind-root-btn').addEventListener('click', () => {
   void bindTargetDomain(currentRootDomain || currentDomain)
+})
+
+$('direct-root-btn')?.addEventListener('click', () => {
+  void pinDirectDomain(currentRootDomain || currentDomain)
 })
 
 $('bind-btn').addEventListener('click', () => {

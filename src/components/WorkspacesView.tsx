@@ -128,6 +128,10 @@ export function WorkspacesView({
   onBatchAddBypassDomains,
   onSyncLineWhitelist,
   onRemoveBypassDomain,
+  onToggleTunBypassDirect,
+  onAddDirectDomains,
+  onRemoveDirectDomain,
+  onClearDirectDomains,
   onCreateShortcut,
   onClearCache,
   onOpenProfileDir,
@@ -174,6 +178,10 @@ export function WorkspacesView({
   onBatchAddBypassDomains?: (domains: string[]) => Promise<void>
   onSyncLineWhitelist?: (lineId: string, domains: string[]) => Promise<void>
   onRemoveBypassDomain: (domain: string) => Promise<void>
+  onToggleTunBypassDirect?: (enabled: boolean) => Promise<void>
+  onAddDirectDomains?: (domains: string[]) => Promise<void>
+  onRemoveDirectDomain?: (domain: string) => Promise<void>
+  onClearDirectDomains?: () => Promise<void>
   onCreateShortcut: (id: string) => void
   onClearCache: (id: string) => void
   onOpenProfileDir: (id: string) => void
@@ -214,7 +222,8 @@ export function WorkspacesView({
   const [pacDomain, setPacDomain] = useState('')
   const [pacNote, setPacNote] = useState('')
   const [showAllPacRules, setShowAllPacRules] = useState(false)
-  const [pacBottomTab, setPacBottomTab] = useState<'custom' | 'bypass'>('custom')
+  const [pacBottomTab, setPacBottomTab] = useState<'custom' | 'direct' | 'bypass'>('custom')
+  const [directInput, setDirectInput] = useState('')
   const [ruleToolsMenu, setRuleToolsMenu] = useState<ActionMenuStyle | null>(null)
   const [localEditorOpen, setLocalEditorOpen] = useState(false)
   const [localEditorText, setLocalEditorText] = useState('')
@@ -1551,10 +1560,10 @@ export function WorkspacesView({
             </div>
           </section>
 
-          {/* Unified 2-Tab Bottom Box: Custom Rules | Heavy-Domain Data Saver Bypass */}
+          {/* Unified 3-Tab Bottom Box: Custom Rules | Physical NIC Direct (Bypass TUN) | Heavy-Domain Data Saver Bypass */}
           <section className="gh-box">
-            <div className="gh-box-header" style={{ paddingTop: 0, paddingBottom: 0 }}>
-              <div className="gh-underline-tabs" style={{ borderBottom: 'none' }}>
+            <div className="gh-box-header" style={{ paddingTop: 0, paddingBottom: 0, flexWrap: 'wrap', gap: 6 }}>
+              <div className="gh-underline-tabs" style={{ borderBottom: 'none', flexWrap: 'wrap' }}>
                 <button
                   type="button"
                   className={`gh-underline-tab ${pacBottomTab === 'custom' ? 'active' : ''}`}
@@ -1563,6 +1572,15 @@ export function WorkspacesView({
                   <Plus size={13} />
                   <span>{bi('自定义域名 / IP / CIDR', 'Custom Domains & IPs')}</span>
                   <span className="gh-counter">{customPacRules.length}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`gh-underline-tab ${pacBottomTab === 'direct' ? 'active' : ''}`}
+                  onClick={() => setPacBottomTab('direct')}
+                >
+                  <Sparkles size={13} />
+                  <span>{bi('⚡ 物理真直连 (绕过 TUN)', 'Physical Direct (Bypass TUN)')}</span>
+                  <span className="gh-counter">{(config.smartRouter?.directDomains ?? []).length}</span>
                 </button>
                 <button
                   type="button"
@@ -1587,6 +1605,23 @@ export function WorkspacesView({
                       ? bi('只看自定义规则', 'Custom Only')
                       : bi(`查看全部明细 (${config.pacRules.length})`, `All Rules (${config.pacRules.length})`)}
                   </button>
+                ) : pacBottomTab === 'direct' ? (
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer' }}>
+                    <span className="muted">
+                      {bi(
+                        `穿透 TUN/Fake-IP（经 :${masked ? '••••' : (config.smartRouter?.listenPort || 18100)} 物理网卡）`,
+                        `Bypass TUN/Fake-IP (via :${masked ? '••••' : (config.smartRouter?.listenPort || 18100)})`,
+                      )}
+                    </span>
+                    <span className="ui-switch">
+                      <input
+                        type="checkbox"
+                        checked={config.smartRouter?.tunBypassDirect !== false}
+                        onChange={(e) => void onToggleTunBypassDirect?.(e.target.checked)}
+                      />
+                      <span className="ui-switch-track" />
+                    </span>
+                  </label>
                 ) : (
                   <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer' }}>
                     <span className="muted">{bi('自动排除 OS / Chrome 更新域', 'Auto-bypass OS updates')}</span>
@@ -1718,6 +1753,141 @@ export function WorkspacesView({
                   </div>
                 )}
               </>
+            ) : pacBottomTab === 'direct' ? (
+              <div className="gh-box-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div className="muted" style={{ fontSize: 12, lineHeight: 1.5 }}>
+                  {bi(
+                    '命中以下自定义域名/IP/网段时，浏览器 PAC 与智能总口均会强制绑定本机真实物理网卡并直连国内公共 DNS（223.5.5.5 / 119.29.29.29），彻底绕过 Clash TUN + Fake-IP（198.18.x.x）虚拟网卡减速，也不消耗固定住宅 IP 流量。',
+                    'Matched domains/IPs/CIDRs bind outbound sockets directly to your physical NIC and resolve via public DNS (223.5.5.5), completely bypassing Clash TUN + Fake-IP (198.18.x.x) and metered residential proxies.',
+                  )}
+                </div>
+
+                {/* One-click Domestic Cloud Drive & High-Speed CDN Presets */}
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                  {(
+                    [
+                      {
+                        zh: '📦 115网盘全套',
+                        en: '📦 115 Cloud',
+                        domains: ['115.com', '115cdn.net', '115cdn.com', '115img.com', 'anxia.com'],
+                      },
+                      {
+                        zh: '☁️ 百度网盘',
+                        en: '☁️ Baidu Pan',
+                        domains: ['pan.baidu.com', 'baidupcs.com', 'pcs.baidu.com', 'yun.baidu.com'],
+                      },
+                      {
+                        zh: '⚡ 阿里云盘 / 夸克',
+                        en: '⚡ Alipan / Quark',
+                        domains: ['alipan.com', 'aliyundrive.com', 'aliyunpan.com', 'quark.cn', 'myquark.cn'],
+                      },
+                      {
+                        zh: '🚀 天翼 / 123 / 蓝奏 / 迅雷',
+                        en: '🚀 189 / 123 / Xunlei',
+                        domains: ['cloud.189.cn', 'ctyunxs.cn', '123pan.com', '123pan.cn', 'lanzoui.com', 'lanzoux.com', 'lanzouv.com', 'xunlei.com', 'sandai.net', 'thundercdn.com'],
+                      },
+                      {
+                        zh: '🎮 Steam / 游戏国内 CDN',
+                        en: '🎮 Steam CN CDN',
+                        domains: ['steamchina.com', 'clngaa.com', 'eccdnx.com', 'bscstorage.net', 'pvp.qq.com'],
+                      },
+                      {
+                        zh: '🎬 B站 / 抖音原画 CDN',
+                        en: '🎬 Bilibili / Douyin CDN',
+                        domains: ['bilibili.com', 'bilivideo.com', 'hdslb.com', 'douyin.com', 'douyincdn.com', 'douyinvod.com'],
+                      },
+                    ] as { zh: string; en: string; domains: string[] }[]
+                  ).map((pack) => {
+                    const activeSet = new Set(
+                      (config.smartRouter?.directDomains ?? []).map((d) => d.toLowerCase()),
+                    )
+                    const allActive = pack.domains.every((d) => activeSet.has(d))
+                    return (
+                      <button
+                        key={pack.zh}
+                        type="button"
+                        className={`btn btn-sm ${allActive ? 'btn-primary' : ''}`}
+                        disabled={busy !== null}
+                        title={pack.domains.join(', ')}
+                        onClick={() => {
+                          if (allActive) {
+                            void Promise.all(
+                              pack.domains.map((d) => onRemoveDirectDomain?.(d)),
+                            )
+                          } else {
+                            void onAddDirectDomains?.(pack.domains)
+                          }
+                        }}
+                      >
+                        {bi(pack.zh, pack.en)}
+                      </button>
+                    )
+                  })}
+                </div>
+
+                {/* Freeform Custom Physical Direct Input */}
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <input
+                    className="input mono"
+                    style={{ flex: '1 1 260px', minWidth: 0, minHeight: 28, fontSize: 12 }}
+                    value={directInput}
+                    onChange={(e) => setDirectInput(e.target.value)}
+                    placeholder={bi(
+                      '自由填写任意域名 / *.domain / IP / CIDR（逗号或换行批量，如 115cdn.net, nas.local.cn）',
+                      'Any domain / *.domain / IP / CIDR (comma or newline separated)',
+                    )}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={splitCustomPacTargets(directInput).length === 0 || busy !== null}
+                    onClick={() => {
+                      const targets = splitCustomPacTargets(directInput)
+                      if (targets.length === 0) return
+                      void onAddDirectDomains?.(targets).then(() => setDirectInput(''))
+                    }}
+                  >
+                    <Plus size={12} />
+                    {bi('添加物理真直连', 'Add Physical Direct')}
+                  </button>
+                  {(config.smartRouter?.directDomains ?? []).length > 0 && onClearDirectDomains && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      disabled={busy !== null}
+                      onClick={() => void onClearDirectDomains()}
+                    >
+                      <Trash2 size={12} />
+                      {bi('清空', 'Clear')}
+                    </button>
+                  )}
+                </div>
+
+                {(config.smartRouter?.directDomains ?? []).length > 0 && (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                    {(config.smartRouter?.directDomains ?? []).map((dom) => (
+                      <span key={dom} className="pill mono" style={{ gap: 5 }}>
+                        🏠 {dom}
+                        <button
+                          type="button"
+                          style={{
+                            border: 'none',
+                            background: 'transparent',
+                            cursor: 'pointer',
+                            padding: 0,
+                            display: 'inline-flex',
+                            color: 'inherit',
+                          }}
+                          title={bi('移除', 'Remove')}
+                          onClick={() => void onRemoveDirectDomain?.(dom)}
+                        >
+                          <X size={11} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
             ) : (
               <div className="gh-box-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 <div className="muted" style={{ fontSize: 12 }}>

@@ -54,6 +54,8 @@ pub struct SmartRouterSettings {
     pub lan_password: Option<String>,
     #[serde(default = "default_true")]
     pub bypass_domestic_direct: bool,
+    #[serde(default = "default_true")]
+    pub tun_bypass_direct: bool,
     #[serde(default)]
     pub direct_domains: Vec<String>,
 }
@@ -69,6 +71,7 @@ impl Default for SmartRouterSettings {
             lan_username: None,
             lan_password: None,
             bypass_domestic_direct: true,
+            tun_bypass_direct: true,
             direct_domains: Vec::new(),
         }
     }

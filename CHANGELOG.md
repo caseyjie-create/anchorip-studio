@@ -21,8 +21,10 @@ From `v1.3.3` onward, every GitHub Release automatically embeds the matching bil
   - AI 客户端页新增醒目「+ 添加自定义客户端」入口与虚线卡片，支持原生文件选择器（`.exe`/`.app`）、运行中进程列表一键拾取、自动内核识别（避免给非 Chromium 程序乱传 `--proxy-server` 导致闪退）及未检测内置项手动指定路径。
   - 网站分流页新增「+ 自定义网站/组」可视化弹窗，保存至 `routing_presets.local.json` 并通过本地 API 自动同步给浏览器扩展；新增「已启用」筛选、`已勾选置顶`、默认折叠长列表、空搜索一键加域名与响应式底部快捷添加栏。
   - CLI 智能体启动栏支持点选任意智能体并一键生成 `anchor run --smart -- <cmd>` 或 `NODE_USE_ENV_PROXY=1` 环境变量片段，已检测 CLI 支持直接拉起固定 IP 终端；CLI 新增 `--smart` 参数并补齐 `NO_PROXY=127.0.0.1,localhost,::1`。
-- **智能总口 `:18100` 原生「国内直连」引擎（修复 Codex 打开国内站异常）**：
-  - 新增 `DirectDomestic` 路由决策（内置 `.cn` 及 `qq.com` 等 100+ 国内常见域名与 CN IPv4 网段），**严格在显式固定专线规则之后评估**，绝不影响 Fail-Closed 熔断优先级；智能总口配置栏新增开关与补充直连域名输入框，流量监控台与雷达同步展示 `🏠 国内直连` 计数与筛选。
+- **智能总口 `:18100` 原生「国内直连 + 穿透 TUN/Fake-IP 物理真直连」引擎（修复 Codex 打开国内站异常 & 115网盘绕过虚拟网卡）**：
+  - 新增 `DirectDomestic` 路由决策（内置 `.cn`、`qq.com` 及 `115.com` / `115cdn.net` / `baidupcs.com` / `alipan.com` / `xunlei.com` 等常见国内域名、网盘 CDN 与 CN IPv4 网段），支持客户自由填写任意域名 / `*.domain` / IP / CIDR 强制直连。
+  - **穿透 Clash TUN / Fake-IP (`198.18.0.0/15`)**：`direct-domestic` 路径改为通过物理网卡直连国内公共 DNS（`223.5.5.5` / `119.29.29.29`，过滤 Fake-IP），并用 `IP_UNICAST_IF`（Windows）/ 源 IP 绑定（macOS）把 TCP Socket 直接绑到真实物理网卡出站；浏览器 PAC 开启「穿透 TUN/Fake-IP」时自动把自定义直连域送回 `:18100`。
+  - 「日常浏览器分流」底部新增 **`⚡ 物理真直连 (绕过 TUN)`** 专属页签（含 6 组一键国内网盘/CDN 胶囊与自由自定义输入）；浏览器扩展新增 `⚡ 物理真直连` 按钮与子域名嗅探行 `[直连]` 快捷按钮。
   - 新增只读检测 `~/.codex/config.toml` 沙盒网络限制提示，帮助排查 Codex 内置沙盒导致的国内站访问失败。
 - **底层修复**：修复 `:18100` 智能总口启动的客户端被 `collect_audit_targets` 误报旁路泄漏；补齐 macOS Surge `6152`/`6153` 与 `1087` 代理端口旁路识别及 `.app/Contents/MacOS/` 原生包名解析；全链路补充 `NODE_USE_ENV_PROXY=1` 与 `::1` 回环排除。
 
@@ -38,8 +40,11 @@ This release delivers a **massive preset catalog expansion, first-class custom c
   - Added prominent `+ Add Custom Client` modal with native `.exe`/`.app` file picker, running-process dropdown, automatic runtime strategy inspection (preventing `--proxy-server` crashes on non-Chromium apps), and manual path override for undetected built-ins.
   - Added visual `+ Custom Site Group` modal saved to `routing_presets.local.json` and synced to the browser extension (`customSiteBundles`), plus `Enabled` filter, `Pin ticked`, progressive preset folding, empty-search 1-click add, and responsive narrow-viewport quick-add bar.
   - Added interactive CLI agent runner bar with `anchor run --smart -- <cmd>` support, `NODE_USE_ENV_PROXY=1`, and `::1` in `NO_PROXY`; CLI gains `--smart`.
-- **Native Domestic Direct Engine on Smart Router `:18100`**:
-  - Added `DirectDomestic` routing (built-in `.cn`, `qq.com` + 100 domestic domains and CN IPv4 CIDRs) evaluated **strictly after explicit fixed-line rules** so Fail-Closed isolation is preserved. Added toggle, extra domain input, `🏠 Domestic Direct` traffic badge/filter, and read-only `~/.codex/config.toml` sandbox hint.
+- **Native Domestic Direct & Physical NIC TUN/Fake-IP Bypass Engine (`:18100`)**:
+  - Added `DirectDomestic` routing (built-in `.cn`, `qq.com`, plus domestic cloud-drive CDNs such as `115.com`, `115cdn.net`, `baidupcs.com`, `alipan.com`, `xunlei.com`, and CN IPv4 CIDRs), plus unrestricted custom user `directDomains` (domains, wildcards, IPs, CIDRs).
+  - **Bypasses Clash TUN / Fake-IP (`198.18.0.0/15`)**: resolves via a pure-Rust RFC 1035 DNS client bound to the physical NIC (`223.5.5.5` / `119.29.29.29`, filtering Fake-IP) and pins direct TCP sockets to the physical egress NIC (`IP_UNICAST_IF` on Windows, source IP bind on macOS). Browser PAC automatically routes custom `directDomains` through `:18100` when TUN-bypass is enabled.
+  - Added the **`⚡ Physical Direct (Bypass TUN)`** tab in Browser Rules (with 6 one-click cloud-drive/CDN preset packs & freeform custom input) and 1-click Physical Direct buttons in the browser extension popup and subdomain sniffer.
+  - Added read-only `~/.codex/config.toml` sandbox hint to diagnose domestic-site failures inside Codex.
 - **Underlying Bug Fixes**: Fixed `:18100` false-positive leak alarms in `collect_audit_targets`, added macOS Surge `6152`/`6153` & `1087` bypass detection plus `.app/Contents/MacOS/` native bundle parsing, and standardized `NODE_USE_ENV_PROXY=1` + `::1` loopback exclusions.
 
 ---

@@ -308,6 +308,14 @@ pub fn render_pac_script_with_temp(
     config: &StudioConfig,
     temp_routes: &[anchor_gateway::SmartRouteRule],
 ) -> String {
+    render_pac_script_full(config, temp_routes, None)
+}
+
+pub fn render_pac_script_full(
+    config: &StudioConfig,
+    temp_routes: &[anchor_gateway::SmartRouteRule],
+    sr_listening_port: Option<u16>,
+) -> String {
     let mut rules_js = Vec::new();
     let mut bypass_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     if config.bypass_heavy_domains {
@@ -356,6 +364,27 @@ pub fn render_pac_script_with_temp(
         rules_js.push(format!(
             "  if ({cond}) return 'PROXY 127.0.0.1:{target_port}'; // temp override"
         ));
+    }
+
+    // Explicit user-pinned Physical NIC Direct rules (when Smart Router is listening and
+    // `tun_bypass_direct` is enabled, bounce through loopback Smart Router to bypass TUN/Fake-IP).
+    let mut direct_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for d in &config.smart_router.direct_domains {
+        let clean = normalize_domain(d);
+        if !clean.is_empty() {
+            direct_set.insert(clean);
+        }
+    }
+    let effective_sr_port = sr_listening_port.filter(|&p| p > 0 && config.smart_router.tun_bypass_direct);
+    for target in &direct_set {
+        let cond = pac_condition_for_rule(target);
+        if let Some(p) = effective_sr_port {
+            rules_js.push(format!(
+                "  if ({cond}) return 'PROXY 127.0.0.1:{p}; DIRECT'; // physical direct"
+            ));
+        } else {
+            rules_js.push(format!("  if ({cond}) return 'DIRECT'; // physical direct"));
+        }
     }
 
     for target in &bypass_set {
@@ -596,7 +625,9 @@ async fn handle_http_request(
     if method == "GET" && path == "/proxy.pac" {
         let cfg = state.config.read().clone();
         let active_temp = state.active_temp_routes();
-        let pac = render_pac_script_with_temp(&cfg, &active_temp);
+        let sr_snap = state.gateway.smart_router_snapshot();
+        let sr_port = sr_snap.listening.then_some(sr_snap.listen_port);
+        let pac = render_pac_script_full(&cfg, &active_temp, sr_port);
         write_response(
             socket,
             200,
@@ -836,7 +867,9 @@ async fn handle_http_request(
                 .record_heartbeat(&client_header, &origin);
             let cfg = state.config.read().clone();
             let active_temp = state.active_temp_routes();
-            let pac_script = render_pac_script_with_temp(&cfg, &active_temp);
+            let sr_snap = state.gateway.smart_router_snapshot();
+            let sr_port = sr_snap.listening.then_some(sr_snap.listen_port);
+            let pac_script = render_pac_script_full(&cfg, &active_temp, sr_port);
             let safe_lines: Vec<serde_json::Value> = cfg
                 .lines
                 .iter()
@@ -890,6 +923,7 @@ async fn handle_http_request(
                 "bypassHeavyDomains": cfg.bypass_heavy_domains,
                 "bypassDomains": cfg.bypass_domains,
                 "bypassDomesticDirect": cfg.smart_router.bypass_domestic_direct,
+                "tunBypassDirect": cfg.smart_router.tun_bypass_direct,
                 "directDomains": cfg.smart_router.direct_domains,
                 "domainGuardEnabled": cfg.domain_guard_enabled,
                 "ruleSuggestionsEnabled": cfg.rule_suggestions_enabled,
@@ -977,6 +1011,20 @@ async fn handle_http_request(
                 .gateway
                 .recent_connections(anchor_gateway::manager::MAX_RECENT_CONNECTIONS);
             let observed_at = Utc::now().timestamp_millis();
+            let direct_matched = (!domain.is_empty())
+                .then(|| {
+                    anchor_gateway::match_custom_direct_domain(
+                        &domain,
+                        &cfg.smart_router.direct_domains,
+                    )
+                    .or_else(|| {
+                        cfg.smart_router
+                            .bypass_domestic_direct
+                            .then(|| anchor_gateway::match_domestic_direct_domain(&domain, &[]))
+                            .flatten()
+                    })
+                })
+                .flatten();
             let mut payload = serde_json::json!({
                 "domain": domain,
                 "matchedRule": effective_matched,
@@ -984,6 +1032,7 @@ async fn handle_http_request(
                 "ruleAttribution": rule_attribution,
                 "overriddenPacRule": bypassed_by.as_ref().and(underlying_pac_rule),
                 "bypassedBy": bypassed_by,
+                "directMatched": direct_matched,
                 "observedAt": observed_at,
             });
             if extract_query_param(query, "routeHits").as_deref() == Some("1") {
@@ -1053,7 +1102,9 @@ async fn handle_http_request(
             state.sync_smart_router_rules_in_place();
             let cfg = state.config.read().clone();
             let active_temp = state.active_temp_routes();
-            let pac_script = render_pac_script_with_temp(&cfg, &active_temp);
+            let sr_snap = state.gateway.smart_router_snapshot();
+            let sr_port = sr_snap.listening.then_some(sr_snap.listen_port);
+            let pac_script = render_pac_script_full(&cfg, &active_temp, sr_port);
             let pac_hash = pac_script_hash(&pac_script);
             write_json(
                 socket,
@@ -1098,7 +1149,9 @@ async fn handle_http_request(
             state.sync_smart_router_rules_in_place();
             let cfg = state.config.read().clone();
             let active_temp = state.active_temp_routes();
-            let pac_script = render_pac_script_with_temp(&cfg, &active_temp);
+            let sr_snap = state.gateway.smart_router_snapshot();
+            let sr_port = sr_snap.listening.then_some(sr_snap.listen_port);
+            let pac_script = render_pac_script_full(&cfg, &active_temp, sr_port);
             let pac_hash = pac_script_hash(&pac_script);
             write_json(
                 socket,
@@ -1232,7 +1285,9 @@ async fn handle_http_request(
                     }
                     persist_pac_rules(&mut guard, next, storage::save_config).map(|()| {
                         let active_temp = state.active_temp_routes();
-                        (guard.pac_rules.clone(), render_pac_script_with_temp(&guard, &active_temp))
+                        let sr_snap = state.gateway.smart_router_snapshot();
+                        let sr_port = sr_snap.listening.then_some(sr_snap.listen_port);
+                        (guard.pac_rules.clone(), render_pac_script_full(&guard, &active_temp, sr_port))
                     })
                 }
             };
@@ -1266,9 +1321,11 @@ async fn handle_http_request(
                 let mut guard = state.config.write();
                 delete_pac_rules(&mut guard, query, storage::save_config).map(|changed| {
                     let active_temp = state.active_temp_routes();
+                    let sr_snap = state.gateway.smart_router_snapshot();
+                    let sr_port = sr_snap.listening.then_some(sr_snap.listen_port);
                     (
                         guard.pac_rules.clone(),
-                        render_pac_script_with_temp(&guard, &active_temp),
+                        render_pac_script_full(&guard, &active_temp, sr_port),
                         changed,
                     )
                 })
@@ -1301,6 +1358,89 @@ async fn handle_http_request(
                     "pacScript": pac_script,
                     "pacHash": pac_hash,
                 }),
+                &cors_origin,
+            )
+            .await?;
+        }
+        ("POST", "/api/v1/direct-domains") => {
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            let mut raw_list = Vec::new();
+            if let Some(one) = parsed.get("domain").and_then(|v| v.as_str()) {
+                raw_list.push(one.to_owned());
+            }
+            if let Some(arr) = parsed.get("domains").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        raw_list.push(s.to_owned());
+                    }
+                }
+            }
+            let save_res = {
+                let mut guard = state.config.write();
+                for raw in raw_list {
+                    let norm = anchor_gateway::domain_guard::normalize_rule_pattern(&raw);
+                    if norm.is_empty() || anchor_gateway::domain_guard::is_loopback_host(&norm) {
+                        continue;
+                    }
+                    if !guard
+                        .smart_router
+                        .direct_domains
+                        .iter()
+                        .any(|d| d.eq_ignore_ascii_case(&norm))
+                    {
+                        guard.smart_router.direct_domains.push(norm);
+                    }
+                }
+                let save_out = storage::save_config(&guard);
+                let need = guard.smart_router.tun_bypass_direct
+                    && !state.gateway.smart_router_snapshot().listening;
+                (save_out, guard.smart_router.direct_domains.clone(), need)
+            };
+            let (save_out, direct_domains, need_start_sr) = save_res;
+            if let Err(err) = save_out {
+                write_json(
+                    socket,
+                    500,
+                    &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                    &cors_origin,
+                )
+                .await?;
+                return Ok(());
+            }
+            if need_start_sr {
+                let _ = crate::enable_smart_router_for_local_client(&state).await;
+            } else {
+                state.sync_smart_router_rules_in_place();
+            }
+            write_json(
+                socket,
+                200,
+                &serde_json::json!({ "ok": true, "directDomains": direct_domains }),
+                &cors_origin,
+            )
+            .await?;
+        }
+        ("DELETE", "/api/v1/direct-domains") => {
+            let raw = extract_query_param(query, "domain").unwrap_or_default();
+            let norm = anchor_gateway::domain_guard::normalize_rule_pattern(&raw);
+            let direct_domains = {
+                let mut guard = state.config.write();
+                if norm.is_empty() {
+                    guard.smart_router.direct_domains.clear();
+                } else {
+                    guard
+                        .smart_router
+                        .direct_domains
+                        .retain(|d| !d.eq_ignore_ascii_case(&norm) && !d.eq_ignore_ascii_case(raw.trim()));
+                }
+                let _ = storage::save_config(&guard);
+                guard.smart_router.direct_domains.clone()
+            };
+            state.sync_smart_router_rules_in_place();
+            write_json(
+                socket,
+                200,
+                &serde_json::json!({ "ok": true, "directDomains": direct_domains }),
                 &cors_origin,
             )
             .await?;

@@ -136,6 +136,7 @@ export interface SmartRouterSettings {
   lanUsername?: string | null
   lanPassword?: string | null
   bypassDomesticDirect?: boolean
+  tunBypassDirect?: boolean
   directDomains?: string[]
 }
 

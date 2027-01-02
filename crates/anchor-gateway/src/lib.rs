@@ -15,7 +15,7 @@ pub use dial::{
 pub use domain_guard::{
     DEFAULT_DOMESTIC_DIRECT_DOMAINS, DEFAULT_GATEWAY_HEAVY_UPDATE_DOMAINS, DomainGuardDecision,
     DomainGuardMode, DomainGuardPolicies, LineDomainGuard, is_likely_domestic_cn_ipv4,
-    match_domestic_direct_domain,
+    match_custom_direct_domain, match_domestic_direct_domain,
 };
 pub use lease_proxy::LeaseProxySnapshot;
 pub use manager::GatewayManager;

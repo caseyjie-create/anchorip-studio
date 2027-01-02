@@ -23,7 +23,11 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   addBypassDomain,
+  addDirectDomains,
   allowDomainGuardHost,
+  clearDirectDomains,
+  removeDirectDomain,
+  saveSmartRouterSettings,
   approveExtensionPairing,
   batchDeletePacRules,
   batchImportLines,
@@ -1667,6 +1671,49 @@ export function App() {
                 await runAction('rmBypass', async () => {
                   await removeBypassDomain(domain)
                   return bi(`已从省流排除移除 ${domain}`, `Removed ${domain} from bypass list`)
+                })
+              }}
+              onToggleTunBypassDirect={async (enabled) => {
+                await runAction('tunBypass', async () => {
+                  const cur = state.config.smartRouter ?? {
+                    enabled: false,
+                    listenPort: 18100,
+                    fallbackMode: 'upstreamOrDirect' as const,
+                    allowWslDockerBridge: false,
+                    lanShare: false,
+                    bypassDomesticDirect: true,
+                    tunBypassDirect: true,
+                    directDomains: [],
+                  }
+                  await saveSmartRouterSettings({ ...cur, tunBypassDirect: enabled })
+                  return enabled
+                    ? bi('已开启穿透 TUN / Fake-IP（物理直连经 :18100 直绑物理网卡）', 'Enabled TUN / Fake-IP bypass for Physical Direct')
+                    : bi('已关闭穿透 TUN（浏览器仅返回普通 DIRECT）', 'Disabled TUN bypass (plain DIRECT in PAC)')
+                })
+              }}
+              onAddDirectDomains={async (domains) => {
+                await runAction(
+                  'addDirect',
+                  async () => {
+                    await addDirectDomains(domains)
+                    return bi(
+                      `已加入 ${domains.length} 条物理真直连规则（直绑物理网卡，绕过 TUN / Fake-IP）`,
+                      `Added ${domains.length} physical direct rule(s) (bypasses TUN / Fake-IP)`,
+                    )
+                  },
+                  true,
+                )
+              }}
+              onRemoveDirectDomain={async (domain) => {
+                await runAction('rmDirect', async () => {
+                  await removeDirectDomain(domain)
+                  return bi(`已从物理直连移除 ${domain}`, `Removed ${domain} from physical direct`)
+                })
+              }}
+              onClearDirectDomains={async () => {
+                await runAction('clrDirect', async () => {
+                  await clearDirectDomains()
+                  return bi('已清空自定义物理直连列表', 'Cleared custom physical direct list')
                 })
               }}
               onCreateShortcut={(id) =>

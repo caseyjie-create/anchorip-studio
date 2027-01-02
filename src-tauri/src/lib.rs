@@ -2337,7 +2337,7 @@ fn validate_loopback_proxy_url(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn enable_smart_router_for_local_client(state: &Arc<AppState>) -> Result<u16, String> {
+pub(crate) async fn enable_smart_router_for_local_client(state: &Arc<AppState>) -> Result<u16, String> {
     let port = {
         let mut cfg = state.config.write();
         let port = if cfg.smart_router.listen_port == 0 {
@@ -2632,6 +2632,76 @@ async fn set_builtin_ai_client_path(
     *state.cached_ai_apps.write() = None;
     *state.cached_running_app_radar.write() = None;
     Ok(())
+}
+
+#[tauri::command]
+async fn add_direct_domains(
+    state: State<'_, Arc<AppState>>,
+    domains: Vec<String>,
+) -> Result<model::SmartRouterSettings, String> {
+    let cleaned: Vec<String> = domains
+        .into_iter()
+        .map(|d| d.trim().to_ascii_lowercase())
+        .filter(|d| !d.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return Err("请至少输入一个域名、IP 或网段".to_owned());
+    }
+    let need_start_sr = {
+        let mut cfg = state.config.write();
+        for raw in cleaned {
+            let norm = anchor_gateway::domain_guard::normalize_rule_pattern(&raw);
+            if norm.is_empty() || anchor_gateway::domain_guard::is_loopback_host(&norm) {
+                continue;
+            }
+            if !cfg
+                .smart_router
+                .direct_domains
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(&norm))
+            {
+                cfg.smart_router.direct_domains.push(norm);
+            }
+        }
+        storage::save_config(&cfg).map_err(|e| e.to_string())?;
+        cfg.smart_router.tun_bypass_direct && !state.gateway.smart_router_snapshot().listening
+    };
+    if need_start_sr {
+        let _ = enable_smart_router_for_local_client(&state).await?;
+    } else {
+        state.sync_smart_router_rules_in_place();
+    }
+    Ok(state.config.read().smart_router.clone())
+}
+
+#[tauri::command]
+async fn remove_direct_domain(
+    state: State<'_, Arc<AppState>>,
+    domain: String,
+) -> Result<model::SmartRouterSettings, String> {
+    let norm = anchor_gateway::domain_guard::normalize_rule_pattern(&domain);
+    {
+        let mut cfg = state.config.write();
+        cfg.smart_router
+            .direct_domains
+            .retain(|d| !d.eq_ignore_ascii_case(&norm) && !d.eq_ignore_ascii_case(domain.trim()));
+        storage::save_config(&cfg).map_err(|e| e.to_string())?;
+    }
+    state.sync_smart_router_rules_in_place();
+    Ok(state.config.read().smart_router.clone())
+}
+
+#[tauri::command]
+async fn clear_direct_domains(
+    state: State<'_, Arc<AppState>>,
+) -> Result<model::SmartRouterSettings, String> {
+    {
+        let mut cfg = state.config.write();
+        cfg.smart_router.direct_domains.clear();
+        storage::save_config(&cfg).map_err(|e| e.to_string())?;
+    }
+    state.sync_smart_router_rules_in_place();
+    Ok(state.config.read().smart_router.clone())
 }
 
 #[tauri::command]
@@ -10779,6 +10849,9 @@ pub fn run() {
             save_custom_ai_client,
             delete_custom_ai_client,
             set_builtin_ai_client_path,
+            add_direct_domains,
+            remove_direct_domain,
+            clear_direct_domains,
         ])
         .build(context)
         .expect("error while building AnchorIP Studio")
