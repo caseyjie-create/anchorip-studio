@@ -42,17 +42,20 @@ mod vps_deploy;
 
 use anchor_gateway::{
     AuditTarget, ChainMode, ConnectionRecord, DomainGuardMode, DomainGuardPolicies, GatewayManager,
-    LineGateState, LineRuntimeSnapshot, LineSpec, ProcessBypassAudit, ProxyEndpoint,
-    RunningAppRadarItem, audit_processes_for_bypasses, is_pid_alive, scan_known_running_apps,
+    DynamicAppRadarSpec, LineGateState, LineRuntimeSnapshot, LineSpec, ProcessBypassAudit,
+    ProxyEndpoint, RunningAppRadarItem, SMART_DIRECT_DOMESTIC_LINE_ID, SMART_FALLBACK_LINE_ID,
+    audit_processes_for_bypasses, is_pid_alive, list_running_processes_basic,
+    scan_running_apps_extended,
 };
 use app_router::AppRouterStatus;
 use chrono::{DateTime, Local, NaiveDate, Utc};
 use health::{HealthSample, HealthStore, LineHealthSummary};
 use model::{
-    AlertSettings, AppRouteBinding, ExtensionStatusSummary, FixedLineConfig, GuardEvent,
-    InstalledAiApp, InstalledBrowser, PacRule, PendingExtensionPairingPrompt,
-    PreverifiedBatchImportItem, ProbeReport, ProtectionMode, RuntimePaths, SiteCheckResult,
-    StudioConfig, UpstreamHealth, UpstreamSettings, WorkspaceConfig, WorkspaceRuntimeInfo,
+    AiLaunchStrategy, AlertSettings, AppRouteBinding, CustomAiClientConfig, ExtensionStatusSummary,
+    FixedLineConfig, GuardEvent, InspectedExecutableInfo, InstalledAiApp, InstalledBrowser,
+    PacRule, PendingExtensionPairingPrompt, PreverifiedBatchImportItem, ProbeReport,
+    ProtectionMode, RunningProcessCandidate, RuntimePaths, SiteCheckResult, StudioConfig,
+    UpstreamHealth, UpstreamSettings, WorkspaceConfig, WorkspaceRuntimeInfo,
 };
 use parking_lot::RwLock;
 use providers::ProviderCatalog;
@@ -629,6 +632,8 @@ impl AppState {
             lan_password: cfg.smart_router.lan_password.clone(),
             bypass_heavy_domains: cfg.bypass_heavy_domains,
             bypass_domains: cfg.bypass_domains.clone(),
+            bypass_domestic_direct: cfg.smart_router.bypass_domestic_direct,
+            direct_domains: cfg.smart_router.direct_domains.clone(),
             routes,
             temp_overrides: active_temp,
             reserved_local_ports: reserved_local_ports(cfg),
@@ -643,6 +648,8 @@ impl AppState {
             policy.temp_overrides,
             policy.bypass_heavy_domains,
             policy.bypass_domains,
+            policy.bypass_domestic_direct,
+            policy.direct_domains,
             policy.reserved_local_ports,
         );
     }
@@ -1808,6 +1815,7 @@ fn collect_audit_targets(state: &Arc<AppState>, cfg: &StudioConfig) -> Vec<Audit
         list
     };
 
+    let sr_listening = cfg.smart_router.enabled && state.gateway.smart_router_snapshot().listening;
     {
         let tracked = state.tracked_workspaces.read();
         for (ws_id, (pid, ws_name, line_id, line_name, launched_port, cdp_port, _)) in tracked.iter() {
@@ -1817,10 +1825,12 @@ fn collect_audit_targets(state: &Arc<AppState>, cfg: &StudioConfig) -> Vec<Audit
                     .iter()
                     .find(|l| l.id == *line_id && l.enabled && !l.standby && l.local_port > 0);
                 // Active AI Agent leases route through their dedicated ephemeral loopback proxy port;
-                // accept either the bound line port or the active lease port so leased browsers never false-alarm!
+                // Smart Router launches legitimately route through :18100 when listening.
                 let active_lease_port = state.agent_leases.active_lease_port_for_workspace(ws_id);
                 let current_expected_port = if let Some(lp) = active_lease_port.filter(|&p| p == *launched_port) {
                     if current_line.is_some() { lp } else { 0 }
+                } else if sr_listening && *launched_port == sr_port && current_line.is_some() {
+                    sr_port
                 } else {
                     current_line
                         .map(|l| l.local_port)
@@ -1841,6 +1851,7 @@ fn collect_audit_targets(state: &Arc<AppState>, cfg: &StudioConfig) -> Vec<Audit
                     expected_port: current_expected_port,
                     cdp_port: *cdp_port,
                     disallowed_local_ports: disallowed,
+                    exempt_domestic_direct: cfg.smart_router.bypass_domestic_direct,
                 });
             } else {
                 stale_ws.push(ws_id.clone());
@@ -1872,6 +1883,7 @@ fn collect_audit_targets(state: &Arc<AppState>, cfg: &StudioConfig) -> Vec<Audit
                 expected_port: line.local_port,
                 cdp_port: None,
                 disallowed_local_ports: disallowed,
+                exempt_domestic_direct: cfg.smart_router.bypass_domestic_direct,
             });
         }
     }
@@ -2023,9 +2035,20 @@ async fn get_dashboard_state(state: State<'_, Arc<AppState>>) -> Result<Dashboar
                         anchor_ports.push(lease.lease_proxy_port);
                     }
                 }
+                let extra_specs = build_dynamic_radar_specs(&cfg);
+                let disallowed_ports = build_disallowed_upstream_ports(&state, &cfg, &anchor_ports);
+                let recent_pids = collect_recent_controlled_pids(&state);
+                let exempt_cn = cfg.smart_router.bypass_domestic_direct;
                 let api_port = cfg.local_api_port;
                 let fresh = tokio::task::spawn_blocking(move || {
-                    scan_known_running_apps(&anchor_ports, api_port)
+                    scan_running_apps_extended(
+                        &extra_specs,
+                        &anchor_ports,
+                        &disallowed_ports,
+                        api_port,
+                        &recent_pids,
+                        exempt_cn,
+                    )
                 })
                 .await
                 .unwrap_or_default();
@@ -2044,10 +2067,12 @@ async fn get_dashboard_state(state: State<'_, Arc<AppState>>) -> Result<Dashboar
             Some((age, list)) if !is_window_visible || age < AI_APPS_CACHE_TTL => list,
             _ if !is_window_visible => Vec::new(),
             _ => {
-                let discovered =
-                    tokio::task::spawn_blocking(launcher::discover_installed_ai_apps)
-                        .await
-                        .unwrap_or_default();
+                let cfg_for_ai = cfg.clone();
+                let discovered = tokio::task::spawn_blocking(move || {
+                    launcher::discover_installed_ai_apps_with_config(&cfg_for_ai)
+                })
+                .await
+                .unwrap_or_default();
                 *state.cached_ai_apps.write() = Some((Instant::now(), discovered.clone()));
                 discovered
             }
@@ -2340,6 +2365,275 @@ async fn enable_smart_router_for_local_client(state: &Arc<AppState>) -> Result<u
     Ok(snap.listen_port)
 }
 
+fn build_dynamic_radar_specs(cfg: &StudioConfig) -> Vec<DynamicAppRadarSpec> {
+    let mut specs = Vec::new();
+    for c in cfg.custom_ai_clients.iter().filter(|c| c.enabled) {
+        let mut stems: Vec<String> = c
+            .process_names
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if stems.is_empty()
+            && let Some(stem) = std::path::Path::new(&c.executable_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+        {
+            stems.push(stem);
+        }
+        if stems.is_empty() {
+            continue;
+        }
+        let category = match c.category {
+            model::AiClientCategory::Ide => "ide",
+            model::AiClientCategory::DesktopApp => "ai_client",
+            model::AiClientCategory::CliAgent => "cli_agent",
+            model::AiClientCategory::FinanceApp => "finance",
+        }
+        .to_owned();
+        specs.push(DynamicAppRadarSpec {
+            app_id: c.id.clone(),
+            display_name: c.name.clone(),
+            category,
+            match_stems: stems,
+            is_custom: true,
+            can_launch_fixed_ip: true,
+        });
+    }
+    for (app_id, override_path) in &cfg.ai_client_paths {
+        if let Some(stem) = std::path::Path::new(override_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            let display_name = launcher::find_builtin_ai_spec(app_id)
+                .map(|s| s.name.to_owned())
+                .unwrap_or_else(|| app_id.clone());
+            specs.push(DynamicAppRadarSpec {
+                app_id: app_id.clone(),
+                display_name,
+                category: "ai_client".to_owned(),
+                match_stems: vec![stem],
+                is_custom: false,
+                can_launch_fixed_ip: true,
+            });
+        }
+    }
+    specs
+}
+
+fn build_disallowed_upstream_ports(
+    state: &Arc<AppState>,
+    cfg: &StudioConfig,
+    anchor_ports: &[u16],
+) -> Vec<u16> {
+    let mut out = Vec::new();
+    let mut push = |p: u16| {
+        if p > 0 && !anchor_ports.contains(&p) && !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    if let Some(ep) = &cfg.upstream.primary {
+        push(ep.port);
+    }
+    if let Some(ep) = &cfg.upstream.backup {
+        push(ep.port);
+    }
+    if let Some(os_port) = state
+        .upstream_health
+        .read()
+        .as_ref()
+        .and_then(|h| h.detected_os_proxy.endpoint.as_ref())
+        .map(|ep| ep.port)
+    {
+        push(os_port);
+    }
+    out
+}
+
+fn collect_recent_controlled_pids(state: &Arc<AppState>) -> std::collections::HashSet<u32> {
+    let now = Utc::now();
+    state
+        .gateway
+        .recent_connections(250)
+        .into_iter()
+        .filter(|c| {
+            c.line_id != SMART_FALLBACK_LINE_ID
+                && c.line_id != SMART_DIRECT_DOMESTIC_LINE_ID
+                && (c.active
+                    || c.closed_at
+                        .is_some_and(|t| (now - t).num_seconds() <= 60)
+                    || (now - c.started_at).num_seconds() <= 60)
+        })
+        .filter_map(|c| c.client_pid)
+        .collect()
+}
+
+fn slugify_custom_client_id(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        } else if (ch == '-' || ch == '_' || ch == ' ') && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').to_owned()
+}
+
+#[tauri::command]
+async fn pick_ai_client_executable() -> Result<Option<InspectedExecutableInfo>, String> {
+    tokio::task::spawn_blocking(launcher::pick_ai_client_executable)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn inspect_ai_client_executable(path: String) -> Result<InspectedExecutableInfo, String> {
+    let trimmed = path.trim().to_owned();
+    if trimmed.is_empty() {
+        return Err("请先选择或填写可执行文件路径".to_owned());
+    }
+    tokio::task::spawn_blocking(move || launcher::inspect_executable_path(&trimmed))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_running_process_candidates() -> Result<Vec<RunningProcessCandidate>, String> {
+    let rows = tokio::task::spawn_blocking(list_running_processes_basic)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .map(|(pid, process_name)| RunningProcessCandidate { pid, process_name })
+        .collect())
+}
+
+#[tauri::command]
+async fn save_custom_ai_client(
+    state: State<'_, Arc<AppState>>,
+    mut client: CustomAiClientConfig,
+) -> Result<CustomAiClientConfig, String> {
+    let name = client.name.trim().to_owned();
+    if name.is_empty() {
+        return Err("请填写客户端名称".to_owned());
+    }
+    let exe_path = client.executable_path.trim().to_owned();
+    if exe_path.is_empty() {
+        return Err("请选择或填写可执行文件/CLI 命令路径".to_owned());
+    }
+    client.name = name;
+    client.executable_path = exe_path;
+    client.working_dir = client
+        .working_dir
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    client.process_names = client
+        .process_names
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    client.extra_args = client
+        .extra_args
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    client.associated_domains = client
+        .associated_domains
+        .into_iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let requested_id = slugify_custom_client_id(&client.id);
+    {
+        let mut cfg = state.config.write();
+        let final_id = if requested_id.is_empty() {
+            let short = Uuid::new_v4().simple().to_string();
+            format!("custom-{}", &short[..8])
+        } else if launcher::find_builtin_ai_spec(&requested_id).is_some()
+            && !cfg.custom_ai_clients.iter().any(|c| c.id == requested_id)
+        {
+            return Err(format!("ID「{requested_id}」与内置预置客户端冲突，请更换名称"));
+        } else {
+            requested_id
+        };
+        client.id = final_id.clone();
+        if let Some(pos) = cfg.custom_ai_clients.iter().position(|c| c.id == final_id) {
+            cfg.custom_ai_clients[pos] = client.clone();
+        } else {
+            cfg.custom_ai_clients.push(client.clone());
+        }
+        storage::save_config(&cfg).map_err(|e| e.to_string())?;
+    }
+    *state.cached_ai_apps.write() = None;
+    *state.cached_running_app_radar.write() = None;
+    Ok(client)
+}
+
+#[tauri::command]
+async fn delete_custom_ai_client(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<(), String> {
+    let clean = id.trim().to_ascii_lowercase();
+    {
+        let mut cfg = state.config.write();
+        let before = cfg.custom_ai_clients.len();
+        cfg.custom_ai_clients.retain(|c| c.id != clean);
+        if cfg.custom_ai_clients.len() != before {
+            storage::save_config(&cfg).map_err(|e| e.to_string())?;
+        }
+    }
+    *state.cached_ai_apps.write() = None;
+    *state.cached_running_app_radar.write() = None;
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_builtin_ai_client_path(
+    state: State<'_, Arc<AppState>>,
+    app_id: String,
+    path: Option<String>,
+) -> Result<(), String> {
+    let clean_id = app_id.trim().to_ascii_lowercase();
+    if launcher::find_builtin_ai_spec(&clean_id).is_none() {
+        return Err(format!("未找到内置客户端: {clean_id}"));
+    }
+    let clean_path = path
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if let Some(ref p) = clean_path {
+        let info = launcher::inspect_executable_path(p).map_err(|e| e.to_string())?;
+        if !info.exists {
+            return Err(format!("指定路径不存在: {p}"));
+        }
+    }
+    {
+        let mut cfg = state.config.write();
+        match clean_path {
+            Some(p) => {
+                cfg.ai_client_paths.insert(clean_id, p);
+            }
+            None => {
+                cfg.ai_client_paths.remove(&clean_id);
+            }
+        }
+        storage::save_config(&cfg).map_err(|e| e.to_string())?;
+    }
+    *state.cached_ai_apps.write() = None;
+    *state.cached_running_app_radar.write() = None;
+    Ok(())
+}
+
 #[tauri::command]
 async fn launch_ai_client_fixed_ip(
     state: State<'_, Arc<AppState>>,
@@ -2348,13 +2642,29 @@ async fn launch_ai_client_fixed_ip(
     use_smart_router: Option<bool>,
 ) -> Result<String, String> {
     let clean_id = app_id.trim().to_ascii_lowercase();
-    let apps = tokio::task::spawn_blocking(launcher::discover_installed_ai_apps)
-        .await
-        .map_err(|e| e.to_string())?;
+    let cfg_snap = state.config.read().clone();
+    let cfg_for_ai = cfg_snap.clone();
+    let apps = tokio::task::spawn_blocking(move || {
+        launcher::discover_installed_ai_apps_with_config(&cfg_for_ai)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     let Some(app) = apps.into_iter().find(|a| a.app_id == clean_id) else {
-        return Err("未在本机自动检测到该 AI 客户端，请在「多账号隔离空间」手动指定路径".to_owned());
+        return Err("未找到该客户端配置，请点击「+ 添加自定义客户端」添加".to_owned());
     };
+    if !app.detected {
+        return Err(format!(
+            "尚未在本机检测到「{}」，请点击该项旁的「指定路径…」选择可执行文件后再启动",
+            app.name
+        ));
+    }
     let use_sr = use_smart_router.unwrap_or(false);
+    let custom_single_instance = cfg_snap
+        .custom_ai_clients
+        .iter()
+        .find(|c| c.id == clean_id)
+        .map(|c| c.single_instance_check)
+        .unwrap_or(true);
     let (chosen_line, is_en, anchor_ports, api_port) = {
         let cfg = state.config.read();
         let line = if let Some(ref want_id) = line_id
@@ -2424,39 +2734,69 @@ async fn launch_ai_client_fixed_ip(
         _ => {}
     }
 
-    // Refuse launching over an already-running unproxied Electron instance whose single-instance lock
-    // would silently swallow our newly injected proxy environment variables.
-    let app_id_check = clean_id.clone();
-    let app_name_err = app.name.clone();
-    let existing = tokio::task::spawn_blocking(move || {
-        scan_known_running_apps(&anchor_ports, api_port)
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    if let Some(hit) = existing
-        .iter()
-        .find(|i| i.app_id == app_id_check && i.via_anchor_count == 0)
-    {
-        let _ = hit;
-        return Err(if is_en {
-            format!(
-                "{app_name_err} is already running without AnchorIP proxy. Quit it completely (Cmd+Q on macOS / exit from tray on Windows) before launching so child processes inherit the fixed IP."
+    let ws_id = format!("ai_client_{}", clean_id.replace('-', "_"));
+    let tracked_alive = state
+        .tracked_workspaces
+        .read()
+        .get(&ws_id)
+        .is_some_and(|(pid, ..)| is_pid_alive(*pid));
+
+    // Refuse launching over an already-running unproxied or partially leaking single-instance
+    // desktop app whose lock would silently swallow newly injected proxy environment variables.
+    if app.launch_strategy != AiLaunchStrategy::TerminalCli && custom_single_instance && !tracked_alive {
+        let app_id_check = clean_id.clone();
+        let app_name_err = app.name.clone();
+        let extra_specs = build_dynamic_radar_specs(&cfg_snap);
+        let disallowed_ports = build_disallowed_upstream_ports(&state, &cfg_snap, &anchor_ports);
+        let recent_pids = collect_recent_controlled_pids(&state);
+        let exempt_cn = cfg_snap.smart_router.bypass_domestic_direct;
+        let existing = tokio::task::spawn_blocking(move || {
+            scan_running_apps_extended(
+                &extra_specs,
+                &anchor_ports,
+                &disallowed_ports,
+                api_port,
+                &recent_pids,
+                exempt_cn,
             )
-        } else {
-            format!(
-                "检测到「{app_name_err}」已在运行且未走 AnchorIP 专线（单实例锁会忽略新代理参数）。请先彻底退出该客户端（macOS 按 ⌘Q / Windows 完全关闭进程），再点击「用固定 IP 一键启动」。"
-            )
-        });
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        if let Some(hit) = existing
+            .iter()
+            .find(|i| i.app_id == app_id_check && (i.via_anchor_count == 0 || i.bypass_count > 0))
+        {
+            let _ = hit;
+            return Err(if is_en {
+                format!(
+                    "{app_name_err} is already running without AnchorIP proxy (or has direct bypass connections). Quit it completely (Cmd+Q on macOS / exit from tray on Windows) before launching so child processes inherit the fixed IP."
+                )
+            } else {
+                format!(
+                    "检测到「{app_name_err}」已在运行且未走 AnchorIP 专线或存在直连绕过（单实例锁会忽略新代理参数）。请先彻底退出该客户端（macOS 按 ⌘Q / Windows 完全关闭进程），再点击「用固定 IP 一键启动」。"
+                )
+            });
+        }
     }
 
     let proxy_port = if use_sr {
-        // Ensure canonical AI client domains exist in PAC/SmartRouter rules (only_missing).
-        let seed_domains = canonical_ai_client_domains(&clean_id);
+        // Ensure canonical/custom AI client domains exist in PAC/SmartRouter rules (only_missing).
+        let seed_domains: Vec<String> = if !app.associated_domains.is_empty() {
+            app.associated_domains.clone()
+        } else {
+            canonical_ai_client_domains(&clean_id)
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect()
+        };
         if !seed_domains.is_empty() {
             let mut cfg = state.config.write();
             let mut added = 0usize;
             for dom in seed_domains {
                 let norm = dom.trim().to_ascii_lowercase();
+                if norm.is_empty() {
+                    continue;
+                }
                 if !cfg.pac_rules.iter().any(|r| r.domain.trim().to_ascii_lowercase() == norm) {
                     cfg.pac_rules.push(PacRule {
                         id: format!("pac_{}", uuid::Uuid::new_v4().simple()),
@@ -2477,38 +2817,11 @@ async fn launch_ai_client_fixed_ip(
         chosen_line.local_port
     };
 
-    let ws_id = format!("ai_client_{}", clean_id.replace('-', "_"));
-    let synthetic_ws = WorkspaceConfig {
-        id: ws_id.clone(),
-        name: app.name.clone(),
-        kind: model::WorkspaceKind::App,
-        line_id: chosen_line.id.clone(),
-        preset_id: Some(clean_id.clone()),
-        category: Some("ai".to_owned()),
-        browser: None,
-        startup_urls: Vec::new(),
-        project_dir: None,
-        app_command: Some(app.executable.clone()),
-        preflight_check: false,
-        block_webrtc_leak: false,
-        disable_quic: false,
-        align_timezone_lang: false,
-        cdp_enabled: false,
-        cdp_port: None,
-        custom_browser_path: None,
-        created_at: Utc::now(),
-    };
-    let mut eff_line = chosen_line.clone();
-    eff_line.local_port = proxy_port;
     let exe_name = app.name.clone();
+    let line_name_clone = chosen_line.name.clone();
+    let app_for_launch = app.clone();
     let (pid_opt, msg) = tokio::task::spawn_blocking(move || {
-        launcher::launch_workspace_with_overrides(
-            &synthetic_ws,
-            &eff_line,
-            None,
-            Some(proxy_port),
-            None,
-        )
+        launcher::launch_ai_client_with_strategy(&app_for_launch, &line_name_clone, proxy_port)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2552,17 +2865,18 @@ async fn configure_ide_proxy_settings(
     }
     let id_clone = clean_id.clone();
     let url_clone = cleaned_url.clone();
-    let path = tokio::task::spawn_blocking(move || {
-        launcher::configure_installed_ide_proxy(&id_clone, url_clone.as_deref())
+    let custom_clients = state.config.read().custom_ai_clients.clone();
+    let (path, json_key) = tokio::task::spawn_blocking(move || {
+        launcher::configure_ide_proxy_for_app(&id_clone, &custom_clients, url_clone.as_deref())
     })
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
     *state.cached_ai_apps.write() = None;
     if let Some(url) = cleaned_url {
-        Ok(format!("已将代理 {url} 写入 {}", path.display()))
+        Ok(format!("已将代理 {url} 写入 {} ({json_key})", path.display()))
     } else {
-        Ok(format!("已清除 {} 中的 http.proxy（恢复默认）", path.display()))
+        Ok(format!("已清除 {} 中的 {json_key}（恢复默认）", path.display()))
     }
 }
 
@@ -2588,9 +2902,20 @@ async fn refresh_running_app_radar(
             anchor_ports.push(lease.lease_proxy_port);
         }
     }
+    let extra_specs = build_dynamic_radar_specs(&cfg);
+    let disallowed_ports = build_disallowed_upstream_ports(&state, &cfg, &anchor_ports);
+    let recent_pids = collect_recent_controlled_pids(&state);
+    let exempt_cn = cfg.smart_router.bypass_domestic_direct;
     let api_port = cfg.local_api_port;
     let fresh = tokio::task::spawn_blocking(move || {
-        scan_known_running_apps(&anchor_ports, api_port)
+        scan_running_apps_extended(
+            &extra_specs,
+            &anchor_ports,
+            &disallowed_ports,
+            api_port,
+            &recent_pids,
+            exempt_cn,
+        )
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -10448,6 +10773,12 @@ pub fn run() {
             launch_ai_client_fixed_ip,
             configure_ide_proxy_settings,
             refresh_running_app_radar,
+            pick_ai_client_executable,
+            inspect_ai_client_executable,
+            list_running_process_candidates,
+            save_custom_ai_client,
+            delete_custom_ai_client,
+            set_builtin_ai_client_path,
         ])
         .build(context)
         .expect("error while building AnchorIP Studio")
@@ -11186,5 +11517,97 @@ mod tests {
         .expect_err("Workspace outside allowlist must fail closed with 403");
         assert_eq!(err2.0, 403);
         assert!(err2.1.contains("MCP_WORKSPACE_NOT_ALLOWED"));
+    }
+
+    #[tokio::test]
+    async fn collect_audit_targets_accepts_listening_smart_router_port_and_propagates_domestic_exempt() {
+        let probe_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sr_port = probe_listener.local_addr().unwrap().port();
+        drop(probe_listener);
+
+        let state = Arc::new(AppState::new().unwrap());
+        let line_id = "test_line_sr_audit".to_owned();
+        {
+            let mut cfg = state.config.write();
+            cfg.smart_router.enabled = true;
+            cfg.smart_router.listen_port = sr_port;
+            cfg.smart_router.bypass_domestic_direct = true;
+            cfg.lines.push(FixedLineConfig {
+                id: line_id.clone(),
+                name: "US Test".to_owned(),
+                region_tag: "US".to_owned(),
+                local_port: 18991,
+                enabled: true,
+                chain_mode: ChainMode::Direct,
+                jump: None,
+                ssh_jump: None,
+                exit: ProxyEndpoint {
+                    protocol: anchor_gateway::ProxyProtocol::Socks5,
+                    host: "198.51.100.10".to_owned(),
+                    port: 1080,
+                    username: None,
+                    password: None,
+                },
+                lan_share: false,
+                lan_username: None,
+                lan_password: None,
+                manual_paused: false,
+                quota_paused: false,
+                protection_mode: ProtectionMode::AlertOnly,
+                locked_ip: None,
+                locked_country_code: None,
+                provider_name: None,
+                expires_at: None,
+                monthly_cost_usd: None,
+                daily_traffic_limit_mb: None,
+                pause_on_traffic_limit: false,
+                billing_cycle_limit_gb: None,
+                billing_cycle_reset_day: None,
+                pause_on_cycle_limit: false,
+                tags: Vec::new(),
+                standby: false,
+                domain_guard: Default::default(),
+                sticky_session: None,
+                auto_failover_standby: false,
+                failover_consecutive_threshold: 3,
+                created_at: None,
+                note: String::new(),
+            });
+        }
+        state.sync_smart_router().await.unwrap();
+        let ws_id = "ai_client_codex_test".to_owned();
+        state.tracked_workspaces.write().insert(
+            ws_id.clone(),
+            (
+                std::process::id(),
+                "Codex".to_owned(),
+                line_id.clone(),
+                "US Test".to_owned(),
+                sr_port,
+                None,
+                Utc::now(),
+            ),
+        );
+
+        let cfg = state.config.read().clone();
+        let targets = collect_audit_targets(&state, &cfg);
+        let hit = targets
+            .iter()
+            .find(|t| t.target_id.as_deref() == Some(ws_id.as_str()))
+            .expect("tracked smart-router workspace must be audited");
+        assert_eq!(hit.expected_port, sr_port);
+        assert!(!hit.disallowed_local_ports.contains(&sr_port));
+        assert!(hit.exempt_domestic_direct);
+
+        state.config.write().smart_router.bypass_domestic_direct = false;
+        let cfg2 = state.config.read().clone();
+        let hit2 = collect_audit_targets(&state, &cfg2)
+            .into_iter()
+            .find(|t| t.target_id.as_deref() == Some(ws_id.as_str()))
+            .unwrap();
+        assert!(!hit2.exempt_domestic_direct);
+
+        state.config.write().smart_router.enabled = false;
+        let _ = state.sync_smart_router().await;
     }
 }

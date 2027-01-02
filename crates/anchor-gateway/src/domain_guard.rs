@@ -16,6 +16,320 @@ pub const DEFAULT_GATEWAY_HEAVY_UPDATE_DOMAINS: &[&str] = &[
     "steamcontent.com",
 ];
 
+/// Strictly domestic Mainland China domains & CDNs routed natively via local broadband
+/// inside the `:18100` Smart Router so apps like Codex/Cursor opening `qq.com`, WeChat,
+/// Feishu, or Taobao never trigger overseas-IP risk alerts or burn residential proxy quota.
+/// Explicit fixed-line rules in `policy.routes` / `temp_overrides` ALWAYS take priority.
+pub const DEFAULT_DOMESTIC_DIRECT_DOMAINS: &[&str] = &[
+    "cn",
+    "qq.com",
+    "gtimg.com",
+    "gtimg.cn",
+    "qpic.cn",
+    "qlogo.cn",
+    "myqcloud.com",
+    "qcloud.com",
+    "tencent.com",
+    "tencent-cloud.net",
+    "tenpay.com",
+    "servicewechat.com",
+    "weiyun.com",
+    "baidu.com",
+    "bdstatic.com",
+    "bdimg.com",
+    "baidubce.com",
+    "bcebos.com",
+    "taobao.com",
+    "tmall.com",
+    "1688.com",
+    "mmstat.com",
+    "alipay.com",
+    "alipayobjects.com",
+    "aliyun.com",
+    "aliyuncs.com",
+    "alibabacloud.com",
+    "dingtalk.com",
+    "cainiao.com",
+    "ele.me",
+    "jd.com",
+    "360buyimg.com",
+    "jdcloud.com",
+    "meituan.com",
+    "meituan.net",
+    "dianping.com",
+    "dpfile.com",
+    "pinduoduo.com",
+    "yangkeduo.com",
+    "pddpic.com",
+    "ctrip.com",
+    "c-ctrip.com",
+    "xiaojukeji.com",
+    "vip.com",
+    "douyin.com",
+    "douyincdn.com",
+    "douyinvod.com",
+    "iesdouyin.com",
+    "toutiao.com",
+    "snssdk.com",
+    "pstatp.com",
+    "byteimg.com",
+    "zijieapi.com",
+    "volcengine.com",
+    "volces.com",
+    "feishucdn.com",
+    "bilibili.com",
+    "bilivideo.com",
+    "hdslb.com",
+    "biliapi.net",
+    "xiaohongshu.com",
+    "xhscdn.com",
+    "kuaishou.com",
+    "yximgs.com",
+    "zhihu.com",
+    "zhimg.com",
+    "weibo.com",
+    "sina.com",
+    "douban.com",
+    "doubanio.com",
+    "hupu.com",
+    "163.com",
+    "126.com",
+    "126.net",
+    "127.net",
+    "netease.com",
+    "ydstatic.com",
+    "sohu.com",
+    "itc.cn",
+    "iqiyi.com",
+    "qiyipic.com",
+    "youku.com",
+    "ykimg.com",
+    "mgtv.com",
+    "ximalaya.com",
+    "xmcdn.com",
+    "gitee.com",
+    "csdn.net",
+    "csdnimg.cn",
+    "oschina.net",
+    "51cto.com",
+    "cnblogs.com",
+    "npmmirror.com",
+    "huaweicloud.com",
+    "huawei.com",
+    "vmall.com",
+    "xiaomi.com",
+    "mi.com",
+    "miui.com",
+    "oppo.com",
+    "vivo.com",
+    "wps.com",
+    "deepseek.com",
+    "zhipuai.cn",
+    "baichuan-ai.com",
+    "aliyunpan.com",
+    "123pan.com",
+];
+
+// Sorted, non-overlapping major Mainland China APNIC/CNNIC IPv4 blocks (network u32, prefix len).
+const DOMESTIC_CN_IPV4_CIDRS: &[(u32, u8)] = &[
+    (u32::from_be_bytes([1, 12, 0, 0]), 14),
+    (u32::from_be_bytes([14, 16, 0, 0]), 12),
+    (u32::from_be_bytes([14, 104, 0, 0]), 13),
+    (u32::from_be_bytes([14, 112, 0, 0]), 12),
+    (u32::from_be_bytes([14, 144, 0, 0]), 12),
+    (u32::from_be_bytes([14, 204, 0, 0]), 14),
+    (u32::from_be_bytes([14, 208, 0, 0]), 12),
+    (u32::from_be_bytes([27, 8, 0, 0]), 13),
+    (u32::from_be_bytes([27, 16, 0, 0]), 12),
+    (u32::from_be_bytes([27, 36, 0, 0]), 14),
+    (u32::from_be_bytes([27, 148, 0, 0]), 14),
+    (u32::from_be_bytes([27, 152, 0, 0]), 13),
+    (u32::from_be_bytes([27, 184, 0, 0]), 13),
+    (u32::from_be_bytes([36, 0, 0, 0]), 10),
+    (u32::from_be_bytes([36, 96, 0, 0]), 11),
+    (u32::from_be_bytes([36, 128, 0, 0]), 10),
+    (u32::from_be_bytes([39, 64, 0, 0]), 11),
+    (u32::from_be_bytes([39, 96, 0, 0]), 11),
+    (u32::from_be_bytes([39, 128, 0, 0]), 10),
+    (u32::from_be_bytes([42, 48, 0, 0]), 12),
+    (u32::from_be_bytes([42, 80, 0, 0]), 12),
+    (u32::from_be_bytes([42, 120, 0, 0]), 13),
+    (u32::from_be_bytes([42, 176, 0, 0]), 12),
+    (u32::from_be_bytes([42, 192, 0, 0]), 11),
+    (u32::from_be_bytes([42, 224, 0, 0]), 11),
+    (u32::from_be_bytes([49, 4, 0, 0]), 14),
+    (u32::from_be_bytes([49, 64, 0, 0]), 11),
+    (u32::from_be_bytes([58, 16, 0, 0]), 12),
+    (u32::from_be_bytes([58, 32, 0, 0]), 11),
+    (u32::from_be_bytes([58, 208, 0, 0]), 12),
+    (u32::from_be_bytes([58, 240, 0, 0]), 12),
+    (u32::from_be_bytes([59, 32, 0, 0]), 11),
+    (u32::from_be_bytes([59, 64, 0, 0]), 11),
+    (u32::from_be_bytes([59, 108, 0, 0]), 14),
+    (u32::from_be_bytes([59, 172, 0, 0]), 14),
+    (u32::from_be_bytes([60, 0, 0, 0]), 11),
+    (u32::from_be_bytes([60, 160, 0, 0]), 11),
+    (u32::from_be_bytes([60, 208, 0, 0]), 12),
+    (u32::from_be_bytes([61, 48, 0, 0]), 13),
+    (u32::from_be_bytes([61, 128, 0, 0]), 10),
+    (u32::from_be_bytes([101, 64, 0, 0]), 10),
+    (u32::from_be_bytes([101, 200, 0, 0]), 13),
+    (u32::from_be_bytes([101, 224, 0, 0]), 12),
+    (u32::from_be_bytes([106, 0, 0, 0]), 9),
+    (u32::from_be_bytes([110, 80, 0, 0]), 13),
+    (u32::from_be_bytes([110, 176, 0, 0]), 12),
+    (u32::from_be_bytes([110, 240, 0, 0]), 12),
+    (u32::from_be_bytes([111, 0, 0, 0]), 8),
+    (u32::from_be_bytes([112, 0, 0, 0]), 9),
+    (u32::from_be_bytes([113, 0, 0, 0]), 9),
+    (u32::from_be_bytes([114, 80, 0, 0]), 12),
+    (u32::from_be_bytes([114, 96, 0, 0]), 12),
+    (u32::from_be_bytes([114, 112, 0, 0]), 12),
+    (u32::from_be_bytes([114, 216, 0, 0]), 13),
+    (u32::from_be_bytes([114, 240, 0, 0]), 12),
+    (u32::from_be_bytes([115, 28, 0, 0]), 15),
+    (u32::from_be_bytes([115, 192, 0, 0]), 11),
+    (u32::from_be_bytes([116, 0, 0, 0]), 11),
+    (u32::from_be_bytes([116, 62, 0, 0]), 16),
+    (u32::from_be_bytes([116, 128, 0, 0]), 9),
+    (u32::from_be_bytes([117, 0, 0, 0]), 9),
+    (u32::from_be_bytes([117, 128, 0, 0]), 10),
+    (u32::from_be_bytes([118, 24, 0, 0]), 15),
+    (u32::from_be_bytes([118, 72, 0, 0]), 13),
+    (u32::from_be_bytes([118, 112, 0, 0]), 13),
+    (u32::from_be_bytes([118, 178, 0, 0]), 16),
+    (u32::from_be_bytes([118, 190, 0, 0]), 16),
+    (u32::from_be_bytes([119, 0, 0, 0]), 13),
+    (u32::from_be_bytes([119, 28, 0, 0]), 15),
+    (u32::from_be_bytes([119, 96, 0, 0]), 13),
+    (u32::from_be_bytes([119, 112, 0, 0]), 12),
+    (u32::from_be_bytes([119, 128, 0, 0]), 12),
+    (u32::from_be_bytes([119, 144, 0, 0]), 13),
+    (u32::from_be_bytes([120, 24, 0, 0]), 14),
+    (u32::from_be_bytes([120, 48, 0, 0]), 14),
+    (u32::from_be_bytes([120, 55, 0, 0]), 16),
+    (u32::from_be_bytes([120, 76, 0, 0]), 14),
+    (u32::from_be_bytes([120, 192, 0, 0]), 10),
+    (u32::from_be_bytes([121, 8, 0, 0]), 13),
+    (u32::from_be_bytes([121, 32, 0, 0]), 13),
+    (u32::from_be_bytes([121, 40, 0, 0]), 14),
+    (u32::from_be_bytes([121, 224, 0, 0]), 12),
+    (u32::from_be_bytes([122, 96, 0, 0]), 14),
+    (u32::from_be_bytes([122, 224, 0, 0]), 12),
+    (u32::from_be_bytes([123, 56, 0, 0]), 14),
+    (u32::from_be_bytes([123, 112, 0, 0]), 12),
+    (u32::from_be_bytes([123, 128, 0, 0]), 11),
+    (u32::from_be_bytes([123, 206, 0, 0]), 15),
+    (u32::from_be_bytes([124, 64, 0, 0]), 14),
+    (u32::from_be_bytes([124, 160, 0, 0]), 13),
+    (u32::from_be_bytes([124, 220, 0, 0]), 14),
+    (u32::from_be_bytes([125, 32, 0, 0]), 12),
+    (u32::from_be_bytes([125, 64, 0, 0]), 11),
+    (u32::from_be_bytes([125, 112, 0, 0]), 12),
+    (u32::from_be_bytes([139, 196, 0, 0]), 15),
+    (u32::from_be_bytes([139, 198, 0, 0]), 15),
+    (u32::from_be_bytes([139, 224, 0, 0]), 14),
+    (u32::from_be_bytes([140, 206, 0, 0]), 15),
+    (u32::from_be_bytes([150, 158, 0, 0]), 16),
+    (u32::from_be_bytes([157, 255, 0, 0]), 16),
+    (u32::from_be_bytes([171, 8, 0, 0]), 13),
+    (u32::from_be_bytes([171, 34, 0, 0]), 15),
+    (u32::from_be_bytes([171, 208, 0, 0]), 12),
+    (u32::from_be_bytes([175, 0, 0, 0]), 12),
+    (u32::from_be_bytes([175, 24, 0, 0]), 14),
+    (u32::from_be_bytes([175, 152, 0, 0]), 13),
+    (u32::from_be_bytes([180, 76, 0, 0]), 16),
+    (u32::from_be_bytes([180, 96, 0, 0]), 11),
+    (u32::from_be_bytes([180, 152, 0, 0]), 13),
+    (u32::from_be_bytes([180, 160, 0, 0]), 12),
+    (u32::from_be_bytes([182, 40, 0, 0]), 13),
+    (u32::from_be_bytes([182, 61, 0, 0]), 16),
+    (u32::from_be_bytes([182, 92, 0, 0]), 16),
+    (u32::from_be_bytes([182, 96, 0, 0]), 11),
+    (u32::from_be_bytes([182, 128, 0, 0]), 11),
+    (u32::from_be_bytes([182, 254, 0, 0]), 16),
+    (u32::from_be_bytes([183, 0, 0, 0]), 10),
+    (u32::from_be_bytes([183, 128, 0, 0]), 11),
+    (u32::from_be_bytes([183, 192, 0, 0]), 10),
+    (u32::from_be_bytes([202, 96, 0, 0]), 12),
+    (u32::from_be_bytes([203, 195, 128, 0]), 17),
+    (u32::from_be_bytes([210, 21, 0, 0]), 16),
+    (u32::from_be_bytes([211, 90, 0, 0]), 15),
+    (u32::from_be_bytes([211, 136, 0, 0]), 13),
+    (u32::from_be_bytes([218, 0, 0, 0]), 11),
+    (u32::from_be_bytes([218, 56, 0, 0]), 13),
+    (u32::from_be_bytes([218, 64, 0, 0]), 11),
+    (u32::from_be_bytes([219, 128, 0, 0]), 11),
+    (u32::from_be_bytes([220, 160, 0, 0]), 11),
+    (u32::from_be_bytes([220, 181, 0, 0]), 16),
+    (u32::from_be_bytes([221, 0, 0, 0]), 12),
+    (u32::from_be_bytes([221, 176, 0, 0]), 12),
+    (u32::from_be_bytes([221, 192, 0, 0]), 11),
+    (u32::from_be_bytes([221, 224, 0, 0]), 12),
+    (u32::from_be_bytes([222, 64, 0, 0]), 11),
+    (u32::from_be_bytes([222, 128, 0, 0]), 9),
+    (u32::from_be_bytes([223, 4, 0, 0]), 14),
+    (u32::from_be_bytes([223, 64, 0, 0]), 11),
+    (u32::from_be_bytes([223, 96, 0, 0]), 12),
+    (u32::from_be_bytes([223, 104, 0, 0]), 13),
+    (u32::from_be_bytes([223, 166, 0, 0]), 15),
+];
+
+pub fn is_likely_domestic_cn_ipv4(ip: IpAddr) -> bool {
+    let v4 = match ip {
+        IpAddr::V4(v4) => v4,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4,
+            None => return false,
+        },
+    };
+    let o = v4.octets();
+    if v4.is_loopback()
+        || v4.is_private()
+        || v4.is_unspecified()
+        || v4.is_link_local()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || (o[0] == 100 && (64..=127).contains(&o[1]))
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+    {
+        return false;
+    }
+    let val = u32::from(v4);
+    DOMESTIC_CN_IPV4_CIDRS.iter().any(|&(net, prefix)| {
+        let mask = if prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - prefix)
+        };
+        (val & mask) == (net & mask)
+    })
+}
+
+pub fn match_domestic_direct_domain(raw_host: &str, extra_direct: &[String]) -> Option<String> {
+    let host = normalize_target_host(raw_host);
+    if host.is_empty() || is_loopback_host(&host) {
+        return None;
+    }
+    for rule in DEFAULT_DOMESTIC_DIRECT_DOMAINS {
+        if rule_matches_host(&host, rule) {
+            return Some((*rule).to_owned());
+        }
+    }
+    for custom in extra_direct {
+        let pat = normalize_rule_pattern(custom);
+        if !pat.is_empty() && rule_matches_host(&host, &pat) {
+            return Some(pat);
+        }
+    }
+    if let Ok(ip) = host.parse::<IpAddr>()
+        && is_likely_domestic_cn_ipv4(ip)
+    {
+        return Some("cn-ipv4".to_owned());
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum DomainGuardMode {
@@ -596,5 +910,31 @@ mod tests {
             normalize_rule_pattern("https://app.example.com:8443/login"),
             "app.example.com"
         );
+    }
+
+    #[test]
+    fn domestic_direct_matches_cn_and_qq_without_false_matching_overseas_sites() {
+        assert_eq!(
+            match_domestic_direct_domain("www.qq.com", &[]).as_deref(),
+            Some("qq.com")
+        );
+        assert_eq!(
+            match_domestic_direct_domain("open.feishu.cn", &[]).as_deref(),
+            Some("cn")
+        );
+        assert_eq!(
+            match_domestic_direct_domain("corp.internal.example", &["internal.example".to_owned()]).as_deref(),
+            Some("internal.example")
+        );
+        assert!(match_domestic_direct_domain("edition.cnn.com", &[]).is_none());
+        assert!(match_domestic_direct_domain("api.openai.com", &[]).is_none());
+        assert!(match_domestic_direct_domain("claude.ai", &[]).is_none());
+        assert!(match_domestic_direct_domain("www.tiktok.com", &[]).is_none());
+        assert!(is_likely_domestic_cn_ipv4("114.114.114.114".parse().unwrap()));
+        assert!(is_likely_domestic_cn_ipv4("223.5.5.5".parse().unwrap()));
+        assert!(!is_likely_domestic_cn_ipv4("1.1.1.1".parse().unwrap()));
+        assert!(!is_likely_domestic_cn_ipv4("8.8.8.8".parse().unwrap()));
+        assert!(!is_likely_domestic_cn_ipv4("160.79.104.10".parse().unwrap()));
+        assert!(!is_likely_domestic_cn_ipv4("127.0.0.1".parse().unwrap()));
     }
 }

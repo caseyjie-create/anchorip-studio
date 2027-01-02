@@ -350,12 +350,15 @@ impl GatewayManager {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_smart_router_rules_in_place(
         &self,
         routes: Vec<crate::smart_router::SmartRouteRule>,
         temp_overrides: Vec<crate::smart_router::SmartRouteRule>,
         bypass_heavy_domains: bool,
         bypass_domains: Vec<String>,
+        bypass_domestic_direct: bool,
+        direct_domains: Vec<String>,
         reserved_local_ports: Vec<u16>,
     ) {
         let mut guard = self.smart_router_policy.write();
@@ -363,6 +366,8 @@ impl GatewayManager {
         guard.temp_overrides = temp_overrides;
         guard.bypass_heavy_domains = bypass_heavy_domains;
         guard.bypass_domains = bypass_domains;
+        guard.bypass_domestic_direct = bypass_domestic_direct;
+        guard.direct_domains = direct_domains;
         guard.reserved_local_ports = reserved_local_ports;
     }
 

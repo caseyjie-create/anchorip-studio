@@ -190,8 +190,8 @@ export function buildProxyEnvPatch(line, { nodeUseEnvProxy = true } = {}) {
     http_proxy: httpProxy,
     https_proxy: httpProxy,
     all_proxy: socksProxy,
-    NO_PROXY: '127.0.0.1,localhost',
-    no_proxy: '127.0.0.1,localhost',
+    NO_PROXY: '127.0.0.1,localhost,::1',
+    no_proxy: '127.0.0.1,localhost,::1',
     ANCHOR_IP_LINE: line.name,
     ANCHOR_IP_PORT: String(line.localPort),
   }
@@ -394,6 +394,60 @@ export async function verifyLineForRun({
     snapshot: snap,
     probe,
     envPatch: buildProxyEnvPatch(matched, { nodeUseEnvProxy }),
+  }
+}
+
+/**
+ * Verifies that AnchorIP Studio's unified Smart Router (:18100) is listening (and that target
+ * fixed lines referenced by enabled PAC rules are healthy) before running CLI agents with `--smart`.
+ */
+export async function verifySmartRouterForRun({
+  port,
+  token,
+  nodeUseEnvProxy = true,
+  fetchImpl = fetch,
+}) {
+  const status = await fetchStudioStatus({ port, token, fetchImpl })
+  const sr = status.smartRouter || null
+  if (!sr || !sr.listening || !sr.listenPort || Number(sr.listenPort) <= 0) {
+    const err = new Error(
+      '[Fail-Closed 阻断] 智能分流总口 (:18100) 未在监听状态，请先在 AnchorIP Studio 开启智能总口后再使用 --smart',
+    )
+    err.exitCode = 2
+    throw err
+  }
+  const enabledRules = (status.pacRules || []).filter((r) => r && r.enabled && r.lineId)
+  if (enabledRules.length > 0) {
+    const referencedLineIds = new Set(enabledRules.map((r) => r.lineId))
+    const snaps = status.snapshots || []
+    const lines = status.lines || []
+    const hasHealthyTarget = Array.from(referencedLineIds).some((lid) => {
+      const line = lines.find((l) => l.id === lid)
+      const snap = snaps.find((s) => s.lineId === lid)
+      return (
+        line &&
+        line.enabled &&
+        !line.standby &&
+        !line.manualPaused &&
+        !line.quotaPaused &&
+        snap &&
+        snap.listening &&
+        (snap.gateState === 'active' || snap.gateState === 'verifying')
+      )
+    })
+    if (!hasHealthyTarget) {
+      const err = new Error(
+        '[Fail-Closed 阻断] 智能总口关联的固定专线均未处于活跃监听状态，已拒绝启动以防流量跑偏',
+      )
+      err.exitCode = 2
+      throw err
+    }
+  }
+  const srLine = { name: 'Smart Router', localPort: Number(sr.listenPort) }
+  return {
+    smartRouter: sr,
+    line: srLine,
+    envPatch: buildProxyEnvPatch(srLine, { nodeUseEnvProxy }),
   }
 }
 

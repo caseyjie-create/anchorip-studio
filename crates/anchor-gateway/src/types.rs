@@ -138,6 +138,8 @@ pub struct AuditTarget {
     pub cdp_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disallowed_local_ports: Vec<u16>,
+    #[serde(default)]
+    pub exempt_domestic_direct: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,6 +184,12 @@ pub struct RunningAppRadarItem {
     pub process_count: usize,
     pub via_anchor_count: usize,
     pub bypass_count: usize,
+    #[serde(default)]
+    pub domestic_direct_count: usize,
+    #[serde(default)]
+    pub is_custom: bool,
+    #[serde(default)]
+    pub can_launch_fixed_ip: bool,
     pub anchor_ports: Vec<u16>,
     pub status: String,
 }

@@ -56,6 +56,12 @@ export function SmartRouterBar({
   const [fallbackMode, setFallbackMode] = useState<SmartFallbackMode>(
     settings.fallbackMode || 'upstreamOrDirect',
   )
+  const [bypassDomesticDirect, setBypassDomesticDirect] = useState(
+    settings.bypassDomesticDirect !== false,
+  )
+  const [directDomainsText, setDirectDomainsText] = useState(
+    (settings.directDomains ?? []).join(', '),
+  )
   const [allowWsl, setAllowWsl] = useState(Boolean(settings.allowWslDockerBridge))
   const [lanShare, setLanShare] = useState(Boolean(settings.lanShare))
   const [lanUser, setLanUser] = useState(settings.lanUsername || 'anchor')
@@ -67,6 +73,8 @@ export function SmartRouterBar({
   useEffect(() => {
     setPortText(String(settings.listenPort || 18100))
     setFallbackMode(settings.fallbackMode || 'upstreamOrDirect')
+    setBypassDomesticDirect(settings.bypassDomesticDirect !== false)
+    setDirectDomainsText((settings.directDomains ?? []).join(', '))
     setAllowWsl(Boolean(settings.allowWslDockerBridge))
     setLanShare(Boolean(settings.lanShare))
     setLanUser(settings.lanUsername || 'anchor')
@@ -74,6 +82,8 @@ export function SmartRouterBar({
   }, [
     settings.listenPort,
     settings.fallbackMode,
+    settings.bypassDomesticDirect,
+    settings.directDomains,
     settings.allowWslDockerBridge,
     settings.lanShare,
     settings.lanUsername,
@@ -131,11 +141,21 @@ export function SmartRouterBar({
       setLanPass(nextLanPass)
     }
     const nextDispPort = masked ? '••••' : String(parsedPort)
+    const parsedDirectDomains = Array.from(
+      new Set(
+        directDomainsText
+          .split(/[\r\n,;，；\s]+/)
+          .map((d) => d.trim().toLowerCase())
+          .filter(Boolean),
+      ),
+    )
     await applySettings(
       {
         enabled: nextEnabled,
         listenPort: parsedPort,
         fallbackMode,
+        bypassDomesticDirect,
+        directDomains: parsedDirectDomains,
         allowWslDockerBridge: allowWsl,
         lanShare,
         lanUsername: lanShare ? lanUser.trim() || 'anchor' : settings.lanUsername ?? null,
@@ -170,11 +190,21 @@ export function SmartRouterBar({
     if (lanShare && !lanPass.trim()) {
       setLanPass(nextLanPass)
     }
+    const parsedDirectDomains = Array.from(
+      new Set(
+        directDomainsText
+          .split(/[\r\n,;，；\s]+/)
+          .map((d) => d.trim().toLowerCase())
+          .filter(Boolean),
+      ),
+    )
     await applySettings(
       {
         enabled: settings.enabled,
         listenPort: parsedPort,
         fallbackMode,
+        bypassDomesticDirect,
+        directDomains: parsedDirectDomains,
         allowWslDockerBridge: allowWsl,
         lanShare,
         lanUsername: lanShare ? lanUser.trim() || 'anchor' : settings.lanUsername ?? null,
@@ -249,8 +279,8 @@ export function SmartRouterBar({
           >
             {isListening
               ? bi(
-                  `命中固定线 ${status?.routedToLineCount ?? 0} · 默认 ${status?.routedToFallbackCount ?? 0} · 熔断拦截 ${status?.blockedCount ?? 0}`,
-                  `Hits ${status?.routedToLineCount ?? 0} · Fallback ${status?.routedToFallbackCount ?? 0} · Blocked ${status?.blockedCount ?? 0}`,
+                  `命中固定线 ${status?.routedToLineCount ?? 0} · 国内直连 ${status?.routedToDirectCount ?? 0} · 默认 ${status?.routedToFallbackCount ?? 0} · 熔断 ${status?.blockedCount ?? 0}`,
+                  `Hits ${status?.routedToLineCount ?? 0} · CN Direct ${status?.routedToDirectCount ?? 0} · Fallback ${status?.routedToFallbackCount ?? 0} · Blocked ${status?.blockedCount ?? 0}`,
                 )
               : bi(
                   '单端口自动分流 · Cursor / CLI / Safari / WSL2 / 手机',
@@ -341,6 +371,46 @@ export function SmartRouterBar({
                 </select>
               </div>
             </div>
+
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={bypassDomesticDirect}
+                onChange={(e) => setBypassDomesticDirect(e.target.checked)}
+              />
+              <span>
+                <strong>
+                  {bi(
+                    '🇨🇳 国内网站与 .cn 自动直连（免走固定 IP，解决 Codex 打开国内站异常）',
+                    'CN & .cn Auto Direct (local broadband; avoids domestic anomalies in Codex)',
+                  )}
+                </strong>
+                <span style={{ color: 'var(--gh-fg-muted)', marginLeft: 6, fontSize: 11.5 }}>
+                  {bi(
+                    '优先级低于显式固定规则，不影响 Fail-Closed',
+                    'Evaluated strictly after explicit fixed-line rules',
+                  )}
+                </span>
+              </span>
+            </label>
+
+            {bypassDomesticDirect && (
+              <div className="field" style={{ minWidth: 0 }}>
+                <label style={{ fontSize: 11.5 }}>
+                  {bi(
+                    '补充国内直连域名（可选，逗号或换行分隔，已内置 .cn / qq.com 等 100+）',
+                    'Extra direct domains (optional, comma-separated; .cn / qq.com built in)',
+                  )}
+                </label>
+                <input
+                  className="input mono"
+                  style={{ fontSize: 11.5 }}
+                  value={directDomainsText}
+                  onChange={(e) => setDirectDomainsText(e.target.value)}
+                  placeholder="internal.example.cn, mycorp.com"
+                />
+              </div>
+            )}
 
             <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
               <input

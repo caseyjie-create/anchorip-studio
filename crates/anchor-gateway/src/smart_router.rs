@@ -12,10 +12,10 @@
 //! - Unmatched / heavy-update bypass traffic uses dedicated virtual runtime `__smart_fallback__`
 //!   so paid residential quotas are never inflated.
 
-use crate::dial::{dial_for_line, dial_upstream_or_direct, ensure_no_self_loop};
+use crate::dial::{dial_direct_only, dial_for_line, dial_upstream_or_direct, ensure_no_self_loop};
 use crate::domain_guard::{
     DEFAULT_GATEWAY_HEAVY_UPDATE_DOMAINS, DomainGuardDecision, is_loopback_host,
-    normalize_rule_pattern, normalize_target_host, rule_matches_host,
+    match_domestic_direct_domain, normalize_rule_pattern, normalize_target_host, rule_matches_host,
 };
 use crate::manager::{LineRuntime, RunningLine};
 use crate::process::lookup_local_process;
@@ -44,6 +44,8 @@ use uuid::Uuid;
 pub const DEFAULT_SMART_ROUTER_PORT: u16 = 18100;
 pub const SMART_FALLBACK_LINE_ID: &str = "__smart_fallback__";
 pub const SMART_FALLBACK_LINE_NAME: &str = "智能总口 · 默认分流";
+pub const SMART_DIRECT_DOMESTIC_LINE_ID: &str = "__smart_direct_cn__";
+pub const SMART_DIRECT_DOMESTIC_LINE_NAME: &str = "智能总口 · 国内直连";
 
 const SNI_PEEK_PORTS: &[u16] = &[443, 8443];
 
@@ -87,6 +89,10 @@ pub struct SmartRouterPolicy {
     pub bypass_heavy_domains: bool,
     #[serde(default)]
     pub bypass_domains: Vec<String>,
+    #[serde(default = "default_true")]
+    pub bypass_domestic_direct: bool,
+    #[serde(default)]
+    pub direct_domains: Vec<String>,
     #[serde(default)]
     pub routes: Vec<SmartRouteRule>,
     #[serde(default)]
@@ -117,6 +123,8 @@ impl Default for SmartRouterPolicy {
             lan_password: None,
             bypass_heavy_domains: true,
             bypass_domains: Vec::new(),
+            bypass_domestic_direct: true,
+            direct_domains: Vec::new(),
             routes: Vec::new(),
             temp_overrides: Vec::new(),
             reserved_local_ports: vec![DEFAULT_SMART_ROUTER_PORT, 18199],
@@ -137,6 +145,8 @@ pub struct SmartRouterSnapshot {
     pub total_connections: u64,
     pub routed_to_line_count: u64,
     pub routed_to_fallback_count: u64,
+    #[serde(default)]
+    pub routed_to_direct_count: u64,
     pub blocked_count: u64,
     pub wsl_subnets: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -153,6 +163,9 @@ pub enum SmartRouteDecision {
         is_temp: bool,
     },
     BypassHeavy {
+        matched_rule: String,
+    },
+    DirectDomestic {
         matched_rule: String,
     },
     Fallback,
@@ -247,6 +260,14 @@ pub fn evaluate_smart_route(
                 is_temp: false,
             };
         }
+    }
+
+    if policy.bypass_domestic_direct
+        && let Some(matched) = match_domestic_direct_domain(&host, &policy.direct_domains)
+    {
+        return SmartRouteDecision::DirectDomestic {
+            matched_rule: matched,
+        };
     }
 
     SmartRouteDecision::Fallback
@@ -387,6 +408,7 @@ pub(crate) struct SmartRouterState {
     pub total_connections: AtomicU64,
     pub routed_to_line_count: AtomicU64,
     pub routed_to_fallback_count: AtomicU64,
+    pub routed_to_direct_count: AtomicU64,
     pub blocked_count: AtomicU64,
     pub last_error: RwLock<Option<String>>,
     pub wsl_subnets: RwLock<Vec<Ipv4Subnet>>,
@@ -438,6 +460,7 @@ impl SmartRouterState {
             total_connections: AtomicU64::new(0),
             routed_to_line_count: AtomicU64::new(0),
             routed_to_fallback_count: AtomicU64::new(0),
+            routed_to_direct_count: AtomicU64::new(0),
             blocked_count: AtomicU64::new(0),
             last_error: RwLock::new(None),
             wsl_subnets: RwLock::new(Vec::new()),
@@ -506,6 +529,7 @@ impl SmartRouterState {
             total_connections: self.total_connections.load(Ordering::Relaxed),
             routed_to_line_count: self.routed_to_line_count.load(Ordering::Relaxed),
             routed_to_fallback_count: self.routed_to_fallback_count.load(Ordering::Relaxed),
+            routed_to_direct_count: self.routed_to_direct_count.load(Ordering::Relaxed),
             blocked_count: self.blocked_count.load(Ordering::Relaxed),
             wsl_subnets: subnets,
             last_error: self.last_error.read().clone(),
@@ -1335,6 +1359,90 @@ async fn dispatch_smart_route(
             .await;
             Ok(())
         }
+        SmartRouteDecision::DirectDomestic { .. } => {
+            let conn_id = Uuid::new_v4().to_string();
+            let started_at = Utc::now();
+            let direct_spec = direct_domestic_line_spec(policy.listen_port);
+            let dial_res = tokio::select! {
+                biased;
+                _ = fallback_cancel.cancelled() => return Ok(()),
+                _ = ctx.router_cancel.cancelled() => {
+                    reject_client(
+                        client,
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                        0x02,
+                    ).await;
+                    return Ok(());
+                }
+                res = dial_direct_only(
+                    &effective_reserved_ports,
+                    &dial_host,
+                    target_port,
+                    is_loopback_peer && !via_sni,
+                ) => res,
+            };
+
+            let mut outcome = match dial_res {
+                Ok(o) => o,
+                Err(err) => {
+                    let msg = err.to_string();
+                    ctx.state.fallback_runtime.push_connection(ConnectionRecord {
+                        id: conn_id,
+                        line_id: SMART_DIRECT_DOMESTIC_LINE_ID.to_owned(),
+                        line_name: SMART_DIRECT_DOMESTIC_LINE_NAME.to_owned(),
+                        target_host: effective_host,
+                        target_port,
+                        inbound_protocol: inbound_proto.to_owned(),
+                        client_pid,
+                        client_process,
+                        bytes_up: 0,
+                        bytes_down: 0,
+                        up_bps: 0,
+                        down_bps: 0,
+                        started_at,
+                        closed_at: Some(Utc::now()),
+                        active: false,
+                        via_upstream: Some("direct-domestic".to_owned()),
+                        error: Some(msg),
+                    });
+                    reject_client(
+                        client,
+                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
+                        0x05,
+                    )
+                    .await;
+                    return Err(err);
+                }
+            };
+
+            ctx.state
+                .routed_to_direct_count
+                .fetch_add(1, Ordering::Relaxed);
+            let initial_up = prefix_buf.len() as u64;
+            ctx.send_initial_bytes(&fallback_cancel, &mut client, &mut outcome.stream, reply, &prefix_buf)
+                .await?;
+
+            relay_and_track_with_options(
+                client,
+                outcome.stream,
+                Arc::clone(&ctx.state.fallback_runtime),
+                direct_spec,
+                conn_id,
+                effective_host,
+                target_port,
+                inbound_proto,
+                client_pid,
+                client_process,
+                outcome.via_upstream,
+                started_at,
+                fallback_cancel,
+                Some(ctx.router_cancel.clone()),
+                initial_up,
+                None,
+            )
+            .await;
+            Ok(())
+        }
         SmartRouteDecision::BypassHeavy { .. } | SmartRouteDecision::Fallback => {
             if policy.fallback_mode == SmartFallbackMode::FailClosedBlock {
                 ctx.state.blocked_count.fetch_add(1, Ordering::Relaxed);
@@ -1448,6 +1556,27 @@ fn fallback_line_spec(port: u16) -> LineSpec {
     LineSpec {
         id: SMART_FALLBACK_LINE_ID.to_owned(),
         name: SMART_FALLBACK_LINE_NAME.to_owned(),
+        local_port: port,
+        enabled: true,
+        chain_mode: crate::types::ChainMode::Direct,
+        jump: None,
+        exit: crate::types::ProxyEndpoint {
+            protocol: crate::types::ProxyProtocol::Http,
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            username: None,
+            password: None,
+        },
+        lan_share: false,
+        lan_username: None,
+        lan_password: None,
+    }
+}
+
+fn direct_domestic_line_spec(port: u16) -> LineSpec {
+    LineSpec {
+        id: SMART_DIRECT_DOMESTIC_LINE_ID.to_owned(),
+        name: SMART_DIRECT_DOMESTIC_LINE_NAME.to_owned(),
         local_port: port,
         enabled: true,
         chain_mode: crate::types::ChainMode::Direct,
@@ -1665,7 +1794,7 @@ mod tests {
                 is_temp_override: false,
                 expires_at: None,
             };
-            manager.update_smart_router_rules_in_place(vec![rule], vec![], false, vec![], vec![port]);
+            manager.update_smart_router_rules_in_place(vec![rule], vec![], false, vec![], true, vec![], vec![port]);
             client.write_all(&crate::sni::build_test_client_hello("pending.test")).await.unwrap();
             tokio::select! {
                 _ = upstream.accept() => panic!("stale policy dialed the fallback"),
@@ -1782,5 +1911,46 @@ mod tests {
         assert!(resp2.starts_with("HTTP/1.1 403"), "expected 403 for DirectLoopback under FailClosedBlock, got: {resp2}");
 
         manager.shutdown_all();
+    }
+
+    #[test]
+    fn explicit_fixed_route_always_beats_domestic_direct_and_qq_routes_direct() {
+        let now = Utc::now();
+        let policy = SmartRouterPolicy {
+            enabled: true,
+            listen_port: 18100,
+            fallback_mode: SmartFallbackMode::FailClosedBlock,
+            bypass_domestic_direct: true,
+            routes: vec![SmartRouteRule {
+                pattern: "special.qq.com".to_owned(),
+                line_id: "us-line".to_owned(),
+                is_temp_override: false,
+                expires_at: None,
+            }],
+            reserved_local_ports: vec![18100, 18101, 18199],
+            ..SmartRouterPolicy::default()
+        };
+        assert_eq!(
+            evaluate_smart_route(&policy, "www.qq.com", 443, now),
+            SmartRouteDecision::DirectDomestic {
+                matched_rule: "qq.com".to_owned()
+            }
+        );
+        assert_eq!(
+            evaluate_smart_route(&policy, "special.qq.com", 443, now),
+            SmartRouteDecision::Line {
+                line_id: "us-line".to_owned(),
+                matched_rule: "special.qq.com".to_owned(),
+                is_temp: false,
+            }
+        );
+        let disabled_domestic = SmartRouterPolicy {
+            bypass_domestic_direct: false,
+            ..policy
+        };
+        assert_eq!(
+            evaluate_smart_route(&disabled_domestic, "www.qq.com", 443, now),
+            SmartRouteDecision::Fallback
+        );
     }
 }

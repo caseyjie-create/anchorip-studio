@@ -13,14 +13,15 @@ import {
   resolvePairingConfig,
   savePairingConfig,
   verifyLineForRun,
+  verifySmartRouterForRun,
 } from '../lib/core.mjs'
 
 function readCliVersion() {
   try {
     const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-    return String(pkg.version || '1.3.5')
+    return String(pkg.version || '1.3.6')
   } catch {
-    return '1.3.5'
+    return '1.3.6'
   }
 }
 
@@ -32,8 +33,8 @@ Usage:
   anchor status                           Show Studio upstream, lines, and verified exits
   anchor doctor [--deep]                  Diagnose pairing, .anchor-ip.yaml, env conflicts, Smart Router & bypasses
   anchor check [--line <name|port>]       Fail-Closed pre-flight check for .anchor-ip.yaml or line
-  anchor run [--line <name|port>] [--no-node-proxy] -- <cmd> [args...]
-                                          Verify fixed IP line then run command with proxy env + NODE_USE_ENV_PROXY=1
+  anchor run [--smart | --line <name|port>] [--no-node-proxy] -- <cmd> [args...]
+                                          Verify Smart Router (:18100) or fixed IP line then run command with proxy env + NODE_USE_ENV_PROXY=1
   anchor browser start <workspace>        Fail-Closed launch of an isolated workspace (prints loopback CDP URL if enabled)
   anchor -v, --version                    Print CLI version
 
@@ -46,10 +47,13 @@ Examples:
 
 function parseLineOption(args) {
   let lineOpt = null
+  let useSmart = false
   let noNodeProxy = false
   const rest = []
   for (let i = 0; i < args.length; i += 1) {
-    if (args[i] === '--line' || args[i].startsWith('--line=')) {
+    if (args[i] === '--smart') {
+      useSmart = true
+    } else if (args[i] === '--line' || args[i].startsWith('--line=')) {
       lineOpt = (args[i] === '--line' ? args[++i] : args[i].slice('--line='.length))?.trim()
       const port = /^:?\d+$/.test(lineOpt) ? Number(lineOpt.replace(/^:/, '')) : null
       if (!lineOpt || lineOpt.startsWith('--') || (port !== null && (port < 1 || port > 65535))) {
@@ -64,7 +68,7 @@ function parseLineOption(args) {
       rest.push(args[i])
     }
   }
-  return { lineOpt, noNodeProxy, rest }
+  return { lineOpt, useSmart, noNodeProxy, rest }
 }
 
 async function main() {
@@ -210,26 +214,33 @@ async function main() {
   }
 
   if (cmd === 'check' || cmd === 'run') {
-    const { lineOpt, noNodeProxy, rest } = parseLineOption(argv.slice(1))
+    const { lineOpt, useSmart, noNodeProxy, rest } = parseLineOption(argv.slice(1))
     const proj = findProjectConfig(process.cwd())
     const useNodeProxy = !noNodeProxy && (proj ? proj.nodeUseEnvProxy !== false : true)
     const portOptCandidate = lineOpt ? lineOpt.trim().replace(/^:/, '') : ''
     const isNumericPortOpt = Boolean(portOptCandidate && /^\d+$/.test(portOptCandidate))
-    const result = await verifyLineForRun({
-      ...pairing,
-      targetLineId: lineOpt ? null : proj?.lineId || null,
-      targetLocalPort: isNumericPortOpt ? Number(portOptCandidate) : lineOpt ? null : proj?.localPort || null,
-      targetLineName: lineOpt && !isNumericPortOpt ? lineOpt : lineOpt ? null : proj?.line || null,
-      nodeUseEnvProxy: useNodeProxy,
-      verifyExit: proj ? proj.verifyExit !== false : true,
-      strictMode: proj ? proj.strictMode !== false : true,
-    })
+    const result = useSmart
+      ? await verifySmartRouterForRun({
+          ...pairing,
+          nodeUseEnvProxy: useNodeProxy,
+        })
+      : await verifyLineForRun({
+          ...pairing,
+          targetLineId: lineOpt ? null : proj?.lineId || null,
+          targetLocalPort: isNumericPortOpt ? Number(portOptCandidate) : lineOpt ? null : proj?.localPort || null,
+          targetLineName: lineOpt && !isNumericPortOpt ? lineOpt : lineOpt ? null : proj?.line || null,
+          nodeUseEnvProxy: useNodeProxy,
+          verifyExit: proj ? proj.verifyExit !== false : true,
+          strictMode: proj ? proj.strictMode !== false : true,
+        })
 
     const exitSummary = result.probe?.exitIp
       ? `${result.probe.exitIp} (${result.probe.grade})`
-      : 'active'
+      : useSmart
+        ? 'smart-router'
+        : 'active'
     console.error(
-      `[AnchorIP] ✓ ${result.line.name} (127.0.0.1:${result.line.localPort}) · ${exitSummary}${proj ? ` · from ${proj.filePath}` : ''}`,
+      `[AnchorIP] ✓ ${result.line.name} (127.0.0.1:${result.line.localPort}) · ${exitSummary}${!useSmart && proj ? ` · from ${proj.filePath}` : ''}`,
     )
 
     if (cmd === 'check') {
@@ -237,7 +248,7 @@ async function main() {
     }
 
     if (rest.length === 0) {
-      console.error('用法：anchor run [--line <名称或端口>] -- <命令> [参数...]')
+      console.error('用法：anchor run [--smart | --line <名称或端口>] -- <命令> [参数...]')
       process.exit(1)
     }
 

@@ -1,3 +1,4 @@
+use crate::domain_guard::is_likely_domestic_cn_ipv4;
 use crate::types::{AuditTarget, BypassSocketLeak, ProcessBypassAudit, RunningAppRadarItem};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -7,8 +8,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 /// Connecting to one of these (or any dynamic disallowed local port such as another AnchorIP line or OS upstream)
 /// instead of the bound AnchorIP fixed port indicates a bypass or cross-line contamination.
 const KNOWN_OTHER_LOCAL_PROXY_PORTS: &[u16] = &[
-    1080, 1081, 1082, 1083, 2080, 2081, 7890, 7891, 7892, 7893, 7894, 7895, 7896, 7897, 7898,
-    7899, 8080, 8118, 8888, 9090, 10800, 10801, 10808, 10809, 10810, 12334, 20170, 20171, 20172,
+    1080, 1081, 1082, 1083, 1087, 2080, 2081, 6152, 6153, 7890, 7891, 7892, 7893, 7894, 7895, 7896,
+    7897, 7898, 7899, 8080, 8118, 8888, 9090, 10800, 10801, 10808, 10809, 10810, 12334, 20170,
+    20171, 20172,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,16 +165,18 @@ fn extract_unix_process_name(comm_raw: &str) -> String {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(trimmed);
-    if exe_name.eq_ignore_ascii_case("electron")
-        && let Some(idx) = lower.find(".app/contents/")
-    {
+    // Extract macOS `.app` bundle name for Electron wrappers AND native macOS apps (e.g. Zed, ChatGPT, Warp)
+    if let Some(idx) = lower.find(".app/contents/") {
         let before_app = &trimmed[..idx];
         let bundle_stem = before_app
             .rsplit('/')
             .next()
             .unwrap_or(before_app)
             .trim();
-        if !bundle_stem.is_empty() {
+        if !bundle_stem.is_empty()
+            && (exe_name.eq_ignore_ascii_case("electron")
+                || lower[idx..].starts_with(".app/contents/macos/"))
+        {
             return bundle_stem.to_owned();
         }
     }
@@ -451,12 +455,23 @@ fn resolve_pid_image_name(pid: u32) -> Option<String> {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct DynamicAppRadarSpec {
+    pub app_id: String,
+    pub display_name: String,
+    pub category: String,
+    pub match_stems: Vec<String>,
+    pub is_custom: bool,
+    pub can_launch_fixed_ip: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct KnownAppSpec {
     app_id: &'static str,
     display_name: &'static str,
     category: &'static str,
     match_stems: &'static [&'static str],
+    can_launch_fixed_ip: bool,
 }
 
 const KNOWN_RUNNING_APPS: &[KnownAppSpec] = &[
@@ -465,60 +480,175 @@ const KNOWN_RUNNING_APPS: &[KnownAppSpec] = &[
         display_name: "Google Antigravity",
         category: "ai_client",
         match_stems: &["antigravity"],
+        can_launch_fixed_ip: true,
     },
     KnownAppSpec {
         app_id: "cursor",
         display_name: "Cursor IDE",
         category: "ai_client",
         match_stems: &["cursor"],
+        can_launch_fixed_ip: true,
     },
     KnownAppSpec {
         app_id: "claude-desktop",
         display_name: "Claude Desktop",
         category: "ai_client",
         match_stems: &["claude"],
+        can_launch_fixed_ip: true,
     },
     KnownAppSpec {
         app_id: "windsurf",
         display_name: "Windsurf IDE",
         category: "ai_client",
         match_stems: &["windsurf"],
+        can_launch_fixed_ip: true,
     },
     KnownAppSpec {
         app_id: "vscode",
         display_name: "VS Code",
         category: "ai_client",
         match_stems: &["code", "visual studio code"],
+        can_launch_fixed_ip: true,
+    },
+    KnownAppSpec {
+        app_id: "vscode-insiders",
+        display_name: "VS Code Insiders",
+        category: "ai_client",
+        match_stems: &["code - insiders", "visual studio code - insiders"],
+        can_launch_fixed_ip: true,
+    },
+    KnownAppSpec {
+        app_id: "trae",
+        display_name: "Trae IDE",
+        category: "ai_client",
+        match_stems: &["trae"],
+        can_launch_fixed_ip: true,
+    },
+    KnownAppSpec {
+        app_id: "kiro",
+        display_name: "AWS Kiro",
+        category: "ai_client",
+        match_stems: &["kiro"],
+        can_launch_fixed_ip: true,
+    },
+    KnownAppSpec {
+        app_id: "zed",
+        display_name: "Zed Editor",
+        category: "ai_client",
+        match_stems: &["zed"],
+        can_launch_fixed_ip: true,
+    },
+    KnownAppSpec {
+        app_id: "vscodium",
+        display_name: "VSCodium",
+        category: "ai_client",
+        match_stems: &["codium", "vscodium"],
+        can_launch_fixed_ip: true,
+    },
+    KnownAppSpec {
+        app_id: "codex-desktop",
+        display_name: "OpenAI Codex / ChatGPT",
+        category: "ai_client",
+        match_stems: &["codex", "chatgpt"],
+        can_launch_fixed_ip: true,
+    },
+    KnownAppSpec {
+        app_id: "opencode-desktop",
+        display_name: "OpenCode",
+        category: "ai_client",
+        match_stems: &["opencode"],
+        can_launch_fixed_ip: true,
+    },
+    KnownAppSpec {
+        app_id: "cherry-studio",
+        display_name: "Cherry Studio",
+        category: "ai_client",
+        match_stems: &["cherry studio"],
+        can_launch_fixed_ip: true,
+    },
+    KnownAppSpec {
+        app_id: "chatbox",
+        display_name: "Chatbox",
+        category: "ai_client",
+        match_stems: &["chatbox"],
+        can_launch_fixed_ip: true,
+    },
+    KnownAppSpec {
+        app_id: "chatwise",
+        display_name: "ChatWise",
+        category: "ai_client",
+        match_stems: &["chatwise"],
+        can_launch_fixed_ip: true,
+    },
+    KnownAppSpec {
+        app_id: "lm-studio",
+        display_name: "LM Studio",
+        category: "ai_client",
+        match_stems: &["lm studio"],
+        can_launch_fixed_ip: true,
+    },
+    KnownAppSpec {
+        app_id: "msty",
+        display_name: "Msty / AnythingLLM / Jan",
+        category: "ai_client",
+        match_stems: &["msty", "anythingllm", "jan"],
+        can_launch_fixed_ip: true,
+    },
+    KnownAppSpec {
+        app_id: "tradingview",
+        display_name: "TradingView",
+        category: "finance",
+        match_stems: &["tradingview"],
+        can_launch_fixed_ip: true,
+    },
+    KnownAppSpec {
+        app_id: "ibkr-tws",
+        display_name: "Interactive Brokers TWS",
+        category: "finance",
+        match_stems: &["tws"],
+        can_launch_fixed_ip: false,
+    },
+    KnownAppSpec {
+        app_id: "moomoo",
+        display_name: "Moomoo / Futu",
+        category: "finance",
+        match_stems: &["moomoo", "futuniuniu", "ftnn"],
+        can_launch_fixed_ip: false,
     },
     KnownAppSpec {
         app_id: "chrome",
         display_name: "Google Chrome",
         category: "browser",
         match_stems: &["chrome", "google chrome"],
+        can_launch_fixed_ip: false,
     },
     KnownAppSpec {
         app_id: "edge",
         display_name: "Microsoft Edge",
         category: "browser",
         match_stems: &["msedge", "microsoft edge"],
+        can_launch_fixed_ip: false,
     },
     KnownAppSpec {
         app_id: "firefox",
         display_name: "Mozilla Firefox",
         category: "browser",
         match_stems: &["firefox"],
+        can_launch_fixed_ip: false,
     },
     KnownAppSpec {
         app_id: "safari",
         display_name: "Safari",
         category: "browser",
         match_stems: &["safari", "com.apple.webkit.networking"],
+        can_launch_fixed_ip: false,
     },
     KnownAppSpec {
         app_id: "telegram",
         display_name: "Telegram",
         category: "messenger",
         match_stems: &["telegram"],
+        can_launch_fixed_ip: false,
     },
 ];
 
@@ -527,11 +657,36 @@ fn normalize_proc_stem(raw: &str) -> String {
     low.strip_suffix(".exe").unwrap_or(&low).to_owned()
 }
 
+#[cfg(test)]
 fn build_running_app_radar(
     proc_snap: &HashMap<u32, (u32, String)>,
     sockets: &[OsTcpSocket],
     anchor_ports: &[u16],
     local_api_port: u16,
+) -> Vec<RunningAppRadarItem> {
+    let empty_pids = HashSet::new();
+    build_running_app_radar_extended(
+        proc_snap,
+        sockets,
+        &[],
+        anchor_ports,
+        &[],
+        local_api_port,
+        &empty_pids,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_running_app_radar_extended(
+    proc_snap: &HashMap<u32, (u32, String)>,
+    sockets: &[OsTcpSocket],
+    extra_specs: &[DynamicAppRadarSpec],
+    anchor_ports: &[u16],
+    disallowed_local_ports: &[u16],
+    local_api_port: u16,
+    recent_controlled_pids: &HashSet<u32>,
+    exempt_domestic_direct: bool,
 ) -> Vec<RunningAppRadarItem> {
     let parent_map: HashMap<u32, u32> = proc_snap
         .iter()
@@ -539,16 +694,58 @@ fn build_running_app_radar(
         .collect();
     let anchor_set: HashSet<u16> = anchor_ports.iter().copied().filter(|&p| p > 0).collect();
 
+    let mut specs: Vec<DynamicAppRadarSpec> = KNOWN_RUNNING_APPS
+        .iter()
+        .map(|s| DynamicAppRadarSpec {
+            app_id: s.app_id.to_owned(),
+            display_name: s.display_name.to_owned(),
+            category: s.category.to_owned(),
+            match_stems: s.match_stems.iter().map(|m| (*m).to_owned()).collect(),
+            is_custom: false,
+            can_launch_fixed_ip: s.can_launch_fixed_ip,
+        })
+        .collect();
+    for extra in extra_specs {
+        let stems: Vec<String> = extra
+            .match_stems
+            .iter()
+            .map(|s| normalize_proc_stem(s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if stems.is_empty() {
+            continue;
+        }
+        if let Some(existing) = specs.iter_mut().find(|s| s.app_id == extra.app_id) {
+            for st in stems {
+                if !existing.match_stems.contains(&st) {
+                    existing.match_stems.push(st);
+                }
+            }
+            if extra.is_custom {
+                existing.is_custom = true;
+            }
+            if extra.can_launch_fixed_ip {
+                existing.can_launch_fixed_ip = true;
+            }
+        } else {
+            specs.push(DynamicAppRadarSpec {
+                app_id: extra.app_id.clone(),
+                display_name: extra.display_name.clone(),
+                category: extra.category.clone(),
+                match_stems: stems,
+                is_custom: extra.is_custom,
+                can_launch_fixed_ip: extra.can_launch_fixed_ip,
+            });
+        }
+    }
+
     let mut items = Vec::new();
-    for spec in KNOWN_RUNNING_APPS {
+    for spec in &specs {
         let mut seed_pids: Vec<u32> = proc_snap
             .iter()
             .filter_map(|(&pid, (_, name))| {
                 let stem = normalize_proc_stem(name);
-                spec.match_stems
-                    .iter()
-                    .any(|m| stem == *m)
-                    .then_some(pid)
+                spec.match_stems.contains(&stem).then_some(pid)
             })
             .collect();
         if seed_pids.is_empty() {
@@ -571,6 +768,7 @@ fn build_running_app_radar(
         let tree_pids = collect_descendant_pids(&seed_pids, &parent_map);
         let mut via_anchor_count = 0usize;
         let mut bypass_count = 0usize;
+        let mut domestic_direct_count = 0usize;
         let mut hit_ports: HashSet<u16> = HashSet::new();
 
         for sock in sockets {
@@ -601,13 +799,27 @@ fn build_running_app_radar(
                 0,
                 local_api_port,
                 None,
-                &[],
+                disallowed_local_ports,
             ) {
-                SocketRouteClass::DirectPublicBypass | SocketRouteClass::OtherLocalProxy => {
+                SocketRouteClass::DirectPublicBypass => {
+                    if exempt_domestic_direct && is_likely_domestic_cn_ipv4(sock.remote_ip) {
+                        domestic_direct_count += 1;
+                    } else {
+                        bypass_count += 1;
+                    }
+                }
+                SocketRouteClass::OtherLocalProxy => {
                     bypass_count += 1;
                 }
                 SocketRouteClass::ViaExpectedGateway | SocketRouteClass::LocalInternalIgnored => {}
             }
+        }
+
+        // Preserve "routed" status for bursty AI CLIs/IDEs with verified gateway connections in the last 60s.
+        if via_anchor_count == 0
+            && tree_pids.iter().any(|p| recent_controlled_pids.contains(p))
+        {
+            via_anchor_count = 1;
         }
 
         let mut anchor_ports_vec: Vec<u16> = hit_ports.into_iter().collect();
@@ -624,13 +836,16 @@ fn build_running_app_radar(
         };
 
         items.push(RunningAppRadarItem {
-            app_id: spec.app_id.to_owned(),
-            display_name: spec.display_name.to_owned(),
-            category: spec.category.to_owned(),
+            app_id: spec.app_id.clone(),
+            display_name: spec.display_name.clone(),
+            category: spec.category.clone(),
             root_pid,
             process_count: tree_pids.len(),
             via_anchor_count,
             bypass_count,
+            domestic_direct_count,
+            is_custom: spec.is_custom,
+            can_launch_fixed_ip: spec.can_launch_fixed_ip,
             anchor_ports: anchor_ports_vec,
             status: status.to_owned(),
         });
@@ -639,13 +854,67 @@ fn build_running_app_radar(
     items
 }
 
-/// Strictly read-only OS snapshot scanning well-known AI desktop apps, browsers, and messengers
-/// (including descendant child processes such as Antigravity's `language_server` or Chromium's
-/// `NetworkService`) to detect whether active traffic flows through AnchorIP or bypasses it.
-pub fn scan_known_running_apps(anchor_ports: &[u16], local_api_port: u16) -> Vec<RunningAppRadarItem> {
+/// Strictly read-only OS snapshot scanning built-in & custom AI desktop apps, browsers, and
+/// finance/messenger clients (including descendant child processes such as Antigravity's
+/// `language_server` or Chromium's `NetworkService`).
+pub fn scan_running_apps_extended(
+    extra_specs: &[DynamicAppRadarSpec],
+    anchor_ports: &[u16],
+    disallowed_local_ports: &[u16],
+    local_api_port: u16,
+    recent_controlled_pids: &HashSet<u32>,
+    exempt_domestic_direct: bool,
+) -> Vec<RunningAppRadarItem> {
     let proc_snap = read_os_process_snapshot();
     let sockets = read_os_active_tcp_sockets();
-    build_running_app_radar(&proc_snap, &sockets, anchor_ports, local_api_port)
+    build_running_app_radar_extended(
+        &proc_snap,
+        &sockets,
+        extra_specs,
+        anchor_ports,
+        disallowed_local_ports,
+        local_api_port,
+        recent_controlled_pids,
+        exempt_domestic_direct,
+    )
+}
+
+/// Strictly read-only OS snapshot scanning well-known AI desktop apps, browsers, and messengers.
+pub fn scan_known_running_apps(anchor_ports: &[u16], local_api_port: u16) -> Vec<RunningAppRadarItem> {
+    let empty_pids = HashSet::new();
+    scan_running_apps_extended(&[], anchor_ports, &[], local_api_port, &empty_pids, true)
+}
+
+/// Strictly read-only list of unique running user process names `(pid, process_name)` for the
+/// Custom AI Client "Pick from running processes" dropdown.
+pub fn list_running_processes_basic() -> Vec<(u32, String)> {
+    let snap = read_os_process_snapshot();
+    let mut by_stem: HashMap<String, (u32, String)> = HashMap::new();
+    for (pid, (_, name)) in snap {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || pid <= 4 {
+            continue;
+        }
+        let stem = normalize_proc_stem(trimmed);
+        if matches!(
+            stem.as_str(),
+            "system" | "registry" | "smss" | "csrss" | "wininit" | "services" | "lsass"
+                | "svchost" | "dwm" | "fontdrvhost" | "conhost" | "launchd" | "kernel_task"
+        ) {
+            continue;
+        }
+        by_stem
+            .entry(stem)
+            .and_modify(|e| {
+                if pid < e.0 {
+                    e.0 = pid;
+                }
+            })
+            .or_insert_with(|| (pid, trimmed.to_owned()));
+    }
+    let mut out: Vec<(u32, String)> = by_stem.into_values().collect();
+    out.sort_by_key(|a| a.1.to_ascii_lowercase());
+    out
 }
 
 /// Strictly read-only OS socket audit: verifies whether tracked workspaces and bound desktop apps
@@ -765,6 +1034,9 @@ pub fn audit_processes_for_bypasses(
                         }
                     }
                     SocketRouteClass::DirectPublicBypass => {
+                        if t.exempt_domestic_direct && is_likely_domestic_cn_ipv4(sock.remote_ip) {
+                            continue;
+                        }
                         total_leak_count += 1;
                         if leaks.len() < 12 {
                             leaks.push(BypassSocketLeak {
@@ -1210,5 +1482,77 @@ n192.168.1.5:50000->1.1.1.1:443
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].app_id, "vscode");
         assert_eq!(items[0].status, "running_idle");
+    }
+
+    #[test]
+    fn extracts_macos_native_bundles_exempts_domestic_cn_and_tracks_custom_apps() {
+        assert_eq!(
+            extract_unix_process_name("/Applications/Zed.app/Contents/MacOS/zed"),
+            "Zed"
+        );
+        assert_eq!(
+            extract_unix_process_name("/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"),
+            "ChatGPT"
+        );
+
+        let mut proc_snap = HashMap::new();
+        proc_snap.insert(1000, (1, "MyAgentApp.exe".to_owned()));
+        let sockets = vec![
+            // Domestic China IP (qq.com / AliDNS range) must NOT trigger bypass when exempt_domestic_direct = true
+            OsTcpSocket {
+                pid: 1000,
+                protocol: "tcp4",
+                remote_ip: IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
+                remote_port: 443,
+            },
+        ];
+        let custom_specs = vec![DynamicAppRadarSpec {
+            app_id: "custom_myagent".to_owned(),
+            display_name: "My Agent".to_owned(),
+            category: "ai_client".to_owned(),
+            match_stems: vec!["myagentapp.exe".to_owned()],
+            is_custom: true,
+            can_launch_fixed_ip: true,
+        }];
+        let mut recent_pids = HashSet::new();
+        recent_pids.insert(1000);
+        let items = build_running_app_radar_extended(
+            &proc_snap,
+            &sockets,
+            &custom_specs,
+            &[18100],
+            &[7897],
+            18199,
+            &recent_pids,
+            true,
+        );
+        assert_eq!(items.len(), 1);
+        let it = &items[0];
+        assert!(it.is_custom);
+        assert!(it.can_launch_fixed_ip);
+        assert_eq!(it.domestic_direct_count, 1);
+        assert_eq!(it.bypass_count, 0);
+        assert_eq!(it.via_anchor_count, 1);
+        assert_eq!(it.status, "routed");
+
+        // Disallowed local upstream port (Surge 6152) MUST still count as bypass!
+        let surge_socks = vec![OsTcpSocket {
+            pid: 1000,
+            protocol: "tcp4",
+            remote_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            remote_port: 6152,
+        }];
+        let items_bypass = build_running_app_radar_extended(
+            &proc_snap,
+            &surge_socks,
+            &custom_specs,
+            &[18100],
+            &[6152],
+            18199,
+            &HashSet::new(),
+            true,
+        );
+        assert_eq!(items_bypass[0].bypass_count, 1);
+        assert_eq!(items_bypass[0].status, "bypassing");
     }
 }

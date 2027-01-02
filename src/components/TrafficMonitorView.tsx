@@ -299,6 +299,9 @@ function formatHopLabel(
   bi: (zh: string, en: string) => string,
 ): string {
   const portText = localPort ? `:${masked ? '••••' : localPort}` : ''
+  if (conn.lineId === '__smart_direct_cn__' || conn.viaUpstream === 'direct-domestic') {
+    return bi('🏠 本机宽带 · 国内直连', '🏠 Local Broadband · CN Direct')
+  }
   if (conn.inboundProtocol === 'blocked') {
     return bi(`${portText} → 已熔断截断`, `${portText} → Blocked`)
   }
@@ -477,7 +480,8 @@ export function TrafficMonitorView({
 
   const effectiveLineFilter = useMemo(
     () =>
-      lineFilter !== 'all' && activeLines.some((l) => l.id === lineFilter)
+      lineFilter !== 'all' &&
+      (lineFilter === '__smart_direct_cn__' || activeLines.some((l) => l.id === lineFilter))
         ? lineFilter
         : 'all',
     [lineFilter, activeLines],
@@ -518,7 +522,11 @@ export function TrafficMonitorView({
     () =>
       effectiveLineFilter === 'all'
         ? displayedSource
-        : displayedSource.filter((c) => c.lineId === effectiveLineFilter),
+        : effectiveLineFilter === '__smart_direct_cn__'
+          ? displayedSource.filter(
+              (c) => c.lineId === '__smart_direct_cn__' || c.viaUpstream === 'direct-domestic',
+            )
+          : displayedSource.filter((c) => c.lineId === effectiveLineFilter),
     [displayedSource, effectiveLineFilter],
   )
 
@@ -686,6 +694,7 @@ export function TrafficMonitorView({
       {
         groupKey: string
         title: string
+        isCustom?: boolean
         rootDomain: string
         hosts: Set<string>
         processes: Set<string>
@@ -745,6 +754,7 @@ export function TrafficMonitorView({
         groups.set(groupKey, {
           groupKey,
           title,
+          isCustom: Boolean(matchedPreset?.isCustom),
           rootDomain: primaryRoot,
           hosts: !isSynthetic ? new Set([host]) : new Set(),
           processes: c.clientProcess ? new Set([c.clientProcess]) : new Set(),
@@ -1838,6 +1848,7 @@ export function TrafficMonitorView({
                   onChange={(e) => setLineFilter(e.target.value)}
                 >
                   <option value="all">{bi('全部固定专线', 'All Fixed Lines')}</option>
+                  <option value="__smart_direct_cn__">{bi('🏠 国内直连', '🏠 Domestic Direct')}</option>
                   {activeLines.map((l) => (
                     <option key={l.id} value={l.id}>
                       :{masked ? '••••' : l.localPort} · {maskTextIps(l.name, masked)}
@@ -2076,7 +2087,14 @@ export function TrafficMonitorView({
                         title={bi('点击查看该站点的逐条连接明细', 'Click to view per-connection details')}
                       >
                         <td style={{ paddingLeft: 16 }}>
-                          <div style={{ fontWeight: 650, fontSize: 12.5 }}>{g.title}</div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontWeight: 650, fontSize: 12.5 }}>
+                            <span>{g.title}</span>
+                            {g.isCustom && (
+                              <span className="pill pill-info" style={{ fontSize: 10, padding: '1px 6px' }}>
+                                {bi('自定义', 'Custom')}
+                              </span>
+                            )}
+                          </div>
                           {g.hosts.size > 0 && (
                             <div
                               className="mono muted"
@@ -2291,6 +2309,10 @@ export function TrafficMonitorView({
                                   <ShieldAlert size={10} />
                                   {bi('已拦截', 'Blocked')}
                                 </span>
+                              ) : c.lineId === '__smart_direct_cn__' || c.viaUpstream === 'direct-domestic' ? (
+                                <span className="pill" style={{ fontSize: 10.5 }}>
+                                  {bi('🏠 国内直连', '🏠 CN Direct')}
+                                </span>
                               ) : isGuardBlocked ? (
                                 <span className="pill pill-warn">
                                   <ShieldAlert size={10} />
@@ -2371,6 +2393,10 @@ export function TrafficMonitorView({
                                   }}
                                 >
                                   {bi('未放行（防漏闸门拦截）', 'Cut by Fail-Closed Gate')}
+                                </span>
+                              ) : c.lineId === '__smart_direct_cn__' || c.viaUpstream === 'direct-domestic' ? (
+                                <span className="pill" style={{ fontSize: 10.5 }}>
+                                  {bi('🏠 国内直连', '🏠 CN Direct')}
                                 </span>
                               ) : isGuardBlocked ? (
                                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>

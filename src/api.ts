@@ -4,8 +4,12 @@ import { listen } from '@tauri-apps/api/event'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import type {
   AgentLeaseRecord,
+  AiLaunchStrategy,
   AlertSettings,
   AntidetectAuditReport,
+  CustomAiClientConfig,
+  InspectedExecutableInfo,
+  RunningProcessCandidate,
   AntidetectProfileBinding,
   AntidetectPushResult,
   AntidetectStatus,
@@ -2194,7 +2198,11 @@ let previewState: DashboardState = {
       lanShare: false,
       lanUsername: 'anchor',
       lanPassword: null,
+      bypassDomesticDirect: true,
+      directDomains: [],
     },
+    aiClientPaths: {},
+    customAiClients: [],
     mcpControl: {
       allowBrowserOrchestration: true,
       allowedWorkspaceIds: ['ws_claude_web', 'ws_gemini'],
@@ -2601,6 +2609,7 @@ let previewState: DashboardState = {
     totalConnections: 1622,
     routedToLineCount: 418,
     routedToFallbackCount: 1204,
+    routedToDirectCount: 12,
     blockedCount: 3,
     wslSubnets: ['172.24.160.0/20'],
   },
@@ -2803,6 +2812,14 @@ let previewState: DashboardState = {
       supportsIdeSettings: true,
       ideProxyConfigured: false,
       ideProxyValue: null,
+      category: 'ide',
+      launchStrategy: 'electronChromium',
+      detected: true,
+      isCustom: false,
+      isPathOverridden: false,
+      processNames: ['Antigravity.exe'],
+      associatedDomains: ['antigravity.google', 'cloudcode-pa.googleapis.com'],
+      extraArgs: [],
     },
     {
       appId: 'cursor',
@@ -2812,6 +2829,32 @@ let previewState: DashboardState = {
       supportsIdeSettings: true,
       ideProxyConfigured: true,
       ideProxyValue: 'http://127.0.0.1:18100',
+      category: 'ide',
+      launchStrategy: 'electronChromium',
+      detected: true,
+      isCustom: false,
+      isPathOverridden: false,
+      processNames: ['Cursor.exe'],
+      associatedDomains: ['cursor.com', 'cursor.sh'],
+      extraArgs: [],
+    },
+    {
+      appId: 'codex',
+      name: 'OpenAI Codex Desktop',
+      executable: 'C:\\Users\\demo\\AppData\\Local\\Programs\\Codex\\Codex.exe',
+      displayPath: 'Codex\\Codex.exe',
+      supportsIdeSettings: false,
+      ideProxyConfigured: false,
+      ideProxyValue: null,
+      category: 'desktopApp',
+      launchStrategy: 'electronChromium',
+      detected: true,
+      isCustom: false,
+      isPathOverridden: false,
+      processNames: ['Codex.exe'],
+      associatedDomains: ['openai.com', 'chatgpt.com'],
+      extraArgs: [],
+      sandboxHint: null,
     },
     {
       appId: 'claude-desktop',
@@ -2821,6 +2864,14 @@ let previewState: DashboardState = {
       supportsIdeSettings: false,
       ideProxyConfigured: false,
       ideProxyValue: null,
+      category: 'desktopApp',
+      launchStrategy: 'electronChromium',
+      detected: true,
+      isCustom: false,
+      isPathOverridden: false,
+      processNames: ['Claude.exe'],
+      associatedDomains: ['claude.ai', 'anthropic.com'],
+      extraArgs: [],
     },
     {
       appId: 'vscode',
@@ -2830,6 +2881,82 @@ let previewState: DashboardState = {
       supportsIdeSettings: true,
       ideProxyConfigured: false,
       ideProxyValue: null,
+      category: 'ide',
+      launchStrategy: 'electronChromium',
+      detected: true,
+      isCustom: false,
+      isPathOverridden: false,
+      processNames: ['Code.exe'],
+      associatedDomains: ['github.com', 'githubcopilot.com'],
+      extraArgs: [],
+    },
+    {
+      appId: 'zed',
+      name: 'Zed Editor',
+      executable: '',
+      displayPath: 'zed',
+      supportsIdeSettings: true,
+      ideProxyConfigured: false,
+      ideProxyValue: null,
+      category: 'ide',
+      launchStrategy: 'nativeEnvOnly',
+      detected: false,
+      isCustom: false,
+      isPathOverridden: false,
+      processNames: ['Zed.exe', 'zed'],
+      associatedDomains: ['zed.dev'],
+      extraArgs: [],
+    },
+    {
+      appId: 'claude-code',
+      name: 'Claude Code CLI',
+      executable: 'claude',
+      displayPath: 'claude',
+      supportsIdeSettings: false,
+      ideProxyConfigured: false,
+      ideProxyValue: null,
+      category: 'cliAgent',
+      launchStrategy: 'terminalCli',
+      detected: true,
+      isCustom: false,
+      isPathOverridden: false,
+      processNames: ['claude'],
+      associatedDomains: ['anthropic.com', 'claude.ai'],
+      extraArgs: [],
+    },
+    {
+      appId: 'opencode-cli',
+      name: 'OpenCode CLI',
+      executable: 'opencode',
+      displayPath: 'opencode',
+      supportsIdeSettings: false,
+      ideProxyConfigured: false,
+      ideProxyValue: null,
+      category: 'cliAgent',
+      launchStrategy: 'terminalCli',
+      detected: false,
+      isCustom: false,
+      isPathOverridden: false,
+      processNames: ['opencode'],
+      associatedDomains: ['openrouter.ai'],
+      extraArgs: ['--standalone'],
+    },
+    {
+      appId: 'pi-cli',
+      name: 'Pi Agent CLI',
+      executable: 'pi',
+      displayPath: 'pi',
+      supportsIdeSettings: false,
+      ideProxyConfigured: false,
+      ideProxyValue: null,
+      category: 'cliAgent',
+      launchStrategy: 'terminalCli',
+      detected: false,
+      isCustom: false,
+      isPathOverridden: false,
+      processNames: ['pi'],
+      associatedDomains: ['openrouter.ai'],
+      extraArgs: [],
     },
   ],
   extensionStatus: {
@@ -3742,4 +3869,132 @@ export async function refreshRunningAppRadar(): Promise<RunningAppRadarItem[]> {
     return previewState.runningAppRadar ?? []
   }
   return invoke<RunningAppRadarItem[]>('refresh_running_app_radar')
+}
+
+export async function pickAiClientExecutable(): Promise<InspectedExecutableInfo | null> {
+  if (!isTauri()) {
+    return {
+      inputPath: 'C:\\Program Files\\CustomAI\\CustomAI.exe',
+      resolvedExecutable: 'C:\\Program Files\\CustomAI\\CustomAI.exe',
+      displayName: 'CustomAI',
+      processNames: ['CustomAI.exe'],
+      detectedStrategy: 'electronChromium',
+      exists: true,
+    }
+  }
+  return invoke<InspectedExecutableInfo | null>('pick_ai_client_executable')
+}
+
+export async function inspectAiClientExecutable(path: string): Promise<InspectedExecutableInfo> {
+  if (!isTauri()) {
+    const base = path.split(/[\\/]/).pop() || 'custom'
+    const stem = base.replace(/\.(exe|app|cmd|bat)$/i, '') || base
+    const strategy: AiLaunchStrategy = /code|cursor|electron|codex|trae|kiro/i.test(base)
+      ? 'electronChromium'
+      : 'nativeEnvOnly'
+    return {
+      inputPath: path,
+      resolvedExecutable: path,
+      displayName: stem,
+      processNames: [base],
+      detectedStrategy: strategy,
+      exists: true,
+    }
+  }
+  return invoke<InspectedExecutableInfo>('inspect_ai_client_executable', { path })
+}
+
+export async function listRunningProcessCandidates(): Promise<RunningProcessCandidate[]> {
+  if (!isTauri()) {
+    return [
+      { pid: 4120, processName: 'Codex.exe' },
+      { pid: 6320, processName: 'Cursor.exe' },
+      { pid: 8184, processName: 'TradingView.exe' },
+    ]
+  }
+  return invoke<RunningProcessCandidate[]>('list_running_process_candidates')
+}
+
+export async function saveCustomAiClient(
+  client: CustomAiClientConfig,
+): Promise<CustomAiClientConfig> {
+  if (!isTauri()) {
+    const id = client.id.trim() || `custom-${Date.now().toString(36)}`
+    const saved: CustomAiClientConfig = { ...client, id }
+    const existing = previewState.config.customAiClients ?? []
+    const nextCustom = existing.some((c) => c.id === id)
+      ? existing.map((c) => (c.id === id ? saved : c))
+      : [...existing, saved]
+    const appEntry = {
+      appId: saved.id,
+      name: saved.name,
+      executable: saved.executablePath,
+      displayPath: saved.executablePath.split(/[\\/]/).pop() || saved.executablePath,
+      supportsIdeSettings: saved.ideProxyKind.kind !== 'none',
+      ideProxyConfigured: false,
+      ideProxyValue: null,
+      category: saved.category,
+      launchStrategy: saved.launchStrategy,
+      detected: true,
+      isCustom: true,
+      isPathOverridden: false,
+      processNames: saved.processNames,
+      associatedDomains: saved.associatedDomains,
+      extraArgs: saved.extraArgs,
+      workingDir: saved.workingDir ?? null,
+    }
+    const existingApps = previewState.installedAiApps ?? []
+    previewState = {
+      ...previewState,
+      config: { ...previewState.config, customAiClients: nextCustom },
+      installedAiApps: existingApps.some((a) => a.appId === id)
+        ? existingApps.map((a) => (a.appId === id ? appEntry : a))
+        : [...existingApps, appEntry],
+    }
+    return saved
+  }
+  return invoke<CustomAiClientConfig>('save_custom_ai_client', { client })
+}
+
+export async function deleteCustomAiClient(id: string): Promise<void> {
+  if (!isTauri()) {
+    previewState = {
+      ...previewState,
+      config: {
+        ...previewState.config,
+        customAiClients: (previewState.config.customAiClients ?? []).filter((c) => c.id !== id),
+      },
+      installedAiApps: (previewState.installedAiApps ?? []).filter((a) => a.appId !== id),
+    }
+    return
+  }
+  return invoke<void>('delete_custom_ai_client', { id })
+}
+
+export async function setBuiltinAiClientPath(
+  appId: string,
+  path: string | null,
+): Promise<void> {
+  if (!isTauri()) {
+    const nextPaths = { ...(previewState.config.aiClientPaths ?? {}) }
+    if (path && path.trim()) nextPaths[appId] = path.trim()
+    else delete nextPaths[appId]
+    previewState = {
+      ...previewState,
+      config: { ...previewState.config, aiClientPaths: nextPaths },
+      installedAiApps: (previewState.installedAiApps ?? []).map((a) =>
+        a.appId === appId
+          ? {
+              ...a,
+              executable: path?.trim() || '',
+              displayPath: path?.trim() ? path.split(/[\\/]/).pop() || path : a.displayPath,
+              detected: Boolean(path?.trim()),
+              isPathOverridden: Boolean(path?.trim()),
+            }
+          : a,
+      ),
+    }
+    return
+  }
+  return invoke<void>('set_builtin_ai_client_path', { appId, path })
 }

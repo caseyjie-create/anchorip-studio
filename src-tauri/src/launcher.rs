@@ -1,6 +1,7 @@
 use crate::model::{
-    BrowserKind, FixedLineConfig, InstalledAiApp, InstalledBrowser, ProbeReport, WorkspaceConfig,
-    WorkspaceKind, WorkspaceRuntimeInfo,
+    AiClientCategory, AiLaunchStrategy, BrowserKind, CustomAiClientConfig, FixedLineConfig,
+    IdeProxyConfigKind, InspectedExecutableInfo, InstalledAiApp, InstalledBrowser, ProbeReport,
+    StudioConfig, WorkspaceConfig, WorkspaceKind, WorkspaceRuntimeInfo,
 };
 use crate::storage::profiles_dir;
 use anyhow::{Context, Result, bail};
@@ -420,57 +421,455 @@ pub fn resolve_app_executable_path(raw: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn ide_settings_json_path(app_id: &str) -> Option<PathBuf> {
-    let folder = match app_id {
-        "antigravity" => "Antigravity",
-        "cursor" => "Cursor",
-        "windsurf" => "Windsurf",
-        "vscode" => "Code",
-        _ => return None,
-    };
-    #[cfg(windows)]
-    {
-        let appdata = std::env::var("APPDATA").ok()?;
-        if appdata.trim().is_empty() {
-            return None;
+#[derive(Debug, Clone)]
+pub struct BuiltinAiClientSpec {
+    pub app_id: &'static str,
+    pub name: &'static str,
+    pub category: AiClientCategory,
+    pub launch_strategy: AiLaunchStrategy,
+    pub match_stems: &'static [&'static str],
+    pub associated_domains: &'static [&'static str],
+    pub default_extra_args: &'static [&'static str],
+    pub ide_proxy_kind: BuiltinIdeProxyKind,
+    pub cli_command: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum BuiltinIdeProxyKind {
+    None,
+    VscodeFolder(&'static str),
+    Zed,
+}
+
+impl BuiltinIdeProxyKind {
+    pub fn to_model(self) -> IdeProxyConfigKind {
+        match self {
+            Self::None => IdeProxyConfigKind::None,
+            Self::VscodeFolder(f) => IdeProxyConfigKind::VscodeSettingsJson {
+                folder: f.to_owned(),
+            },
+            Self::Zed => IdeProxyConfigKind::ZedSettingsJson,
         }
-        Some(Path::new(&appdata).join(folder).join("User").join("settings.json"))
     }
-    #[cfg(target_os = "macos")]
-    {
-        let home = std::env::var("HOME").ok()?;
-        if home.trim().is_empty() {
-            return None;
-        }
-        Some(
-            Path::new(&home)
+
+    pub fn supports_ide_settings(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+pub const BUILTIN_AI_CLIENT_SPECS: &[BuiltinAiClientSpec] = &[
+    // --- 10 AI Editors & IDEs ---
+    BuiltinAiClientSpec {
+        app_id: "antigravity",
+        name: "Google Antigravity (反重力)",
+        category: AiClientCategory::Ide,
+        launch_strategy: AiLaunchStrategy::ElectronChromium,
+        match_stems: &["antigravity"],
+        associated_domains: &[
+            "antigravity.google",
+            "antigravity-unleash.goog",
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.sandbox.googleapis.com",
+            "generativelanguage.googleapis.com",
+            "alkalimakersuite-pa.clients6.googleapis.com",
+            "aistudio.google.com",
+            "deepmind.google",
+        ],
+        default_extra_args: &[],
+        ide_proxy_kind: BuiltinIdeProxyKind::VscodeFolder("Antigravity"),
+        cli_command: None,
+    },
+    BuiltinAiClientSpec {
+        app_id: "cursor",
+        name: "Cursor IDE",
+        category: AiClientCategory::Ide,
+        launch_strategy: AiLaunchStrategy::ElectronChromium,
+        match_stems: &["cursor"],
+        associated_domains: &["cursor.sh", "cursor.com", "cursor-cdn.com", "cursorapi.com"],
+        default_extra_args: &[],
+        ide_proxy_kind: BuiltinIdeProxyKind::VscodeFolder("Cursor"),
+        cli_command: None,
+    },
+    BuiltinAiClientSpec {
+        app_id: "windsurf",
+        name: "Windsurf IDE",
+        category: AiClientCategory::Ide,
+        launch_strategy: AiLaunchStrategy::ElectronChromium,
+        match_stems: &["windsurf"],
+        associated_domains: &["windsurf.com", "codeium.com", "codeiumdata.com", "exafunction.com"],
+        default_extra_args: &[],
+        ide_proxy_kind: BuiltinIdeProxyKind::VscodeFolder("Windsurf"),
+        cli_command: None,
+    },
+    BuiltinAiClientSpec {
+        app_id: "vscode",
+        name: "VS Code",
+        category: AiClientCategory::Ide,
+        launch_strategy: AiLaunchStrategy::ElectronChromium,
+        match_stems: &["code", "visual studio code"],
+        associated_domains: &[
+            "github.com",
+            "githubcopilot.com",
+            "githubusercontent.com",
+            "githubassets.com",
+            "github.dev",
+        ],
+        default_extra_args: &[],
+        ide_proxy_kind: BuiltinIdeProxyKind::VscodeFolder("Code"),
+        cli_command: None,
+    },
+    BuiltinAiClientSpec {
+        app_id: "vscode-insiders",
+        name: "VS Code Insiders",
+        category: AiClientCategory::Ide,
+        launch_strategy: AiLaunchStrategy::ElectronChromium,
+        match_stems: &["code - insiders", "visual studio code - insiders"],
+        associated_domains: &["github.com", "githubcopilot.com", "githubusercontent.com"],
+        default_extra_args: &[],
+        ide_proxy_kind: BuiltinIdeProxyKind::VscodeFolder("Code - Insiders"),
+        cli_command: None,
+    },
+    BuiltinAiClientSpec {
+        app_id: "trae",
+        name: "Trae IDE",
+        category: AiClientCategory::Ide,
+        launch_strategy: AiLaunchStrategy::ElectronChromium,
+        match_stems: &["trae"],
+        associated_domains: &["trae.ai", "marscode.com"],
+        default_extra_args: &[],
+        ide_proxy_kind: BuiltinIdeProxyKind::VscodeFolder("Trae"),
+        cli_command: None,
+    },
+    BuiltinAiClientSpec {
+        app_id: "kiro",
+        name: "AWS Kiro IDE",
+        category: AiClientCategory::Ide,
+        launch_strategy: AiLaunchStrategy::ElectronChromium,
+        match_stems: &["kiro"],
+        associated_domains: &["kiro.dev", "q.us-east-1.amazonaws.com", "oidc.us-east-1.amazonaws.com"],
+        default_extra_args: &[],
+        ide_proxy_kind: BuiltinIdeProxyKind::VscodeFolder("Kiro"),
+        cli_command: None,
+    },
+    BuiltinAiClientSpec {
+        app_id: "zed",
+        name: "Zed Editor",
+        category: AiClientCategory::Ide,
+        launch_strategy: AiLaunchStrategy::NativeEnvOnly,
+        match_stems: &["zed"],
+        associated_domains: &["zed.dev", "anthropic.com", "openai.com", "openrouter.ai"],
+        default_extra_args: &[],
+        ide_proxy_kind: BuiltinIdeProxyKind::Zed,
+        cli_command: None,
+    },
+    BuiltinAiClientSpec {
+        app_id: "vscodium",
+        name: "VSCodium",
+        category: AiClientCategory::Ide,
+        launch_strategy: AiLaunchStrategy::ElectronChromium,
+        match_stems: &["codium", "vscodium"],
+        associated_domains: &["open-vsx.org", "github.com"],
+        default_extra_args: &[],
+        ide_proxy_kind: BuiltinIdeProxyKind::VscodeFolder("VSCodium"),
+        cli_command: None,
+    },
+    BuiltinAiClientSpec {
+        app_id: "jetbrains",
+        name: "JetBrains IDEs (IDEA / PyCharm / WebStorm)",
+        category: AiClientCategory::Ide,
+        launch_strategy: AiLaunchStrategy::JvmIde,
+        match_stems: &["idea64", "pycharm64", "webstorm64", "goland64", "rustrover64", "intellij idea", "pycharm", "webstorm", "goland", "rustrover"],
+        associated_domains: &["jetbrains.com", "jetbrains.ai", "githubcopilot.com"],
+        default_extra_args: &[],
+        ide_proxy_kind: BuiltinIdeProxyKind::None,
+        cli_command: None,
+    },
+    // --- 8 Desktop AI Clients + 1 Finance Terminal ---
+    BuiltinAiClientSpec {
+        app_id: "codex-desktop",
+        name: "OpenAI Codex / ChatGPT Desktop",
+        category: AiClientCategory::DesktopApp,
+        launch_strategy: if cfg!(target_os = "macos") {
+            AiLaunchStrategy::NativeEnvOnly
+        } else {
+            AiLaunchStrategy::ElectronChromium
+        },
+        match_stems: &["codex", "chatgpt"],
+        associated_domains: &["chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com", "oaistatsig.com", "sora.com", "chat.com"],
+        default_extra_args: &[],
+        ide_proxy_kind: BuiltinIdeProxyKind::None,
+        cli_command: None,
+    },
+    BuiltinAiClientSpec {
+        app_id: "claude-desktop",
+        name: "Claude Desktop",
+        category: AiClientCategory::DesktopApp,
+        launch_strategy: AiLaunchStrategy::ElectronChromium,
+        match_stems: &["claude"],
+        associated_domains: &["claude.ai", "claude.com", "anthropic.com", "claudeusercontent.com", "160.79.104.0/23", "153.61.224.0/22"],
+        default_extra_args: &[],
+        ide_proxy_kind: BuiltinIdeProxyKind::None,
+        cli_command: None,
+    },
+    BuiltinAiClientSpec {
+        app_id: "opencode-desktop",
+        name: "OpenCode Desktop",
+        category: AiClientCategory::DesktopApp,
+        launch_strategy: AiLaunchStrategy::NativeEnvOnly,
+        match_stems: &["opencode"],
+        associated_domains: &["opencode.ai", "anthropic.com", "openai.com", "openrouter.ai"],
+        default_extra_args: &[],
+        ide_proxy_kind: BuiltinIdeProxyKind::None,
+        cli_command: None,
+    },
+    BuiltinAiClientSpec {
+        app_id: "cherry-studio",
+        name: "Cherry Studio",
+        category: AiClientCategory::DesktopApp,
+        launch_strategy: AiLaunchStrategy::ElectronChromium,
+        match_stems: &["cherry studio"],
+        associated_domains: &["openai.com", "anthropic.com", "openrouter.ai", "generativelanguage.googleapis.com"],
+        default_extra_args: &[],
+        ide_proxy_kind: BuiltinIdeProxyKind::None,
+        cli_command: None,
+    },
+    BuiltinAiClientSpec {
+        app_id: "chatbox",
+        name: "Chatbox AI",
+        category: AiClientCategory::DesktopApp,
+        launch_strategy: AiLaunchStrategy::ElectronChromium,
+        match_stems: &["chatbox"],
+        associated_domains: &["openai.com", "anthropic.com", "openrouter.ai", "chatboxai.app"],
+        default_extra_args: &[],
+        ide_proxy_kind: BuiltinIdeProxyKind::None,
+        cli_command: None,
+    },
+    BuiltinAiClientSpec {
+        app_id: "chatwise",
+        name: "ChatWise",
+        category: AiClientCategory::DesktopApp,
+        launch_strategy: AiLaunchStrategy::NativeEnvOnly,
+        match_stems: &["chatwise"],
+        associated_domains: &["openai.com", "anthropic.com", "openrouter.ai", "chatwise.app"],
+        default_extra_args: &[],
+        ide_proxy_kind: BuiltinIdeProxyKind::None,
+        cli_command: None,
+    },
+    BuiltinAiClientSpec {
+        app_id: "lm-studio",
+        name: "LM Studio",
+        category: AiClientCategory::DesktopApp,
+        launch_strategy: AiLaunchStrategy::ElectronChromium,
+        match_stems: &["lm studio"],
+        associated_domains: &["lmstudio.ai", "huggingface.co", "hf.co"],
+        default_extra_args: &[],
+        ide_proxy_kind: BuiltinIdeProxyKind::None,
+        cli_command: None,
+    },
+    BuiltinAiClientSpec {
+        app_id: "msty",
+        name: "Msty / AnythingLLM / Jan",
+        category: AiClientCategory::DesktopApp,
+        launch_strategy: AiLaunchStrategy::ElectronChromium,
+        match_stems: &["msty", "anythingllm", "jan"],
+        associated_domains: &["huggingface.co", "hf.co", "openai.com", "anthropic.com", "openrouter.ai"],
+        default_extra_args: &[],
+        ide_proxy_kind: BuiltinIdeProxyKind::None,
+        cli_command: None,
+    },
+    BuiltinAiClientSpec {
+        app_id: "tradingview",
+        name: "TradingView Desktop",
+        category: AiClientCategory::FinanceApp,
+        launch_strategy: AiLaunchStrategy::ElectronChromium,
+        match_stems: &["tradingview"],
+        associated_domains: &["tradingview.com", "tradingview-widget.com"],
+        default_extra_args: &[],
+        ide_proxy_kind: BuiltinIdeProxyKind::None,
+        cli_command: None,
+    },
+    // --- 9 Terminal Coding Agents / CLIs ---
+    BuiltinAiClientSpec {
+        app_id: "claude-code",
+        name: "Claude Code CLI",
+        category: AiClientCategory::CliAgent,
+        launch_strategy: AiLaunchStrategy::TerminalCli,
+        match_stems: &["claude"],
+        associated_domains: &["claude.ai", "claude.com", "anthropic.com", "claudeusercontent.com", "160.79.104.0/23", "153.61.224.0/22"],
+        default_extra_args: &[],
+        ide_proxy_kind: BuiltinIdeProxyKind::None,
+        cli_command: Some("claude"),
+    },
+    BuiltinAiClientSpec {
+        app_id: "codex-cli",
+        name: "OpenAI Codex CLI",
+        category: AiClientCategory::CliAgent,
+        launch_strategy: AiLaunchStrategy::TerminalCli,
+        match_stems: &["codex"],
+        associated_domains: &["chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com"],
+        default_extra_args: &[],
+        ide_proxy_kind: BuiltinIdeProxyKind::None,
+        cli_command: Some("codex"),
+    },
+    BuiltinAiClientSpec {
+        app_id: "opencode-cli",
+        name: "OpenCode CLI",
+        category: AiClientCategory::CliAgent,
+        launch_strategy: AiLaunchStrategy::TerminalCli,
+        match_stems: &["opencode"],
+        associated_domains: &["opencode.ai", "anthropic.com", "openai.com", "openrouter.ai"],
+        default_extra_args: &["--standalone"],
+        ide_proxy_kind: BuiltinIdeProxyKind::None,
+        cli_command: Some("opencode"),
+    },
+    BuiltinAiClientSpec {
+        app_id: "pi-cli",
+        name: "Pi Coding Agent (pi)",
+        category: AiClientCategory::CliAgent,
+        launch_strategy: AiLaunchStrategy::TerminalCli,
+        match_stems: &["pi"],
+        associated_domains: &["pi.ai", "pi.dev", "anthropic.com", "openai.com", "openrouter.ai", "generativelanguage.googleapis.com"],
+        default_extra_args: &[],
+        ide_proxy_kind: BuiltinIdeProxyKind::None,
+        cli_command: Some("pi"),
+    },
+    BuiltinAiClientSpec {
+        app_id: "gemini-cli",
+        name: "Gemini CLI",
+        category: AiClientCategory::CliAgent,
+        launch_strategy: AiLaunchStrategy::TerminalCli,
+        match_stems: &["gemini"],
+        associated_domains: &["generativelanguage.googleapis.com", "cloudcode-pa.googleapis.com", "aistudio.google.com", "gemini.google.com"],
+        default_extra_args: &[],
+        ide_proxy_kind: BuiltinIdeProxyKind::None,
+        cli_command: Some("gemini"),
+    },
+    BuiltinAiClientSpec {
+        app_id: "aider-cli",
+        name: "Aider CLI",
+        category: AiClientCategory::CliAgent,
+        launch_strategy: AiLaunchStrategy::TerminalCli,
+        match_stems: &["aider"],
+        associated_domains: &["anthropic.com", "openai.com", "openrouter.ai"],
+        default_extra_args: &[],
+        ide_proxy_kind: BuiltinIdeProxyKind::None,
+        cli_command: Some("aider"),
+    },
+    BuiltinAiClientSpec {
+        app_id: "goose-cli",
+        name: "Goose CLI",
+        category: AiClientCategory::CliAgent,
+        launch_strategy: AiLaunchStrategy::TerminalCli,
+        match_stems: &["goose"],
+        associated_domains: &["anthropic.com", "openai.com", "openrouter.ai"],
+        default_extra_args: &[],
+        ide_proxy_kind: BuiltinIdeProxyKind::None,
+        cli_command: Some("goose"),
+    },
+    BuiltinAiClientSpec {
+        app_id: "qwen-cli",
+        name: "Qwen Code CLI",
+        category: AiClientCategory::CliAgent,
+        launch_strategy: AiLaunchStrategy::TerminalCli,
+        match_stems: &["qwen"],
+        associated_domains: &["qwen.ai", "openrouter.ai"],
+        default_extra_args: &[],
+        ide_proxy_kind: BuiltinIdeProxyKind::None,
+        cli_command: Some("qwen"),
+    },
+    BuiltinAiClientSpec {
+        app_id: "openclaw-cli",
+        name: "OpenClaw CLI",
+        category: AiClientCategory::CliAgent,
+        launch_strategy: AiLaunchStrategy::TerminalCli,
+        match_stems: &["openclaw"],
+        associated_domains: &["anthropic.com", "openai.com", "openrouter.ai"],
+        default_extra_args: &[],
+        ide_proxy_kind: BuiltinIdeProxyKind::None,
+        cli_command: Some("openclaw"),
+    },
+];
+
+pub fn find_builtin_ai_spec(app_id: &str) -> Option<&'static BuiltinAiClientSpec> {
+    BUILTIN_AI_CLIENT_SPECS.iter().find(|s| s.app_id == app_id)
+}
+
+fn ide_settings_json_path_for_kind(kind: &IdeProxyConfigKind) -> Option<(PathBuf, String)> {
+    match kind {
+        IdeProxyConfigKind::None => None,
+        IdeProxyConfigKind::VscodeSettingsJson { folder } => {
+            if folder.trim().is_empty() {
+                return None;
+            }
+            #[cfg(windows)]
+            let base = PathBuf::from(std::env::var("APPDATA").ok()?)
+                .join(folder)
+                .join("User")
+                .join("settings.json");
+            #[cfg(target_os = "macos")]
+            let base = PathBuf::from(std::env::var("HOME").ok()?)
                 .join("Library")
                 .join("Application Support")
                 .join(folder)
                 .join("User")
-                .join("settings.json"),
-        )
-    }
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    {
-        let home = std::env::var("HOME").ok()?;
-        Some(Path::new(&home).join(".config").join(folder).join("User").join("settings.json"))
+                .join("settings.json");
+            #[cfg(all(not(windows), not(target_os = "macos")))]
+            let base = PathBuf::from(std::env::var("HOME").ok()?)
+                .join(".config")
+                .join(folder)
+                .join("User")
+                .join("settings.json");
+            Some((base, "http.proxy".to_owned()))
+        }
+        IdeProxyConfigKind::ZedSettingsJson => {
+            #[cfg(windows)]
+            let base = PathBuf::from(std::env::var("APPDATA").ok()?)
+                .join("Zed")
+                .join("settings.json");
+            #[cfg(not(windows))]
+            let base = PathBuf::from(std::env::var("HOME").ok()?)
+                .join(".config")
+                .join("zed")
+                .join("settings.json");
+            Some((base, "proxy".to_owned()))
+        }
+        IdeProxyConfigKind::CustomJsonKey {
+            settings_path,
+            json_key,
+        } => {
+            let p = settings_path.trim();
+            let k = json_key.trim();
+            if p.is_empty() || k.is_empty() {
+                return None;
+            }
+            Some((PathBuf::from(p), k.to_owned()))
+        }
     }
 }
 
-fn read_ide_http_proxy(settings_path: &Path) -> Option<String> {
+fn ide_settings_json_path(app_id: &str) -> Option<(PathBuf, String)> {
+    let spec = find_builtin_ai_spec(app_id)?;
+    ide_settings_json_path_for_kind(&spec.ide_proxy_kind.to_model())
+}
+
+fn read_ide_proxy_key(settings_path: &Path, json_key: &str) -> Option<String> {
     let raw = fs::read_to_string(settings_path).ok()?;
     let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&raw).ok()?;
-    map.get("http.proxy")
+    map.get(json_key)
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
 }
 
-/// Safely updates or clears `"http.proxy"` inside a VS Code-derived IDE `settings.json`.
+/// Safely updates or clears a proxy key (`"http.proxy"` for VS Code forks, `"proxy"` for Zed)
+/// inside a JSON settings file.
 /// SAFETY INVARIANT: Never overwrites unparseable JSON/JSONC files with comments; fails cleanly instead.
-pub fn update_ide_http_proxy(settings_path: &Path, proxy_url: Option<&str>) -> Result<()> {
+pub fn update_ide_json_proxy_key(
+    settings_path: &Path,
+    json_key: &str,
+    proxy_url: Option<&str>,
+) -> Result<()> {
     let mut map: serde_json::Map<String, serde_json::Value> = if settings_path.exists() {
         let raw = fs::read_to_string(settings_path)
             .with_context(|| format!("读取 IDE 配置失败: {}", settings_path.display()))?;
@@ -491,12 +890,12 @@ pub fn update_ide_http_proxy(settings_path: &Path, proxy_url: Option<&str>) -> R
     match proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         Some(url) => {
             map.insert(
-                "http.proxy".to_owned(),
+                json_key.to_owned(),
                 serde_json::Value::String(url.to_owned()),
             );
         }
         None => {
-            map.remove("http.proxy");
+            map.remove(json_key);
         }
     }
 
@@ -512,14 +911,109 @@ pub fn update_ide_http_proxy(settings_path: &Path, proxy_url: Option<&str>) -> R
     Ok(())
 }
 
-pub fn configure_installed_ide_proxy(app_id: &str, proxy_url: Option<&str>) -> Result<PathBuf> {
-    let path = ide_settings_json_path(app_id)
+#[allow(dead_code)]
+pub fn update_ide_http_proxy(settings_path: &Path, proxy_url: Option<&str>) -> Result<()> {
+    update_ide_json_proxy_key(settings_path, "http.proxy", proxy_url)
+}
+
+pub fn configure_ide_proxy_for_app(
+    app_id: &str,
+    custom_clients: &[CustomAiClientConfig],
+    proxy_url: Option<&str>,
+) -> Result<(PathBuf, String)> {
+    let resolved = custom_clients
+        .iter()
+        .find(|c| c.id == app_id)
+        .and_then(|c| ide_settings_json_path_for_kind(&c.ide_proxy_kind))
+        .or_else(|| ide_settings_json_path(app_id))
         .ok_or_else(|| anyhow::anyhow!("该客户端不支持自动写入 IDE settings.json 代理"))?;
-    update_ide_http_proxy(&path, proxy_url)?;
+    update_ide_json_proxy_key(&resolved.0, &resolved.1, proxy_url)?;
+    Ok(resolved)
+}
+
+#[allow(dead_code)]
+pub fn configure_installed_ide_proxy(app_id: &str, proxy_url: Option<&str>) -> Result<PathBuf> {
+    let (path, _) = configure_ide_proxy_for_app(app_id, &[], proxy_url)?;
     Ok(path)
 }
 
+/// Read-only inspection of `~/.codex/config.toml` to warn users if Codex's own sandbox blocks
+/// websites like `qq.com` or restricts allowed network domains.
+pub fn read_codex_sandbox_hint() -> Option<String> {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()?;
+    let cfg_path = Path::new(&home).join(".codex").join("config.toml");
+    let raw = fs::read_to_string(cfg_path).ok()?;
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("network_access = false") || lower.contains("network_access=false") {
+        return Some(
+            "检测到 ~/.codex/config.toml 中关闭了沙盒联网 (network_access = false)，访问外部网页可能被 Codex 自身拦下".to_owned(),
+        );
+    }
+    if lower.contains(".network.domains]") {
+        return Some(
+            "检测到 ~/.codex/config.toml 配有自定义域名白名单，若打开 qq.com 等站点被拒请同时在 Codex 内放行".to_owned(),
+        );
+    }
+    None
+}
+
+fn find_cli_on_path(cmd_name: &str) -> Option<(PathBuf, String)> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(path_var) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path_var));
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            dirs.push(Path::new(&appdata).join("npm"));
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            dirs.push(Path::new(&local).join(r"Programs\OpenAI\Codex\bin"));
+        }
+        if let Ok(home) = std::env::var("USERPROFILE") {
+            dirs.push(Path::new(&home).join(".local").join("bin"));
+            dirs.push(Path::new(&home).join(".cargo").join("bin"));
+        }
+        let exts = [".exe", ".cmd", ".bat"];
+        for d in dirs {
+            for ext in exts {
+                let p = d.join(format!("{cmd_name}{ext}"));
+                if p.is_file() {
+                    let display = p.display().to_string();
+                    return Some((p, display));
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        if let Ok(home) = std::env::var("HOME") {
+            dirs.push(Path::new(&home).join(".local").join("bin"));
+            dirs.push(Path::new(&home).join(".cargo").join("bin"));
+            dirs.push(Path::new(&home).join(".npm-global").join("bin"));
+        }
+        for d in dirs {
+            let p = d.join(cmd_name);
+            if p.is_file() {
+                let display = p.display().to_string();
+                return Some((p, display));
+            }
+        }
+        None
+    }
+}
+
 fn find_ai_app_executable(app_id: &str) -> Option<(PathBuf, String)> {
+    if let Some(spec) = find_builtin_ai_spec(app_id)
+        && let Some(cli) = spec.cli_command
+    {
+        return find_cli_on_path(cli);
+    }
     #[cfg(windows)]
     {
         let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
@@ -546,6 +1040,85 @@ fn find_ai_app_executable(app_id: &str) -> Option<(PathBuf, String)> {
                 Path::new(&local).join(r"Programs\Microsoft VS Code\Code.exe"),
                 Path::new(&pf).join(r"Microsoft VS Code\Code.exe"),
             ],
+            "vscode-insiders" => vec![
+                Path::new(&local).join(r"Programs\Microsoft VS Code Insiders\Code - Insiders.exe"),
+                Path::new(&pf).join(r"Microsoft VS Code Insiders\Code - Insiders.exe"),
+            ],
+            "trae" => vec![
+                Path::new(&local).join(r"Programs\Trae\Trae.exe"),
+                Path::new(&pf).join(r"Trae\Trae.exe"),
+            ],
+            "kiro" => vec![
+                Path::new(&local).join(r"Programs\Kiro\Kiro.exe"),
+                Path::new(&pf).join(r"Kiro\Kiro.exe"),
+            ],
+            "zed" => vec![
+                Path::new(&local).join(r"Programs\Zed\Zed.exe"),
+                Path::new(&pf).join(r"Zed\Zed.exe"),
+            ],
+            "vscodium" => vec![
+                Path::new(&local).join(r"Programs\VSCodium\VSCodium.exe"),
+                Path::new(&pf).join(r"VSCodium\VSCodium.exe"),
+            ],
+            "codex-desktop" => vec![
+                Path::new(&local).join(r"Programs\Codex\Codex.exe"),
+                Path::new(&local).join(r"Programs\OpenAI\Codex\Codex.exe"),
+                Path::new(&local).join(r"Programs\ChatGPT\ChatGPT.exe"),
+                Path::new(&pf).join(r"ChatGPT\ChatGPT.exe"),
+            ],
+            "opencode-desktop" => vec![
+                Path::new(&local).join(r"Programs\opencode\OpenCode.exe"),
+                Path::new(&local).join(r"Programs\OpenCode\OpenCode.exe"),
+                Path::new(&pf).join(r"OpenCode\OpenCode.exe"),
+            ],
+            "cherry-studio" => vec![
+                Path::new(&local).join(r"Programs\Cherry Studio\Cherry Studio.exe"),
+                Path::new(&pf).join(r"Cherry Studio\Cherry Studio.exe"),
+            ],
+            "chatbox" => vec![
+                Path::new(&local).join(r"Programs\Chatbox\Chatbox.exe"),
+                Path::new(&pf).join(r"Chatbox\Chatbox.exe"),
+            ],
+            "chatwise" => vec![
+                Path::new(&local).join(r"Programs\ChatWise\ChatWise.exe"),
+                Path::new(&pf).join(r"ChatWise\ChatWise.exe"),
+            ],
+            "lm-studio" => vec![
+                Path::new(&local).join(r"Programs\LM Studio\LM Studio.exe"),
+                Path::new(&local).join(r"LM-Studio\LM Studio.exe"),
+                Path::new(&pf).join(r"LM Studio\LM Studio.exe"),
+            ],
+            "msty" => vec![
+                Path::new(&local).join(r"Programs\Msty\Msty.exe"),
+                Path::new(&local).join(r"Programs\AnythingLLM\AnythingLLM.exe"),
+                Path::new(&local).join(r"Programs\jan\Jan.exe"),
+            ],
+            "tradingview" => vec![
+                Path::new(&local).join(r"Programs\TradingView\TradingView.exe"),
+                Path::new(&pf).join(r"TradingView\TradingView.exe"),
+            ],
+            "jetbrains" => {
+                let mut list = Vec::new();
+                let jb_dir = Path::new(&pf).join("JetBrains");
+                if let Ok(rd) = fs::read_dir(jb_dir) {
+                    for entry in rd.flatten() {
+                        let bin = entry.path().join("bin");
+                        for exe in ["idea64.exe", "pycharm64.exe", "webstorm64.exe", "goland64.exe", "rustrover64.exe"] {
+                            list.push(bin.join(exe));
+                        }
+                    }
+                }
+                let tb_dir = Path::new(&local).join(r"JetBrains\Toolbox\apps");
+                if let Ok(rd) = fs::read_dir(tb_dir) {
+                    for entry in rd.flatten() {
+                        let bin = entry.path().join("bin");
+                        for exe in ["idea64.exe", "pycharm64.exe", "webstorm64.exe", "goland64.exe", "rustrover64.exe"] {
+                            list.push(bin.join(exe));
+                        }
+                    }
+                }
+                list
+            }
             _ => Vec::new(),
         };
         let found = candidates.into_iter().find(|p| p.is_file())?;
@@ -556,25 +1129,47 @@ fn find_ai_app_executable(app_id: &str) -> Option<(PathBuf, String)> {
     #[cfg(target_os = "macos")]
     {
         let home = std::env::var("HOME").unwrap_or_default();
-        let bundle = match app_id {
-            "antigravity" => "Antigravity.app",
-            "cursor" => "Cursor.app",
-            "claude-desktop" => "Claude.app",
-            "windsurf" => "Windsurf.app",
-            "vscode" => "Visual Studio Code.app",
+        let bundles: &[&str] = match app_id {
+            "antigravity" => &["Antigravity.app"],
+            "cursor" => &["Cursor.app"],
+            "claude-desktop" => &["Claude.app"],
+            "windsurf" => &["Windsurf.app"],
+            "vscode" => &["Visual Studio Code.app"],
+            "vscode-insiders" => &["Visual Studio Code - Insiders.app"],
+            "trae" => &["Trae.app"],
+            "kiro" => &["Kiro.app"],
+            "zed" => &["Zed.app"],
+            "vscodium" => &["VSCodium.app"],
+            "jetbrains" => &[
+                "IntelliJ IDEA.app",
+                "PyCharm.app",
+                "WebStorm.app",
+                "GoLand.app",
+                "RustRover.app",
+            ],
+            "codex-desktop" => &["Codex.app", "ChatGPT.app"],
+            "opencode-desktop" => &["OpenCode.app"],
+            "cherry-studio" => &["Cherry Studio.app"],
+            "chatbox" => &["Chatbox.app"],
+            "chatwise" => &["ChatWise.app"],
+            "lm-studio" => &["LM Studio.app"],
+            "msty" => &["Msty.app", "AnythingLLM.app", "Jan.app"],
+            "tradingview" => &["TradingView.app"],
             _ => return None,
         };
         let mut dirs = vec![PathBuf::from("/Applications")];
         if !home.is_empty() {
             dirs.push(Path::new(&home).join("Applications"));
         }
-        for d in dirs {
-            let app_dir = d.join(bundle);
-            if app_dir.is_dir()
-                && let Ok(exe) = resolve_app_executable_path(&app_dir.display().to_string())
-                && exe.is_file()
-            {
-                return Some((exe, app_dir.display().to_string()));
+        for bundle in bundles {
+            for d in &dirs {
+                let app_dir = d.join(bundle);
+                if app_dir.is_dir()
+                    && let Ok(exe) = resolve_app_executable_path(&app_dir.display().to_string())
+                    && exe.is_file()
+                {
+                    return Some((exe, app_dir.display().to_string()));
+                }
             }
         }
         None
@@ -587,45 +1182,481 @@ fn find_ai_app_executable(app_id: &str) -> Option<(PathBuf, String)> {
     }
 }
 
-pub fn discover_installed_ai_apps() -> Vec<InstalledAiApp> {
-    let specs = [
-        ("antigravity", "Google Antigravity (反重力)", true),
-        ("cursor", "Cursor IDE", true),
-        ("claude-desktop", "Claude Desktop", false),
-        ("windsurf", "Windsurf IDE", true),
-        ("vscode", "VS Code", true),
-    ];
-    let mut found = Vec::new();
-    for (app_id, name, supports_ide_settings) in specs {
-        if let Some((exe, display_path)) = find_ai_app_executable(app_id) {
-            let ide_proxy_value = if supports_ide_settings {
-                ide_settings_json_path(app_id).and_then(|p| read_ide_http_proxy(&p))
-            } else {
-                None
-            };
-            found.push(InstalledAiApp {
-                app_id: app_id.to_owned(),
-                name: name.to_owned(),
-                executable: exe.display().to_string(),
-                display_path,
-                supports_ide_settings,
-                ide_proxy_configured: ide_proxy_value.is_some(),
-                ide_proxy_value,
-            });
+/// Inspects a user-picked executable / `.app` bundle on disk and auto-detects its safest launch
+/// strategy so non-Chromium binaries NEVER crash with unknown `--proxy-server` flags.
+pub fn inspect_executable_path(raw_path: &str) -> Result<InspectedExecutableInfo> {
+    let trimmed = raw_path.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() {
+        bail!("路径不能为空 / Executable path cannot be empty");
+    }
+    let resolved = resolve_app_executable_path(trimmed)?;
+    let exists = resolved.is_file() || Path::new(trimmed).exists();
+    let input_p = Path::new(trimmed);
+    let display_name = input_p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Custom Client")
+        .to_owned();
+
+    let mut process_names = Vec::new();
+    if let Some(stem) = input_p.file_stem().and_then(|s| s.to_str())
+        && !stem.trim().is_empty()
+    {
+        process_names.push(stem.trim().to_ascii_lowercase());
+    }
+    if let Some(stem) = resolved.file_stem().and_then(|s| s.to_str())
+        && !stem.trim().is_empty()
+    {
+        let low = stem.trim().to_ascii_lowercase();
+        if !process_names.contains(&low) {
+            process_names.push(low);
         }
     }
-    found
+
+    let ext_low = resolved
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let detected_strategy = if matches!(ext_low.as_str(), "cmd" | "bat" | "sh") {
+        AiLaunchStrategy::TerminalCli
+    } else if let Some(parent) = resolved.parent() {
+        let is_mac_electron = input_p
+            .join("Contents")
+            .join("Frameworks")
+            .join("Electron Framework.framework")
+            .is_dir();
+        let is_win_electron = parent.join("chrome_100_percent.pak").is_file()
+            || parent.join("resources").join("app.asar").is_file()
+            || parent.join("resources").join("electron.asar").is_file();
+        let is_webview2 = parent.join("WebView2Loader.dll").is_file() && !is_win_electron;
+        let is_jvm = parent.join("..").join("jbr").is_dir() || parent.join("jbr").is_dir();
+
+        if is_mac_electron || is_win_electron {
+            AiLaunchStrategy::ElectronChromium
+        } else if is_webview2 {
+            AiLaunchStrategy::TauriWebview
+        } else if is_jvm {
+            AiLaunchStrategy::JvmIde
+        } else {
+            AiLaunchStrategy::NativeEnvOnly
+        }
+    } else {
+        AiLaunchStrategy::NativeEnvOnly
+    };
+
+    Ok(InspectedExecutableInfo {
+        input_path: trimmed.to_owned(),
+        resolved_executable: resolved.display().to_string(),
+        display_name,
+        process_names,
+        detected_strategy,
+        exists,
+    })
+}
+
+/// Zero-dependency OS native file picker returning selected executable / `.app` bundle info.
+pub fn pick_ai_client_executable() -> Result<Option<InspectedExecutableInfo>> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Sta",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Select AI Client Executable'; $d.Filter = 'Applications (*.exe;*.cmd;*.bat)|*.exe;*.cmd;*.bat|All Files (*.*)|*.*'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.FileName) }",
+            ])
+            .output()
+            .context("无法打开系统文件选择框")?;
+        let picked = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if picked.is_empty() {
+            return Ok(None);
+        }
+        inspect_executable_path(&picked).map(Some)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("osascript")
+            .args([
+                "-e",
+                "POSIX path of (choose file with prompt \"Select AI Client (.app or executable)\" default location (path to applications folder))",
+            ])
+            .output()
+            .context("无法打开 macOS 文件选择框")?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let picked = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .trim_end_matches('/')
+            .to_owned();
+        if picked.is_empty() {
+            return Ok(None);
+        }
+        inspect_executable_path(&picked).map(Some)
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let out = Command::new("zenity")
+            .args(["--file-selection", "--title=Select AI Client Executable"])
+            .output();
+        let Ok(out) = out else {
+            bail!("当前环境未安装 zenity，请直接手动粘贴可执行文件路径");
+        };
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let picked = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if picked.is_empty() {
+            return Ok(None);
+        }
+        inspect_executable_path(&picked).map(Some)
+    }
+}
+
+pub fn discover_installed_ai_apps_with_config(cfg: &StudioConfig) -> Vec<InstalledAiApp> {
+    let codex_hint = read_codex_sandbox_hint();
+    let mut out = Vec::with_capacity(BUILTIN_AI_CLIENT_SPECS.len() + cfg.custom_ai_clients.len());
+
+    for spec in BUILTIN_AI_CLIENT_SPECS {
+        let override_path = cfg
+            .ai_client_paths
+            .get(spec.app_id)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let (detected, executable, display_path, is_path_overridden) =
+            if let Some(ov) = override_path {
+                match resolve_app_executable_path(ov) {
+                    Ok(exe) => (exe.is_file(), exe.display().to_string(), ov.to_owned(), true),
+                    Err(_) => (false, String::new(), ov.to_owned(), true),
+                }
+            } else if let Some((exe, disp)) = find_ai_app_executable(spec.app_id) {
+                (true, exe.display().to_string(), disp, false)
+            } else {
+                (false, String::new(), String::new(), false)
+            };
+
+        let ide_info = ide_settings_json_path_for_kind(&spec.ide_proxy_kind.to_model());
+        let ide_proxy_value = ide_info
+            .as_ref()
+            .and_then(|(p, key)| read_ide_proxy_key(p, key));
+        let sandbox_hint = if matches!(spec.app_id, "codex-desktop" | "codex-cli") {
+            codex_hint.clone()
+        } else {
+            None
+        };
+
+        out.push(InstalledAiApp {
+            app_id: spec.app_id.to_owned(),
+            name: spec.name.to_owned(),
+            executable,
+            display_path,
+            supports_ide_settings: spec.ide_proxy_kind.supports_ide_settings(),
+            ide_proxy_configured: ide_proxy_value.is_some(),
+            ide_proxy_value,
+            category: spec.category,
+            launch_strategy: spec.launch_strategy,
+            detected,
+            is_custom: false,
+            is_path_overridden,
+            process_names: spec.match_stems.iter().map(|s| (*s).to_owned()).collect(),
+            associated_domains: spec
+                .associated_domains
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            extra_args: spec
+                .default_extra_args
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            working_dir: None,
+            sandbox_hint,
+        });
+    }
+
+    for custom in cfg.custom_ai_clients.iter().filter(|c| c.enabled) {
+        let (detected, executable) = if custom.launch_strategy == AiLaunchStrategy::TerminalCli {
+            if let Some((exe, _)) = find_cli_on_path(&custom.executable_path) {
+                (true, exe.display().to_string())
+            } else {
+                let p = Path::new(custom.executable_path.trim());
+                (p.is_file(), custom.executable_path.trim().to_owned())
+            }
+        } else {
+            match resolve_app_executable_path(&custom.executable_path) {
+                Ok(exe) => (exe.is_file(), exe.display().to_string()),
+                Err(_) => (false, custom.executable_path.trim().to_owned()),
+            }
+        };
+        let ide_info = ide_settings_json_path_for_kind(&custom.ide_proxy_kind);
+        let ide_proxy_value = ide_info
+            .as_ref()
+            .and_then(|(p, key)| read_ide_proxy_key(p, key));
+        out.push(InstalledAiApp {
+            app_id: custom.id.clone(),
+            name: custom.name.clone(),
+            executable,
+            display_path: custom.executable_path.clone(),
+            supports_ide_settings: ide_info.is_some(),
+            ide_proxy_configured: ide_proxy_value.is_some(),
+            ide_proxy_value,
+            category: custom.category,
+            launch_strategy: custom.launch_strategy,
+            detected,
+            is_custom: true,
+            is_path_overridden: false,
+            process_names: custom.process_names.clone(),
+            associated_domains: custom.associated_domains.clone(),
+            extra_args: custom.extra_args.clone(),
+            working_dir: custom.working_dir.clone(),
+            sandbox_hint: None,
+        });
+    }
+
+    out
+}
+
+#[allow(dead_code)]
+pub fn discover_installed_ai_apps() -> Vec<InstalledAiApp> {
+    discover_installed_ai_apps_with_config(&StudioConfig::default())
+}
+
+fn apply_common_proxy_env(
+    cmd: &mut Command,
+    proxy_http: &str,
+    proxy_socks: &str,
+    app_id: &str,
+    strategy: AiLaunchStrategy,
+    eff_port: u16,
+) {
+    cmd.env("HTTP_PROXY", proxy_http)
+        .env("HTTPS_PROXY", proxy_http)
+        .env("ALL_PROXY", proxy_socks)
+        .env("http_proxy", proxy_http)
+        .env("https_proxy", proxy_http)
+        .env("all_proxy", proxy_socks)
+        .env("NODE_USE_ENV_PROXY", "1")
+        .env("NO_PROXY", "127.0.0.1,localhost,::1")
+        .env("no_proxy", "127.0.0.1,localhost,::1");
+    if app_id == "pi-cli" {
+        cmd.env("PI_PROXY_URL", proxy_http);
+    }
+    match strategy {
+        AiLaunchStrategy::TauriWebview => {
+            cmd.env(
+                "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                format!("--proxy-server={proxy_http}"),
+            );
+        }
+        AiLaunchStrategy::JvmIde => {
+            let jvm_flags = format!(
+                "-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort={eff_port} -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort={eff_port} -Dhttp.nonProxyHosts=localhost|127.0.0.1"
+            );
+            let next = match std::env::var("JAVA_TOOL_OPTIONS") {
+                Ok(existing) if !existing.trim().is_empty() => format!("{existing} {jvm_flags}"),
+                _ => jvm_flags,
+            };
+            cmd.env("JAVA_TOOL_OPTIONS", next);
+        }
+        _ => {}
+    }
+}
+
+/// Launches an AI desktop app, IDE, finance terminal, or interactive CLI coding agent using its
+/// runtime-safe `AiLaunchStrategy` (NEVER passing `--proxy-server` to non-Chromium binaries!).
+pub fn launch_ai_client_with_strategy(
+    app: &InstalledAiApp,
+    line_name: &str,
+    eff_port: u16,
+) -> Result<(Option<u32>, String)> {
+    let proxy_http = format!("http://127.0.0.1:{eff_port}");
+    let proxy_socks = format!("socks5h://127.0.0.1:{eff_port}");
+
+    if app.launch_strategy == AiLaunchStrategy::TerminalCli {
+        let cli_bin = if !app.executable.trim().is_empty() {
+            app.executable.trim()
+        } else if let Some(spec) = find_builtin_ai_spec(&app.app_id) {
+            spec.cli_command.unwrap_or(app.app_id.as_str())
+        } else {
+            app.display_path.trim()
+        };
+        let cwd = app
+            .working_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        if let Some(dir) = &cwd
+            && !dir.is_dir()
+        {
+            bail!("工作目录不存在: {}", dir.display());
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+            let ps_esc = |s: &str| s.replace('\'', "''");
+            let args_ps = app
+                .extra_args
+                .iter()
+                .map(|a| format!("'{}'", ps_esc(a)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let run_expr = if args_ps.is_empty() {
+                format!("& '{}'", ps_esc(cli_bin))
+            } else {
+                format!("& '{}' {args_ps}", ps_esc(cli_bin))
+            };
+            let script = format!(
+                "Write-Host \"[AnchorIP Studio] 专线: $env:ANCHOR_IP_LINE | 端口: 127.0.0.1:$env:ANCHOR_IP_PORT | 启动: {name}\" -ForegroundColor Green; {run_expr}",
+                name = ps_esc(&app.name),
+            );
+            let mut cmd = Command::new("powershell.exe");
+            cmd.creation_flags(CREATE_NEW_CONSOLE);
+            cmd.args(["-NoLogo", "-NoExit", "-Command", &script]);
+            if let Some(dir) = &cwd {
+                cmd.current_dir(dir);
+            }
+            apply_common_proxy_env(
+                &mut cmd,
+                &proxy_http,
+                &proxy_socks,
+                &app.app_id,
+                AiLaunchStrategy::TerminalCli,
+                eff_port,
+            );
+            cmd.env("ANCHOR_IP_LINE", line_name)
+                .env("ANCHOR_IP_PORT", eff_port.to_string());
+            let child = cmd.spawn().context("启动固定 IP CLI 终端失败")?;
+            return Ok((
+                Some(child.id()),
+                format!(
+                    "已在专属固定 IP 终端启动 {}（PID {} -> :{}，含 NODE_USE_ENV_PROXY=1）",
+                    app.name,
+                    child.id(),
+                    eff_port
+                ),
+            ));
+        }
+
+        #[cfg(not(windows))]
+        {
+            let sh_esc = |s: &str| s.replace('\'', "'\\''");
+            let cd_line = cwd
+                .as_ref()
+                .map(|d| format!("cd '{}'\n", sh_esc(&d.display().to_string())))
+                .unwrap_or_default();
+            let args_sh = app
+                .extra_args
+                .iter()
+                .map(|a| format!("'{}'", sh_esc(a)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let pi_line = if app.app_id == "pi-cli" {
+                format!("export PI_PROXY_URL='{}'\n", sh_esc(&proxy_http))
+            } else {
+                String::new()
+            };
+            let run_cmd = if args_sh.is_empty() {
+                format!("'{}'", sh_esc(cli_bin))
+            } else {
+                format!("'{}' {args_sh}", sh_esc(cli_bin))
+            };
+            let script = format!(
+                "export HTTP_PROXY='{p_http}' HTTPS_PROXY='{p_http}' ALL_PROXY='{p_socks}' \
+                 http_proxy='{p_http}' https_proxy='{p_http}' all_proxy='{p_socks}' \
+                 NODE_USE_ENV_PROXY='1' \
+                 NO_PROXY='127.0.0.1,localhost,::1' no_proxy='127.0.0.1,localhost,::1' \
+                 ANCHOR_IP_LINE='{line}' ANCHOR_IP_PORT='{port}'\n\
+                 {pi_line}{cd_line}\
+                 printf '[AnchorIP Studio] 专线: %s (:%s) | %s\\n' '{line}' '{port}' '{name}'\n\
+                 {run_cmd}\nexec \"$SHELL\"\n",
+                p_http = sh_esc(&proxy_http),
+                p_socks = sh_esc(&proxy_socks),
+                line = sh_esc(line_name),
+                port = eff_port,
+                name = sh_esc(&app.name),
+            );
+            let path = profiles_dir()?.join(format!("cli_{}.command", app.app_id.replace('-', "_")));
+            fs::write(&path, script)?;
+            let _ = Command::new("chmod").arg("+x").arg(&path).status();
+            let child = Command::new("open").arg(&path).spawn()?;
+            return Ok((
+                Some(child.id()),
+                format!("已在专属固定 IP 终端启动 {}（:{}）", app.name, eff_port),
+            ));
+        }
+    }
+
+    let raw_exe = if !app.executable.trim().is_empty() {
+        app.executable.trim()
+    } else {
+        app.display_path.trim()
+    };
+    let resolved_exe = resolve_app_executable_path(raw_exe)?;
+    let mut cmd = Command::new(&resolved_exe);
+    if let Some(dir) = app
+        .working_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !Path::new(dir).is_dir() {
+            bail!("工作目录不存在: {dir}");
+        }
+        cmd.current_dir(dir);
+    }
+    apply_common_proxy_env(
+        &mut cmd,
+        &proxy_http,
+        &proxy_socks,
+        &app.app_id,
+        app.launch_strategy,
+        eff_port,
+    );
+    if app.launch_strategy == AiLaunchStrategy::ElectronChromium {
+        cmd.arg(format!("--proxy-server={proxy_http}"));
+    }
+    for arg in &app.extra_args {
+        if !arg.trim().is_empty() {
+            cmd.arg(arg.trim());
+        }
+    }
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("启动 {} 失败: {}", app.name, resolved_exe.display()))?;
+    let strat_note = match app.launch_strategy {
+        AiLaunchStrategy::ElectronChromium => "环境变量 + --proxy-server",
+        AiLaunchStrategy::TauriWebview => "环境变量 + WebView2 代理",
+        AiLaunchStrategy::JvmIde => "环境变量 + JVM 代理",
+        AiLaunchStrategy::NativeEnvOnly => "纯净环境变量（未传 Chromium 参数）",
+        AiLaunchStrategy::TerminalCli => "交互式终端",
+    };
+    Ok((
+        Some(child.id()),
+        format!(
+            "已通过固定通道 :{} 启动 {}（PID {} · {}）",
+            eff_port,
+            app.name,
+            child.id(),
+            strat_note
+        ),
+    ))
 }
 
 fn detect_default_app_command(preset_id: Option<&str>) -> Option<String> {
-    let app_id = match preset_id? {
-        "antigravity" => "antigravity",
-        "cursor" => "cursor",
-        "claude-desktop" => "claude-desktop",
-        "windsurf" => "windsurf",
-        "vscode" => "vscode",
-        _ => return None,
-    };
+    let app_id = preset_id?;
     find_ai_app_executable(app_id).map(|(exe, _)| exe.display().to_string())
 }
 
@@ -832,16 +1863,18 @@ pub fn launch_workspace_with_overrides(
                     .env("http_proxy", &proxy_http)
                     .env("https_proxy", &proxy_http)
                     .env("all_proxy", &proxy_socks)
-                    .env("NO_PROXY", "127.0.0.1,localhost")
+                    .env("NODE_USE_ENV_PROXY", "1")
+                    .env("NO_PROXY", "127.0.0.1,localhost,::1")
+                    .env("no_proxy", "127.0.0.1,localhost,::1")
                     .env("ANCHOR_IP_LINE", &line.name)
-                    .env("ANCHOR_IP_PORT", line.local_port.to_string());
+                    .env("ANCHOR_IP_PORT", eff_port.to_string());
                 let child = cmd.spawn().context("启动独立终端失败")?;
                 Ok((
                     Some(child.id()),
                     format!(
                         "已打开专属固定 IP 终端（PID {}，已自动注入 HTTP_PROXY / ALL_PROXY -> :{}）",
                         child.id(),
-                        line.local_port
+                        eff_port
                     ),
                 ))
             }
@@ -856,7 +1889,8 @@ pub fn launch_workspace_with_overrides(
                 let script = format!(
                     "export HTTP_PROXY='{p_http}' HTTPS_PROXY='{p_http}' ALL_PROXY='{p_socks}' \
                      http_proxy='{p_http}' https_proxy='{p_http}' all_proxy='{p_socks}' \
-                     NO_PROXY='127.0.0.1,localhost' no_proxy='127.0.0.1,localhost' \
+                     NODE_USE_ENV_PROXY='1' \
+                     NO_PROXY='127.0.0.1,localhost,::1' no_proxy='127.0.0.1,localhost,::1' \
                      ANCHOR_IP_LINE='{name}' ANCHOR_IP_PORT='{port}'\n\
                      {cd_line}\
                      printf '[AnchorIP Studio] 专线: %s (:%s)\\n' '{name}' '{port}'\n\
@@ -864,14 +1898,14 @@ pub fn launch_workspace_with_overrides(
                     p_http = sh_esc(&proxy_http),
                     p_socks = sh_esc(&proxy_socks),
                     name = sh_esc(&line.name),
-                    port = line.local_port,
+                    port = eff_port,
                     cd_line = cd_line,
                 );
                 let path = profiles_dir()?.join(format!("{}.command", ws.id));
                 fs::write(&path, script)?;
                 let _ = Command::new("chmod").arg("+x").arg(&path).status();
                 let child = Command::new("open").arg(&path).spawn()?;
-                Ok((Some(child.id()), format!("已打开专属终端（:{}）", line.local_port)))
+                Ok((Some(child.id()), format!("已打开专属终端（:{}）", eff_port)))
             }
         }
         WorkspaceKind::App => {
@@ -887,6 +1921,9 @@ pub fn launch_workspace_with_overrides(
                 })?;
 
             let resolved_exe = resolve_app_executable_path(exe)?;
+            let strategy = inspect_executable_path(exe)
+                .map(|i| i.detected_strategy)
+                .unwrap_or(AiLaunchStrategy::NativeEnvOnly);
             let mut cmd = Command::new(&resolved_exe);
             if let Some(dir) = ws
                 .project_dir
@@ -899,15 +1936,18 @@ pub fn launch_workspace_with_overrides(
                 }
                 cmd.current_dir(dir);
             }
-            cmd.env("HTTP_PROXY", &proxy_http)
-                .env("HTTPS_PROXY", &proxy_http)
-                .env("ALL_PROXY", &proxy_socks)
-                .env("http_proxy", &proxy_http)
-                .env("https_proxy", &proxy_http)
-                .env("all_proxy", &proxy_socks)
-                .env("NO_PROXY", "127.0.0.1,localhost")
-                .env("no_proxy", "127.0.0.1,localhost")
-                .arg(format!("--proxy-server={proxy_http}"));
+            apply_common_proxy_env(
+                &mut cmd,
+                &proxy_http,
+                &proxy_socks,
+                ws.preset_id.as_deref().unwrap_or(""),
+                strategy,
+                eff_port,
+            );
+            // SAFETY INVARIANT: Only pass `--proxy-server` to verified Electron/Chromium apps!
+            if strategy == AiLaunchStrategy::ElectronChromium {
+                cmd.arg(format!("--proxy-server={proxy_http}"));
+            }
             let child = cmd
                 .spawn()
                 .with_context(|| format!("启动应用失败: {}", resolved_exe.display()))?;
@@ -915,7 +1955,7 @@ pub fn launch_workspace_with_overrides(
                 Some(child.id()),
                 format!(
                     "已通过固定专线 :{} 启动应用（PID {}，所有子进程将自动继承代理环境变量）",
-                    line.local_port,
+                    eff_port,
                     child.id()
                 ),
             ))
@@ -1457,9 +2497,12 @@ mod tests {
 
         // Create -> set -> clear
         update_ide_http_proxy(&settings, Some("http://127.0.0.1:18100")).unwrap();
-        assert_eq!(read_ide_http_proxy(&settings).as_deref(), Some("http://127.0.0.1:18100"));
+        assert_eq!(
+            read_ide_proxy_key(&settings, "http.proxy").as_deref(),
+            Some("http://127.0.0.1:18100")
+        );
         update_ide_http_proxy(&settings, None).unwrap();
-        assert_eq!(read_ide_http_proxy(&settings), None);
+        assert_eq!(read_ide_proxy_key(&settings, "http.proxy"), None);
 
         // Preserve unrelated keys
         fs::write(&settings, r#"{"editor.fontSize":14,"workbench.colorTheme":"Dark"}"#).unwrap();
@@ -1473,6 +2516,42 @@ mod tests {
         fs::write(&settings, jsonc).unwrap();
         assert!(update_ide_http_proxy(&settings, Some("http://127.0.0.1:18100")).is_err());
         assert_eq!(fs::read_to_string(&settings).unwrap(), jsonc);
+
+        // Zed uses top-level "proxy" key
+        let zed_settings = tmp.join("zed/settings.json");
+        update_ide_json_proxy_key(&zed_settings, "proxy", Some("http://127.0.0.1:18100")).unwrap();
+        assert_eq!(
+            read_ide_proxy_key(&zed_settings, "proxy").as_deref(),
+            Some("http://127.0.0.1:18100")
+        );
+        update_ide_json_proxy_key(&zed_settings, "proxy", None).unwrap();
+        assert_eq!(read_ide_proxy_key(&zed_settings, "proxy"), None);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn inspect_executable_detects_strategy_without_crashing_non_chromium() {
+        let tmp = std::env::temp_dir().join(format!(
+            "anchor_inspect_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let electron_dir = tmp.join("my-electron");
+        fs::create_dir_all(electron_dir.join("resources")).unwrap();
+        let electron_exe = electron_dir.join("MyElectron.exe");
+        fs::write(&electron_exe, b"mz").unwrap();
+        fs::write(electron_dir.join("resources/app.asar"), b"asar").unwrap();
+        let e_info = inspect_executable_path(&electron_exe.display().to_string()).unwrap();
+        assert!(e_info.exists);
+        assert_eq!(e_info.detected_strategy, AiLaunchStrategy::ElectronChromium);
+
+        let native_dir = tmp.join("my-native");
+        fs::create_dir_all(&native_dir).unwrap();
+        let native_exe = native_dir.join("mytool.exe");
+        fs::write(&native_exe, b"mz").unwrap();
+        let n_info = inspect_executable_path(&native_exe.display().to_string()).unwrap();
+        assert!(n_info.exists);
+        assert_eq!(n_info.detected_strategy, AiLaunchStrategy::NativeEnvOnly);
 
         let _ = fs::remove_dir_all(&tmp);
     }

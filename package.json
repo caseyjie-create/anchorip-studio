@@ -1,6 +1,6 @@
 {
   "name": "anchorip-studio",
-  "version": "1.3.5",
+  "version": "1.3.6",
   "private": true,
   "type": "module",
   "description": "AnchorIP Studio — Clean-room local fixed IP gateway, drift lock guard, and isolated workspace launcher",

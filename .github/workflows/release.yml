@@ -31,6 +31,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: node --check packages/browser-extension/popup.js
+      - run: node --check packages/browser-extension/preset-bundles.js
       - run: node --check packages/browser-extension/background.js
       - run: node --check packages/browser-extension/pair-bridge.js
       - run: node --check packages/browser-extension/pac-builder.js

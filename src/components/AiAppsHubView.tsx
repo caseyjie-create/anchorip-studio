@@ -7,94 +7,67 @@ import {
   ChevronUp,
   Copy,
   FileCode2,
+  FolderOpen,
   Layers,
+  Pencil,
   Plus,
   RefreshCw,
+  Search,
   Terminal,
+  Trash2,
   Zap,
 } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { maskIpDisplay } from '../data/geo-places'
 import { BrandIcon } from '../data/workspace-presets'
-import type { DashboardState, InstalledAiApp, WorkspaceConfig } from '../types'
+import type {
+  AiClientCategory,
+  CustomAiClientConfig,
+  DashboardState,
+  InstalledAiApp,
+  WorkspaceConfig,
+} from '../types'
 import { buildShellProxySnippet, isMacDesktop } from '../utils/platform'
+import { CustomAiClientModal } from './CustomAiClientModal'
 import { SmartRouterBar } from './SmartRouterBar'
 
-interface AiClientMeta {
-  appId: string
-  nameZh: string
-  nameEn: string
-  iconId: string
-  badgeBg: string
-  badgeFg: string
-  shortCode: string
-  descZh: string
-  descEn: string
-  supportsIdeSettings: boolean
+const STRATEGY_BADGE: Record<string, { zh: string; en: string }> = {
+  electronChromium: { zh: 'Electron/Chromium', en: 'Electron' },
+  nativeEnvOnly: { zh: '原生安全环境变量', en: 'Native Env' },
+  tauriWebview: { zh: 'Tauri/WebView2', en: 'WebView2' },
+  jvmIde: { zh: 'JetBrains/JVM', en: 'JVM IDE' },
+  terminalCli: { zh: 'CLI 终端', en: 'CLI' },
 }
 
-const CANONICAL_AI_CLIENTS: AiClientMeta[] = [
-  {
-    appId: 'antigravity',
-    nameZh: 'Google Antigravity (反重力)',
-    nameEn: 'Google Antigravity IDE',
-    iconId: 'antigravity',
-    badgeBg: '#1A73E8',
-    badgeFg: '#FFFFFF',
-    shortCode: 'AG',
-    descZh: '自动把固定代理注入反重力 IDE 主进程及 language_server 子进程，防止直接点 Dock/图标绕过。',
-    descEn: 'Injects fixed IP env into Antigravity and its language_server child processes.',
-    supportsIdeSettings: true,
-  },
-  {
-    appId: 'cursor',
-    nameZh: 'Cursor IDE',
-    nameEn: 'Cursor IDE',
-    iconId: 'cursor',
-    badgeBg: '#111827',
-    badgeFg: '#FFFFFF',
-    shortCode: 'CR',
-    descZh: '支持一键环境变量拉起，也支持非破坏性写入 User/settings.json 的 http.proxy。',
-    descEn: 'Launch with proxy env or safely write http.proxy into User/settings.json.',
-    supportsIdeSettings: true,
-  },
-  {
-    appId: 'claude-desktop',
-    nameZh: 'Claude Desktop',
-    nameEn: 'Claude Desktop',
-    iconId: 'claude-web',
-    badgeBg: '#D97757',
-    badgeFg: '#FFFFFF',
-    shortCode: 'CL',
-    descZh: '官方桌面客户端一键代理注入启动，避免对话与 MCP 请求裸走本机直连。',
-    descEn: 'Launch official Claude Desktop with fixed residential proxy injected.',
-    supportsIdeSettings: false,
-  },
-  {
-    appId: 'windsurf',
-    nameZh: 'Windsurf IDE',
-    nameEn: 'Windsurf IDE',
-    iconId: 'github',
-    badgeBg: '#0EA5E9',
-    badgeFg: '#FFFFFF',
-    shortCode: 'WS',
-    descZh: 'AI 编程客户端与 Cascade 子进程一键接管，与日常浏览器规则无缝联动。',
-    descEn: 'Route Windsurf IDE and Cascade child processes via fixed IP.',
-    supportsIdeSettings: true,
-  },
-  {
-    appId: 'vscode',
-    nameZh: 'VS Code',
-    nameEn: 'VS Code',
-    iconId: 'github',
-    badgeBg: '#007ACC',
-    badgeFg: '#FFFFFF',
-    shortCode: 'VS',
-    descZh: '适配 Copilot、Claude Code 插件与终端，支持一键写入/还原 settings.json。',
-    descEn: 'Ideal for Copilot & Claude Code extensions with safe settings.json toggle.',
-    supportsIdeSettings: true,
-  },
-]
+const ICON_BY_APP_ID: Record<string, string> = {
+  antigravity: 'antigravity',
+  cursor: 'cursor',
+  'claude-desktop': 'claude-web',
+  codex: 'chatgpt',
+  windsurf: 'windsurf',
+  zed: 'zed',
+  vscode: 'github',
+  'claude-code': 'claude-code',
+  'codex-cli': 'codex-cli',
+  'opencode-cli': 'opencode-cli',
+  'pi-cli': 'pi-cli',
+  'gemini-cli': 'gemini-cli',
+  tradingview: 'tradingview',
+}
+
+const CLI_CMD_FALLBACK: Record<string, { label: string; cmd: string; tool?: string }> = {
+  'claude-code': { label: 'Claude Code', cmd: 'claude' },
+  'codex-cli': { label: 'Codex CLI', cmd: 'codex' },
+  'opencode-cli': { label: 'OpenCode', cmd: 'opencode --standalone' },
+  'pi-cli': { label: 'Pi Agent', cmd: 'pi', tool: 'pi' },
+  'gemini-cli': { label: 'Gemini CLI', cmd: 'gemini' },
+  'aider-cli': { label: 'Aider', cmd: 'aider' },
+  'goose-cli': { label: 'Goose', cmd: 'goose' },
+  'qwen-cli': { label: 'Qwen Code', cmd: 'qwen' },
+  'openclaw-cli': { label: 'OpenClaw', cmd: 'openclaw' },
+}
+
+type CategoryFilter = 'all' | AiClientCategory | 'custom'
 
 export function AiAppsHubView({
   state,
@@ -103,6 +76,9 @@ export function AiAppsHubView({
   bi,
   onLaunchAiClient,
   onConfigureIdeProxy,
+  onSaveCustomClient,
+  onDeleteCustomClient,
+  onSetBuiltinPath,
   onCreateWorkspace,
   onRefreshRadar,
   onGoSettingsAi,
@@ -117,6 +93,9 @@ export function AiAppsHubView({
   bi: (zh: string, en: string) => string
   onLaunchAiClient: (appId: string, lineId: string, useSmartRouter: boolean) => void
   onConfigureIdeProxy: (appId: string, proxyUrl: string | null) => void
+  onSaveCustomClient?: (client: CustomAiClientConfig) => Promise<void>
+  onDeleteCustomClient?: (id: string) => Promise<void>
+  onSetBuiltinPath?: (appId: string, path: string | null) => Promise<void>
   onCreateWorkspace: (ws: WorkspaceConfig) => Promise<WorkspaceConfig | null>
   onRefreshRadar?: () => void
   onGoSettingsAi: () => void
@@ -131,10 +110,19 @@ export function AiAppsHubView({
   )
   const [selectedLineId, setSelectedLineId] = useState<string>(() => activeLines[0]?.id ?? '')
   const [useSmartRouter, setUseSmartRouter] = useState(true)
+  const [catFilter, setCatFilter] = useState<CategoryFilter>('all')
+  const [dirOpen, setDirOpen] = useState(false)
+  const [dirQuery, setDirQuery] = useState('')
   const [shellTab, setShellTab] = useState<'posix' | 'powershell'>(() =>
     isMacDesktop() ? 'posix' : 'powershell',
   )
+  const [selectedCliId, setSelectedCliId] = useState<string>('claude-code')
   const [legacyOpen, setLegacyOpen] = useState(false)
+  const [modalState, setModalState] = useState<{
+    open: boolean
+    mode: 'custom' | 'locate'
+    app: InstalledAiApp | null
+  }>({ open: false, mode: 'custom', app: null })
 
   const effectiveLineId = activeLines.some((l) => l.id === selectedLineId)
     ? selectedLineId
@@ -144,13 +132,7 @@ export function AiAppsHubView({
   const targetProxyPort = useSmartRouter ? smartRouterPort : (selectedLine?.localPort || smartRouterPort)
   const targetProxyUrl = `http://127.0.0.1:${targetProxyPort}`
 
-  const installedMap = useMemo(() => {
-    const map = new Map<string, InstalledAiApp>()
-    for (const app of state.installedAiApps ?? []) {
-      map.set(app.appId, app)
-    }
-    return map
-  }, [state.installedAiApps])
+  const allApps = useMemo(() => state.installedAiApps ?? [], [state.installedAiApps])
 
   const radarMap = useMemo(() => {
     const map = new Map<string, NonNullable<DashboardState['runningAppRadar']>[number]>()
@@ -160,16 +142,89 @@ export function AiAppsHubView({
     return map
   }, [state.runningAppRadar])
 
+  const isDetected = (app: InstalledAiApp) => app.detected !== false
+
+  const desktopApps = useMemo(
+    () => allApps.filter((a) => a.category !== 'cliAgent' && a.launchStrategy !== 'terminalCli'),
+    [allApps],
+  )
+  const cliApps = useMemo(
+    () => allApps.filter((a) => a.category === 'cliAgent' || a.launchStrategy === 'terminalCli'),
+    [allApps],
+  )
+
+  const filterMatches = (app: InstalledAiApp) => {
+    if (catFilter === 'all') return true
+    if (catFilter === 'custom') return Boolean(app.isCustom)
+    return (app.category ?? 'desktopApp') === catFilter
+  }
+
+  const readyDesktopApps = useMemo(
+    () => desktopApps.filter((a) => (isDetected(a) || a.isCustom) && filterMatches(a)),
+    [desktopApps, catFilter],
+  )
+  const undetectedDesktopApps = useMemo(() => {
+    const q = dirQuery.trim().toLowerCase()
+    return desktopApps.filter((a) => {
+      if (isDetected(a) || a.isCustom) return false
+      if (!filterMatches(a)) return false
+      if (!q) return true
+      return (
+        a.name.toLowerCase().includes(q) ||
+        a.appId.toLowerCase().includes(q) ||
+        (a.processNames ?? []).some((p) => p.toLowerCase().includes(q))
+      )
+    })
+  }, [desktopApps, catFilter, dirQuery])
+
+  const totalDetectedCount = useMemo(() => allApps.filter((a) => isDetected(a)).length, [allApps])
+  const customCount = useMemo(() => allApps.filter((a) => a.isCustom).length, [allApps])
+
+  const cliChips = useMemo(() => {
+    const list: { id: string; label: string; cmd: string; detected: boolean; isCustom: boolean; tool?: string; app?: InstalledAiApp }[] = []
+    const seen = new Set<string>()
+    for (const a of cliApps) {
+      seen.add(a.appId)
+      const fb = CLI_CMD_FALLBACK[a.appId]
+      const cmdParts = [fb?.cmd?.split(' ')[0] || a.displayPath || a.appId, ...(a.extraArgs ?? [])]
+      list.push({
+        id: a.appId,
+        label: fb?.label || a.name,
+        cmd: cmdParts.join(' ').trim(),
+        detected: isDetected(a),
+        isCustom: Boolean(a.isCustom),
+        tool: fb?.tool || (a.appId === 'pi-cli' ? 'pi' : undefined),
+        app: a,
+      })
+    }
+    for (const [id, fb] of Object.entries(CLI_CMD_FALLBACK)) {
+      if (!seen.has(id)) {
+        list.push({
+          id,
+          label: fb.label,
+          cmd: fb.cmd,
+          detected: false,
+          isCustom: false,
+          tool: fb.tool,
+        })
+      }
+    }
+    return list
+  }, [cliApps])
+
+  const activeCli = cliChips.find((c) => c.id === selectedCliId) ?? cliChips[0]
   const cliScript = state.runtimePaths?.cliBinPath
+  const cliFlag = useSmartRouter ? '--smart' : `--line ${effectiveLineId || 'demo_us'}`
   const cliRunCmd = cliScript
-    ? `node "${cliScript}" run --line ${effectiveLineId || 'demo_us'} -- claude`
-    : 'anchor run -- claude'
+    ? `node "${cliScript}" run ${cliFlag} -- ${activeCli?.cmd || 'claude'}`
+    : `anchor run ${cliFlag} -- ${activeCli?.cmd || 'claude'}`
   const shellSnippet = buildShellProxySnippet(
     targetProxyPort,
     shellTab,
     useSmartRouter
       ? bi('AnchorIP 智能分流总口', 'AnchorIP Smart Router')
       : (selectedLine?.name ?? 'Fixed IP'),
+    { tool: activeCli?.tool },
   )
 
   const liveLeases = (state.agentLeases ?? []).filter(
@@ -178,23 +233,23 @@ export function AiAppsHubView({
 
   return (
     <div className="stack" style={{ gap: 14, minWidth: 0 }}>
-      {/* Section 1: AI Desktop Clients Wall */}
+      {/* Tier A + Tier B: Desktop Clients Wall */}
       <section className="gh-box" style={{ minWidth: 0 }}>
         <div className="gh-box-header" style={{ flexWrap: 'wrap', gap: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
             <h3 className="gh-box-title">
               <Zap size={14} color="var(--gh-accent)" />
-              {bi('AI 桌面客户端一键固定 IP 接管', 'AI Desktop Clients — 1-Click Fixed IP Launch')}
+              {bi('AI 与金融客户端固定 IP 接管', 'AI & Finance Clients — Fixed IP Launch')}
             </h3>
             <span className="pill pill-info">
               {bi(
-                `${installedMap.size} 款本机已检测`,
-                `${installedMap.size} detected`,
+                `已就绪 ${totalDetectedCount} / ${allApps.length}`,
+                `${totalDetectedCount} / ${allApps.length} ready`,
               )}
             </span>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
             {activeLines.length > 0 && (
               <select
                 className="select"
@@ -210,6 +265,14 @@ export function AiAppsHubView({
                 ))}
               </select>
             )}
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => setModalState({ open: true, mode: 'custom', app: null })}
+            >
+              <Plus size={12} />
+              {bi('添加自定义客户端', 'Add Custom Client')}
+            </button>
             {onRefreshRadar && (
               <button
                 type="button"
@@ -218,13 +281,14 @@ export function AiAppsHubView({
                 onClick={onRefreshRadar}
               >
                 <RefreshCw size={12} />
-                {bi('刷新检测', 'Rescan')}
+                {bi('重新扫描', 'Rescan')}
               </button>
             )}
           </div>
         </div>
 
         <div className="gh-box-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          {/* Route mode strip + category filter pills */}
           <div
             style={{
               display: 'flex',
@@ -232,7 +296,7 @@ export function AiAppsHubView({
               justifyContent: 'space-between',
               gap: 10,
               flexWrap: 'wrap',
-              padding: '9px 12px',
+              padding: '8px 12px',
               borderRadius: 9,
               background: 'var(--gh-subtle)',
               border: '1px solid var(--gh-border-muted)',
@@ -249,8 +313,8 @@ export function AiAppsHubView({
                 />
                 <span>
                   {bi(
-                    `智能分流总口 :${masked ? '••••' : smartRouterPort}（推荐 · 仅 AI/规则域名走固定 IP）`,
-                    `Smart Router :${masked ? '••••' : smartRouterPort} (Recommended · rule-matched only)`,
+                    `智能总口 :${masked ? '••••' : smartRouterPort}（规则走固定 IP + 国内直连）`,
+                    `Smart Router :${masked ? '••••' : smartRouterPort} (Rules + CN Direct)`,
                   )}
                 </span>
               </label>
@@ -263,42 +327,57 @@ export function AiAppsHubView({
                 />
                 <span>
                   {bi(
-                    `整客户端锁定单线 ${selectedLine ? `:${masked ? '••••' : selectedLine.localPort}` : ''}`,
-                    `Lock entire app to ${selectedLine ? `:${masked ? '••••' : selectedLine.localPort}` : 'selected line'}`,
+                    `整端锁单线 ${selectedLine ? `:${masked ? '••••' : selectedLine.localPort}` : ''}`,
+                    `Lock app to ${selectedLine ? `:${masked ? '••••' : selectedLine.localPort}` : 'line'}`,
                   )}
                 </span>
               </label>
             </div>
-            <span className="muted" style={{ fontSize: 11.5 }}>
-              {bi(
-                '重要：若客户端已从桌面图标打开，请先完全退出后再点下方「一键启动」，子进程才能完整继承代理。',
-                'Tip: Quit an already-running app first, then click Launch so child processes inherit the proxy.',
-              )}
-            </span>
+            <div className="segmented" role="group">
+              {(
+                [
+                  ['all', bi('全部', 'All')],
+                  ['ide', bi('IDE', 'IDEs')],
+                  ['desktopApp', bi('桌面端', 'Desktop')],
+                  ['financeApp', bi('金融', 'Finance')],
+                  ['custom', bi(`自定义 ${customCount}`, `Custom ${customCount}`)],
+                ] as [CategoryFilter, string][]
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  aria-pressed={catFilter === id}
+                  onClick={() => setCatFilter(id)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
 
+          {/* Tier A: Ready & Custom Grid + prominent dashed Add Custom card */}
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
+              gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 260px), 1fr))',
               gap: 10,
             }}
           >
-            {CANONICAL_AI_CLIENTS.map((meta) => {
-              const detected = installedMap.get(meta.appId)
-              const radar = radarMap.get(meta.appId)
+            {readyDesktopApps.map((app) => {
+              const radar = radarMap.get(app.appId)
               const isBypass = radar?.status === 'bypassing'
-              const isRouted =
-                radar?.status === 'routed' || radar?.status === 'partial_routed'
+              const isRouted = radar?.status === 'routed' || radar?.status === 'partial_routed'
+              const strat = app.launchStrategy ? STRATEGY_BADGE[app.launchStrategy] : undefined
+              const iconId = ICON_BY_APP_ID[app.appId]
 
               return (
                 <div
-                  key={meta.appId}
+                  key={app.appId}
                   style={{
                     display: 'flex',
                     flexDirection: 'column',
-                    gap: 9,
-                    padding: '12px 13px',
+                    gap: 8,
+                    padding: '11px 12px',
                     borderRadius: 10,
                     background: 'var(--gh-canvas)',
                     border: isBypass
@@ -309,96 +388,180 @@ export function AiAppsHubView({
                 >
                   <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
-                      <BrandIcon presetId={meta.iconId} size={16} />
+                      {iconId ? (
+                        <BrandIcon presetId={iconId} size={16} />
+                      ) : (
+                        <span
+                          className="mono-badge"
+                          style={{
+                            width: 30,
+                            height: 30,
+                            borderRadius: 9,
+                            background: app.isCustom ? 'var(--gh-accent)' : '#334155',
+                            color: '#FFFFFF',
+                            fontSize: 11,
+                            display: 'inline-grid',
+                            placeItems: 'center',
+                            flexShrink: 0,
+                          }}
+                        >
+                          {app.name.slice(0, 2).toUpperCase()}
+                        </span>
+                      )}
                       <div style={{ minWidth: 0 }}>
-                        <div style={{ fontWeight: 700, fontSize: 13 }}>
-                          {bi(meta.nameZh, meta.nameEn)}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                          <strong style={{ fontSize: 13 }}>{app.name}</strong>
+                          {app.isCustom && (
+                            <span className="pill pill-info" style={{ fontSize: 10, padding: '0 6px' }}>
+                              {bi('自定义', 'Custom')}
+                            </span>
+                          )}
                         </div>
                         <div className="muted mono" style={{ fontSize: 10.5, overflowWrap: 'anywhere' }}>
-                          {detected
-                            ? detected.displayPath
-                            : bi('未在默认安装目录检测到', 'Not detected in default path')}
+                          {app.displayPath}
                         </div>
                       </div>
                     </div>
+
                     {isBypass ? (
                       <span className="pill pill-warn" style={{ flexShrink: 0 }}>
                         <AlertTriangle size={10} style={{ marginRight: 3 }} />
-                        {bi('绕过中', 'Bypassing')}
+                        {bi('绕过中', 'Bypass')}
                       </span>
                     ) : isRouted ? (
                       <span className="pill pill-ok" style={{ flexShrink: 0 }}>
                         <CheckCircle2 size={10} style={{ marginRight: 3 }} />
                         {bi('已接管', 'Routed')}
                       </span>
-                    ) : detected ? (
-                      <span className="pill" style={{ flexShrink: 0 }}>{bi('已安装', 'Installed')}</span>
                     ) : (
-                      <span className="pill" style={{ flexShrink: 0, opacity: 0.65 }}>{bi('未安装', 'Not Found')}</span>
+                      <span className="pill" style={{ flexShrink: 0 }}>
+                        {bi('就绪', 'Ready')}
+                      </span>
                     )}
                   </div>
 
-                  <div className="muted" style={{ fontSize: 11.5, lineHeight: 1.5 }}>
-                    {bi(meta.descZh, meta.descEn)}
-                  </div>
-
-                  {detected?.ideProxyConfigured && detected.ideProxyValue && (
-                    <div className="mono" style={{ fontSize: 11, color: 'var(--gh-success-fg)', overflowWrap: 'anywhere' }}>
-                      settings.json: http.proxy = {masked ? maskIpDisplay(detected.ideProxyValue, true).replace(/:(\d{2,5})\b/g, ':••••') : detected.ideProxyValue}
+                  {strat && (
+                    <div className="muted" style={{ fontSize: 11, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <span>{bi(strat.zh, strat.en)}</span>
+                      {app.isPathOverridden && (
+                        <span className="pill" style={{ fontSize: 9.5, padding: '0 5px' }}>
+                          {bi('手动路径', 'Custom Path')}
+                        </span>
+                      )}
                     </div>
                   )}
 
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginTop: 'auto' }}>
+                  {app.sandboxHint && (
+                    <div
+                      style={{
+                        fontSize: 11,
+                        padding: '6px 8px',
+                        borderRadius: 7,
+                        background: 'var(--gh-warn-bg)',
+                        border: '1px solid var(--gh-warn-border)',
+                        color: 'var(--gh-warn-fg)',
+                        lineHeight: 1.4,
+                      }}
+                    >
+                      {app.sandboxHint}
+                    </div>
+                  )}
+
+                  {app.ideProxyConfigured && app.ideProxyValue && (
+                    <div className="mono" style={{ fontSize: 11, color: 'var(--gh-success-fg)', overflowWrap: 'anywhere' }}>
+                      {app.appId === 'zed' ? 'proxy' : 'http.proxy'} ={' '}
+                      {masked
+                        ? maskIpDisplay(app.ideProxyValue, true).replace(/:(\d{2,5})\b/g, ':••••')
+                        : app.ideProxyValue}
+                    </div>
+                  )}
+
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', marginTop: 'auto' }}>
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
-                      disabled={busy !== null || !detected || (!useSmartRouter && !effectiveLineId)}
-                      onClick={() => onLaunchAiClient(meta.appId, effectiveLineId, useSmartRouter)}
+                      disabled={busy !== null || !isDetected(app) || (!useSmartRouter && !effectiveLineId)}
+                      onClick={() => onLaunchAiClient(app.appId, effectiveLineId, useSmartRouter)}
                     >
                       <Zap size={12} />
-                      {bi('用固定 IP 一键启动', 'Launch on Fixed IP')}
+                      {bi('固定 IP 启动', 'Launch')}
                     </button>
 
-                    {meta.supportsIdeSettings && detected && (
-                      detected.ideProxyConfigured ? (
+                    {app.supportsIdeSettings && isDetected(app) && (
+                      app.ideProxyConfigured ? (
                         <button
                           type="button"
                           className="btn btn-sm"
                           disabled={busy !== null}
-                          onClick={() => onConfigureIdeProxy(meta.appId, null)}
+                          onClick={() => onConfigureIdeProxy(app.appId, null)}
                         >
-                          {bi('还原默认代理', 'Clear IDE Proxy')}
+                          {bi('清除 IDE 代理', 'Clear Proxy')}
                         </button>
                       ) : (
                         <button
                           type="button"
                           className="btn btn-sm"
                           disabled={busy !== null}
-                          onClick={() => onConfigureIdeProxy(meta.appId, targetProxyUrl)}
+                          onClick={() => onConfigureIdeProxy(app.appId, targetProxyUrl)}
                         >
                           <FileCode2 size={12} />
-                          {bi('写入 IDE 代理', 'Write IDE Proxy')}
+                          {bi('写入 IDE 代理', 'IDE Proxy')}
                         </button>
                       )
                     )}
 
-                    {effectiveLineId && (
+                    {app.isCustom ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          title={bi('编辑自定义客户端', 'Edit custom client')}
+                          onClick={() => setModalState({ open: true, mode: 'custom', app })}
+                        >
+                          <Pencil size={12} />
+                        </button>
+                        {onDeleteCustomClient && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost"
+                            title={bi('删除自定义客户端', 'Delete custom client')}
+                            onClick={() => void onDeleteCustomClient(app.appId)}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        )}
+                      </>
+                    ) : (
+                      app.isPathOverridden && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          title={bi('更改或清除手动路径', 'Edit custom path')}
+                          onClick={() => setModalState({ open: true, mode: 'locate', app })}
+                        >
+                          <FolderOpen size={12} />
+                        </button>
+                      )
+                    )}
+
+                    {effectiveLineId && !app.isCustom && (
                       <button
                         type="button"
                         className="btn btn-sm btn-ghost"
+                        title={bi('存为工作空间快捷方式', 'Save as workspace')}
                         disabled={busy !== null}
                         onClick={() =>
                           void onCreateWorkspace({
                             id: '',
-                            name: bi(meta.nameZh, meta.nameEn),
+                            name: app.name,
                             kind: 'app',
                             lineId: effectiveLineId,
-                            presetId: meta.appId,
-                            category: 'ai',
+                            presetId: app.appId,
+                            category: app.category === 'financeApp' ? 'finance' : 'ai',
                             browser: null,
                             startupUrls: [],
                             projectDir: null,
-                            appCommand: detected?.executable || null,
+                            appCommand: app.executable || null,
                             preflightCheck: true,
                             blockWebrtcLeak: false,
                             disableQuic: false,
@@ -408,24 +571,131 @@ export function AiAppsHubView({
                         }
                       >
                         <Plus size={12} />
-                        {bi('存为快捷空间', 'Save Workspace')}
                       </button>
                     )}
                   </div>
                 </div>
               )
             })}
+
+            {/* Prominent Dashed Add Custom Client Card */}
+            <button
+              type="button"
+              onClick={() => setModalState({ open: true, mode: 'custom', app: null })}
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 6,
+                minHeight: 112,
+                padding: 14,
+                borderRadius: 10,
+                border: '1.5px dashed var(--gh-border)',
+                background: 'var(--gh-subtle)',
+                color: 'var(--gh-fg-muted)',
+                cursor: 'pointer',
+              }}
+            >
+              <Plus size={18} color="var(--gh-accent)" />
+              <strong style={{ fontSize: 12.5, color: 'var(--gh-fg)' }}>
+                {bi('添加自定义客户端 / CLI', 'Add Custom Client / CLI')}
+              </strong>
+              <span style={{ fontSize: 11, textAlign: 'center' }}>
+                {bi('支持任意 .exe / .app、运行中进程或终端智能体', 'Any .exe / .app, running process, or CLI agent')}
+              </span>
+            </button>
           </div>
+
+          {/* Tier B: Collapsible Compact Directory of Undetected Built-in Presets */}
+          {undetectedDesktopApps.length > 0 || dirQuery.trim() ? (
+            <div style={{ borderTop: '1px solid var(--gh-border-muted)', paddingTop: 10 }}>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                style={{ paddingLeft: 4, fontWeight: 600 }}
+                onClick={() => setDirOpen((v) => !v)}
+              >
+                {dirOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                {bi(
+                  `展开其余 ${undetectedDesktopApps.length} 款未检测到预置客户端（可手动指定路径）`,
+                  `Show ${undetectedDesktopApps.length} more supported preset(s) (locate path manually)`,
+                )}
+              </button>
+
+              {dirOpen && (
+                <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div style={{ position: 'relative', maxWidth: 280 }}>
+                    <Search
+                      size={12}
+                      style={{ position: 'absolute', left: 9, top: '50%', transform: 'translateY(-50%)', color: 'var(--gh-fg-muted)' }}
+                    />
+                    <input
+                      className="input"
+                      style={{ paddingLeft: 28, height: 28, fontSize: 12 }}
+                      value={dirQuery}
+                      onChange={(e) => setDirQuery(e.target.value)}
+                      placeholder={bi('搜索 Zed / Trae / Kiro / LM Studio…', 'Filter presets…')}
+                    />
+                  </div>
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 240px), 1fr))',
+                      gap: 6,
+                    }}
+                  >
+                    {undetectedDesktopApps.map((app) => (
+                      <div
+                        key={app.appId}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                          minHeight: 46,
+                          padding: '6px 10px',
+                          borderRadius: 8,
+                          border: '1px solid var(--gh-border-muted)',
+                          background: 'var(--gh-subtle)',
+                          minWidth: 0,
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 12, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {app.name}
+                          </div>
+                          <div className="muted mono" style={{ fontSize: 10.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {(app.processNames ?? [])[0] || app.displayPath}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          style={{ flexShrink: 0, height: 24, padding: '0 8px', fontSize: 11 }}
+                          onClick={() => setModalState({ open: true, mode: 'locate', app })}
+                        >
+                          {bi('指定路径…', 'Locate…')}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : null}
         </div>
       </section>
 
-      {/* Section 2: Smart Router Bar + Shell Env Snippets */}
+      {/* Smart Router Bar (includes v1.3.6 CN Domestic Direct toggle!) */}
       <SmartRouterBar
         settings={
           state.config.smartRouter ?? {
             enabled: false,
             listenPort: 18100,
             fallbackMode: 'upstreamOrDirect',
+            bypassDomesticDirect: true,
+            directDomains: [],
             allowWslDockerBridge: false,
             lanShare: false,
           }
@@ -441,11 +711,12 @@ export function AiAppsHubView({
         onNotify={(k, m) => onNotify?.(k, m)}
       />
 
+      {/* Tier C: Interactive CLI Coding Agents Bar */}
       <section className="gh-box" style={{ minWidth: 0 }}>
         <div className="gh-box-header" style={{ flexWrap: 'wrap', gap: 8 }}>
           <h3 className="gh-box-title">
             <Terminal size={14} color="var(--gh-accent)" />
-            {bi('终端 / CLI / Claude Code 固定 IP 启动命令', 'Terminal / CLI / Claude Code Proxy Commands')}
+            {bi('CLI 编程智能体固定 IP 启动栏', 'CLI Coding Agents — Fixed IP Runner')}
           </h3>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
             <button
@@ -453,18 +724,81 @@ export function AiAppsHubView({
               className={`btn btn-sm ${shellTab === 'posix' ? 'btn-accent' : ''}`}
               onClick={() => setShellTab('posix')}
             >
-              macOS / Linux (zsh/bash)
+              macOS / Linux
             </button>
             <button
               type="button"
               className={`btn btn-sm ${shellTab === 'powershell' ? 'btn-accent' : ''}`}
               onClick={() => setShellTab('powershell')}
             >
-              Windows PowerShell
+              PowerShell
             </button>
           </div>
         </div>
         <div className="gh-box-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            {cliChips.map((chip) => (
+              <button
+                key={chip.id}
+                type="button"
+                className={`btn btn-sm ${activeCli?.id === chip.id ? 'btn-primary' : ''}`}
+                onClick={() => setSelectedCliId(chip.id)}
+              >
+                {chip.detected && <span className="dot dot-ok" />}
+                <span>{chip.label}</span>
+              </button>
+            ))}
+          </div>
+
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              flexWrap: 'wrap',
+              padding: '9px 11px',
+              borderRadius: 8,
+              background: 'var(--gh-subtle)',
+              border: '1px solid var(--gh-border-muted)',
+            }}
+          >
+            <div style={{ minWidth: 0, flex: '1 1 260px' }}>
+              <div style={{ fontSize: 11.5, fontWeight: 600 }}>
+                {bi(
+                  `推荐：用 anchor run ${useSmartRouter ? '--smart ' : ''}单进程运行 ${activeCli?.label ?? ''}`,
+                  `Recommended: run ${activeCli?.label ?? ''} isolated via Anchor CLI`,
+                )}
+              </div>
+              <div className="mono muted" style={{ fontSize: 11.5, overflowWrap: 'anywhere' }}>
+                {cliRunCmd}
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {activeCli?.detected && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={busy !== null || (!useSmartRouter && !effectiveLineId)}
+                  onClick={() => onLaunchAiClient(activeCli.id, effectiveLineId, useSmartRouter)}
+                >
+                  <Zap size={12} />
+                  {bi('打开固定 IP 终端', 'Launch Terminal')}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() =>
+                  onCopyText(cliRunCmd, bi('已复制 anchor run 命令', 'Copied anchor run command'))
+                }
+              >
+                <Copy size={12} />
+                {bi('复制命令', 'Copy')}
+              </button>
+            </div>
+          </div>
+
           <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
             <pre
               className="mono"
@@ -476,7 +810,7 @@ export function AiAppsHubView({
                 border: '1px solid var(--gh-border)',
                 overflowX: 'auto',
                 flex: '1 1 280px',
-                fontSize: 11.5,
+                fontSize: 11,
                 whiteSpace: 'pre-wrap',
                 overflowWrap: 'anywhere',
               }}
@@ -489,51 +823,18 @@ export function AiAppsHubView({
               onClick={() =>
                 onCopyText(
                   shellSnippet,
-                  bi('已复制终端固定 IP 环境变量命令', 'Copied shell proxy snippet'),
+                  bi('已复制环境变量命令（含 NODE_USE_ENV_PROXY=1）', 'Copied shell proxy env snippet'),
                 )
               }
             >
               <Copy size={12} />
-              {bi('复制命令', 'Copy')}
-            </button>
-          </div>
-
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 8,
-              flexWrap: 'wrap',
-              padding: '8px 11px',
-              borderRadius: 8,
-              background: 'var(--gh-subtle)',
-              border: '1px solid var(--gh-border-muted)',
-            }}
-          >
-            <div style={{ minWidth: 0 }}>
-              <div style={{ fontSize: 11.5, fontWeight: 600 }}>
-                {bi('更推荐：单进程包裹启动（仅该命令走固定 IP，不污染全局终端）', 'Cleaner: Single-command wrapper via Anchor CLI')}
-              </div>
-              <div className="mono muted" style={{ fontSize: 11.5, overflowWrap: 'anywhere' }}>
-                {cliRunCmd}
-              </div>
-            </div>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() =>
-                onCopyText(cliRunCmd, bi('已复制 anchor run 命令', 'Copied anchor run command'))
-              }
-            >
-              <Copy size={12} />
-              {bi('复制', 'Copy')}
+              {bi('复制环境变量', 'Copy Env')}
             </button>
           </div>
         </div>
       </section>
 
-      {/* Section 3: AI Agent MCP Sandbox Status */}
+      {/* AI Agent MCP Sandbox Status */}
       <section className="gh-box" style={{ minWidth: 0 }}>
         <div className="gh-box-header" style={{ flexWrap: 'wrap', gap: 8 }}>
           <h3 className="gh-box-title">
@@ -547,8 +848,8 @@ export function AiAppsHubView({
         <div className="gh-box-body" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
           <div className="muted" style={{ fontSize: 12, flex: '1 1 240px' }}>
             {bi(
-              '为 Claude Code / Cursor / Windsurf 等 Agent 提供带流量配额与超时回收的本地只读 MCP 能力，支持人工接管验证码后安全交回。',
-              'Grant Claude Code / Cursor / Windsurf quota-capped, TTL-expiring local MCP access to isolated browser workspaces.',
+              '为 Claude Code / Cursor / Windsurf / OpenCode 等 Agent 提供带流量配额与超时回收的本地只读 MCP 能力，支持人工接管后安全交回。',
+              'Grant coding agents quota-capped, TTL-expiring local MCP access to isolated browser workspaces.',
             )}
           </div>
           <button type="button" className="btn btn-sm" onClick={onGoSettingsAi}>
@@ -558,7 +859,7 @@ export function AiAppsHubView({
         </div>
       </section>
 
-      {/* Section 4: Collapsible Windows ProxiFyre Legacy App Routing Drawer */}
+      {/* Collapsible Windows ProxiFyre Legacy App Routing Drawer */}
       <section className="gh-box" style={{ minWidth: 0 }}>
         <button
           type="button"
@@ -586,12 +887,12 @@ export function AiAppsHubView({
             <div className="muted" style={{ fontSize: 12, flex: '1 1 260px' }}>
               {isMacDesktop()
                 ? bi(
-                    'macOS 不使用 WinpkFilter / ProxiFyre 驱动；在 macOS 上请优先使用上方「AI 客户端一键启动」或「独立隔离浏览器」。',
-                    'ProxiFyre is Windows-only. On macOS, use 1-Click Fixed IP Launch above or Isolated Workspaces.',
+                    'macOS 不使用 WinpkFilter / ProxiFyre 驱动；请优先使用上方一键启动或独立隔离空间。',
+                    'ProxiFyre is Windows-only. Use 1-Click Launch above or Isolated Workspaces.',
                   )
                 : bi(
-                    '针对不支持 HTTP/SOCKS5 代理环境变量的旧版 Windows 桌面程序，可继续使用 ProxiFyre 驱动级按进程名转发。',
-                    'For legacy Windows desktop executables that ignore proxy environment variables, use ProxiFyre process routing.',
+                    '针对不支持代理环境变量的旧版 Windows 桌面程序，可继续使用 ProxiFyre 驱动级按进程名转发。',
+                    'For legacy Windows desktop executables that ignore proxy env vars, use ProxiFyre routing.',
                   )}
             </div>
             {onGoLegacyAppRoutes && (
@@ -602,6 +903,22 @@ export function AiAppsHubView({
           </div>
         )}
       </section>
+
+      <CustomAiClientModal
+        open={modalState.open}
+        mode={modalState.mode}
+        initialApp={modalState.app}
+        bi={bi}
+        onClose={() => setModalState({ open: false, mode: 'custom', app: null })}
+        onSaveCustom={async (client) => {
+          if (!onSaveCustomClient) return
+          await onSaveCustomClient(client)
+        }}
+        onSetBuiltinPath={async (appId, path) => {
+          if (!onSetBuiltinPath) return
+          await onSetBuiltinPath(appId, path)
+        }}
+      />
     </div>
   )
 }

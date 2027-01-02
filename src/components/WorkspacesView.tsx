@@ -199,8 +199,18 @@ export function WorkspacesView({
   const [pacLineId, setPacLineId] = useState(
     () => config.lines.find((l) => !l.standby && l.localPort > 0)?.id ?? '',
   )
-  const [siteCat, setSiteCat] = useState<'all' | SitePresetCategory>('all')
+  const [siteCat, setSiteCat] = useState<'all' | 'enabled' | SitePresetCategory>('all')
   const [siteSearch, setSiteSearch] = useState('')
+  const [pinChecked, setPinChecked] = useState(true)
+  const [showAllSites, setShowAllSites] = useState(false)
+  const [customGroupModalOpen, setCustomGroupModalOpen] = useState(false)
+  const [editingCustomGroupId, setEditingCustomGroupId] = useState<string | null>(null)
+  const [cgName, setCgName] = useState('')
+  const [cgCategory, setCgCategory] = useState<SitePresetCategory>('ai')
+  const [cgDomainsText, setCgDomainsText] = useState('')
+  const [cgBindNow, setCgBindNow] = useState(true)
+  const [cgError, setCgError] = useState<string | null>(null)
+  const [cgSaving, setCgSaving] = useState(false)
   const [pacDomain, setPacDomain] = useState('')
   const [pacNote, setPacNote] = useState('')
   const [showAllPacRules, setShowAllPacRules] = useState(false)
@@ -214,6 +224,7 @@ export function WorkspacesView({
   // Isolated Workspaces state
   const [presetsModalOpen, setPresetsModalOpen] = useState(false)
   const [presetCat, setPresetCat] = useState<'all' | PresetCategoryId>('all')
+  const [presetSearch, setPresetSearch] = useState('')
   const [quickLineId, setQuickLineId] = useState<string>(
     () => config.lines.find((l) => !l.standby && l.localPort > 0)?.id ?? '',
   )
@@ -396,19 +407,134 @@ export function WorkspacesView({
     }
   }
 
+  const openCustomGroupModal = (preset?: SiteRoutingPreset | null, seedDomain?: string) => {
+    setCgError(null)
+    if (preset?.isCustom) {
+      setEditingCustomGroupId(preset.id)
+      setCgName(preset.nameZh)
+      setCgCategory(preset.category)
+      setCgDomainsText(preset.domains.join('\n'))
+      setCgBindNow(false)
+    } else {
+      setEditingCustomGroupId(null)
+      setCgName(seedDomain ? seedDomain.replace(/^\*\./, '').split('/')[0] : '')
+      setCgCategory(siteCat !== 'all' && siteCat !== 'enabled' ? siteCat : 'ai')
+      setCgDomainsText(seedDomain ?? '')
+      setCgBindNow(true)
+    }
+    setCustomGroupModalOpen(true)
+  }
+
+  const handleSaveCustomGroup = async () => {
+    setCgError(null)
+    const trimmedName = cgName.trim()
+    if (!trimmedName) {
+      setCgError(bi('请输入网站组名称', 'Please enter a site group name'))
+      return
+    }
+    const domains = splitCustomPacTargets(cgDomainsText).map((d) => d.toLowerCase())
+    if (domains.length === 0) {
+      setCgError(bi('请至少输入一个域名、IP 或 CIDR', 'Enter at least one domain, IP, or CIDR'))
+      return
+    }
+    setCgSaving(true)
+    try {
+      const id = editingCustomGroupId || `site-custom-${Date.now().toString(36)}`
+      const shortCode = trimmedName
+        .replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '')
+        .slice(0, 2)
+        .toUpperCase() || 'CU'
+      const baseLayer: RemoteRoutingPresets = {
+        version: localPresets?.presets?.version ?? 'local',
+        updatedAt: new Date().toISOString(),
+        sitePresets: [...(localPresets?.presets?.sitePresets ?? [])],
+        appPresets: [...(localPresets?.presets?.appPresets ?? [])],
+        heavyBypassDomains: [...(localPresets?.presets?.heavyBypassDomains ?? [])],
+      }
+      const patch = {
+        id,
+        category: cgCategory,
+        nameZh: trimmedName,
+        nameEn: trimmedName,
+        descZh: bi('自定义网站组', 'Custom site group'),
+        descEn: 'Custom site group',
+        shortCode,
+        badgeBg: '#2563EB',
+        badgeFg: '#FFFFFF',
+        domains,
+        hidden: false,
+      }
+      const list = baseLayer.sitePresets ?? []
+      const existingIdx = list.findIndex((p) => p.id === id)
+      baseLayer.sitePresets =
+        existingIdx >= 0
+          ? list.map((p, i) => (i === existingIdx ? patch : p))
+          : [...list, patch]
+      if (onSaveLocalPresets) {
+        await onSaveLocalPresets(baseLayer)
+      }
+      if (cgBindNow && effectivePacLine) {
+        await onBatchUpsertPacRules(domains, effectivePacLine, trimmedName)
+      }
+      setCustomGroupModalOpen(false)
+    } catch (err) {
+      setCgError(String(err))
+    } finally {
+      setCgSaving(false)
+    }
+  }
+
+  const handleDeleteCustomGroup = async (preset: SiteRoutingPreset) => {
+    if (!onSaveLocalPresets) return
+    const baseLayer: RemoteRoutingPresets = {
+      version: localPresets?.presets?.version ?? 'local',
+      updatedAt: new Date().toISOString(),
+      sitePresets: (localPresets?.presets?.sitePresets ?? []).filter((p) => p.id !== preset.id),
+      appPresets: [...(localPresets?.presets?.appPresets ?? [])],
+      heavyBypassDomains: [...(localPresets?.presets?.heavyBypassDomains ?? [])],
+    }
+    await onSaveLocalPresets(baseLayer)
+    await onBatchDeletePacRules(preset.domains, bi(preset.nameZh, preset.nameEn))
+  }
+
   const filteredSitePresets = useMemo(() => {
     const q = siteSearch.trim().toLowerCase()
-    return sitePresets.filter((p) => {
-      if (siteCat !== 'all' && p.category !== siteCat) return false
+    const matched = sitePresets.filter((p) => {
+      const status = evaluateSitePresetStatus(p, pacByDomain)
+      if (siteCat === 'enabled' && status.state === 'unchecked') return false
+      if (siteCat !== 'all' && siteCat !== 'enabled' && p.category !== siteCat) return false
       if (!q) return true
       return (
         p.nameZh.toLowerCase().includes(q) ||
         p.nameEn.toLowerCase().includes(q) ||
         p.descZh.toLowerCase().includes(q) ||
+        p.descEn.toLowerCase().includes(q) ||
+        (p.keywords ?? []).some((k) => k.toLowerCase().includes(q)) ||
         p.domains.some((d) => d.toLowerCase().includes(q))
       )
     })
-  }, [sitePresets, siteCat, siteSearch])
+    if (!pinChecked) return matched
+    const rank = (p: SiteRoutingPreset) => {
+      const st = evaluateSitePresetStatus(p, pacByDomain, effectivePacLine).state
+      if (st === 'checked') return 0
+      if (st === 'partial' || st === 'other-line') return 1
+      if (p.isCustom) return 2
+      if (p.featured) return 3
+      return 4
+    }
+    return [...matched].sort((a, b) => rank(a) - rank(b))
+  }, [sitePresets, siteCat, siteSearch, pacByDomain, effectivePacLine, pinChecked])
+
+  const canFoldSites = siteCat === 'all' && !siteSearch.trim()
+  const visibleSitePresets = useMemo(() => {
+    if (!canFoldSites || showAllSites) return filteredSitePresets
+    const important = filteredSitePresets.filter((p) => {
+      const st = evaluateSitePresetStatus(p, pacByDomain).state
+      return st !== 'unchecked' || Boolean(p.isCustom) || Boolean(p.featured)
+    })
+    return important.length > 0 ? important : filteredSitePresets.slice(0, 24)
+  }, [canFoldSites, showAllSites, filteredSitePresets, pacByDomain])
+  const hiddenSitePresetCount = Math.max(0, filteredSitePresets.length - visibleSitePresets.length)
 
   const allFilteredCheckedOnCurrentLine = useMemo(
     () =>
@@ -426,10 +552,12 @@ export function WorkspacesView({
     const catLabel =
       siteCat === 'all'
         ? bi('全部常用网站', 'All Websites')
-        : bi(
-            SITE_PRESET_CATEGORIES.find((c) => c.id === siteCat)?.zh ?? '当前分类',
-            SITE_PRESET_CATEGORIES.find((c) => c.id === siteCat)?.en ?? 'Current Category',
-          )
+        : siteCat === 'enabled'
+          ? bi('已启用网站', 'Enabled Websites')
+          : bi(
+              SITE_PRESET_CATEGORIES.find((c) => c.id === siteCat)?.zh ?? '当前分类',
+              SITE_PRESET_CATEGORIES.find((c) => c.id === siteCat)?.en ?? 'Current Category',
+            )
     if (allFilteredCheckedOnCurrentLine) {
       await onBatchDeletePacRules(domains, catLabel)
     } else {
@@ -495,13 +623,20 @@ export function WorkspacesView({
     }
   }
 
-  const filteredPresets = useMemo(
-    () =>
-      presetCat === 'all'
-        ? WORKSPACE_PRESETS
-        : WORKSPACE_PRESETS.filter((p) => p.category === presetCat),
-    [presetCat],
-  )
+  const filteredPresets = useMemo(() => {
+    const q = presetSearch.trim().toLowerCase()
+    return WORKSPACE_PRESETS.filter((p) => {
+      if (presetCat !== 'all' && p.category !== presetCat) return false
+      if (!q) return true
+      return (
+        p.nameZh.toLowerCase().includes(q) ||
+        p.nameEn.toLowerCase().includes(q) ||
+        p.descZh.toLowerCase().includes(q) ||
+        p.descEn.toLowerCase().includes(q) ||
+        p.pacDomains.some((d) => d.toLowerCase().includes(q))
+      )
+    })
+  }, [presetCat, presetSearch])
 
   const filteredWorkspaces = useMemo(
     () =>
@@ -1140,6 +1275,16 @@ export function WorkspacesView({
                 </h3>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                {onSaveLocalPresets && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => openCustomGroupModal(null)}
+                  >
+                    <Plus size={12} />
+                    {bi('自定义网站/组', 'Custom Site Group')}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn btn-sm"
@@ -1150,7 +1295,7 @@ export function WorkspacesView({
                     ? bi('取消全选当前列表', 'Uncheck Filtered')
                     : bi('一键全选当前列表', 'Tick All Filtered')}
                 </button>
-                <div style={{ position: 'relative', minWidth: 200, maxWidth: 260, flex: '0 1 240px' }}>
+                <div style={{ position: 'relative', minWidth: 180, maxWidth: 250, flex: '0 1 230px' }}>
                   <Search
                     size={13}
                     style={{ position: 'absolute', left: 9, top: '50%', transform: 'translateY(-50%)', color: 'var(--gh-fg-muted)' }}
@@ -1160,17 +1305,20 @@ export function WorkspacesView({
                     style={{ paddingLeft: 28, minHeight: 27, paddingTop: 3, paddingBottom: 3, fontSize: 12 }}
                     value={siteSearch}
                     onChange={(e) => setSiteSearch(e.target.value)}
-                    placeholder={bi('搜索 Claude / ChatGPT / TikTok / IP 段…', 'Search websites or CIDRs…')}
+                    placeholder={bi('搜索 Claude / OpenRouter / IBKR…', 'Search websites or CIDRs…')}
                   />
                 </div>
               </div>
             </div>
 
             <div className="gh-box-body">
-              <div style={{ marginBottom: 11 }}>
+              <div style={{ marginBottom: 11, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                 <div className="segmented" role="group">
                   <button type="button" aria-pressed={siteCat === 'all'} onClick={() => setSiteCat('all')}>
                     {bi(`全部 (${sitePresets.length})`, `All (${sitePresets.length})`)}
+                  </button>
+                  <button type="button" aria-pressed={siteCat === 'enabled'} onClick={() => setSiteCat('enabled')}>
+                    {bi(`已启用 (${checkedSitePresetCount})`, `Enabled (${checkedSitePresetCount})`)}
                   </button>
                   {SITE_PRESET_CATEGORIES.map((cat) => (
                     <button
@@ -1183,70 +1331,223 @@ export function WorkspacesView({
                     </button>
                   ))}
                 </div>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--gh-fg-muted)', cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={pinChecked}
+                    onChange={(e) => setPinChecked(e.target.checked)}
+                  />
+                  <span>{bi('已勾选置顶', 'Pin ticked')}</span>
+                </label>
               </div>
 
-              <div className="check-wall">
-                {filteredSitePresets.map((preset) => {
-                  const status = evaluateSitePresetStatus(preset, pacByDomain, effectivePacLine)
-                  const isCurrentLine = status.state === 'checked'
-                  const isOtherLine = status.state === 'other-line'
-                  const isPartial = status.state === 'partial'
-                  const canComplete = isPartial && preset.domains.some((d) => !configuredDomains.has(d.toLowerCase()))
-                  const otherLineName = status.otherLineId
-                    ? maskFreeTextIpsAndPorts(config.lines.find((l) => l.id === status.otherLineId)?.name, masked)
-                    : ''
-
-                  return (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      role="checkbox"
-                      aria-checked={isPartial ? 'mixed' : isCurrentLine || isOtherLine}
-                      disabled={busy !== null || !effectivePacLine}
-                      className={`check-card ${isCurrentLine ? 'checked' : isOtherLine || isPartial ? 'other-line' : ''}`}
-                      title={preset.domains.join(', ')}
-                      onClick={() => void handleToggleSitePreset(preset)}
-                    >
-                      <span className="check-box">
-                        {(isCurrentLine || isOtherLine) && <Check size={11} strokeWidth={3} />}
-                        {isPartial && <span style={{ width: 7, height: 2, background: 'currentColor', borderRadius: 1 }} />}
-                      </span>
-                      {preset.iconId ? (
-                        <BrandIcon presetId={preset.iconId} size={15} />
-                      ) : (
+              {siteSearch.trim() && filteredSitePresets.length === 0 ? (
+                <div
+                  style={{
+                    padding: '16px 14px',
+                    borderRadius: 10,
+                    border: '1.5px dashed var(--gh-border)',
+                    background: 'var(--gh-subtle)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 10,
+                    flexWrap: 'wrap',
+                    fontSize: 12.5,
+                  }}
+                >
+                  <span>
+                    {bi(
+                      `未找到「${siteSearch.trim()}」对应的预置网站`,
+                      `No built-in preset matches "${siteSearch.trim()}"`,
+                    )}
+                  </span>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {effectivePacLine && /^[a-z0-9.*:/-]+$/i.test(siteSearch.trim()) && (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        disabled={busy !== null}
+                        onClick={() => {
+                          const dom = siteSearch.trim().toLowerCase()
+                          void onUpsertPacRule(dom, effectivePacLine, dom).then(() => setSiteSearch(''))
+                        }}
+                      >
+                        <Plus size={12} />
+                        {bi(`直接加入「${siteSearch.trim()}」`, `Add "${siteSearch.trim()}"`)}
+                      </button>
+                    )}
+                    {onSaveLocalPresets && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => openCustomGroupModal(null, siteSearch.trim())}
+                      >
+                        {bi('新建自定义网站组…', 'Create Custom Group…')}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div className="check-wall">
+                    {onSaveLocalPresets && !siteSearch.trim() && (
+                      <button
+                        type="button"
+                        className="check-card"
+                        style={{
+                          borderStyle: 'dashed',
+                          borderColor: 'var(--gh-border)',
+                          background: 'var(--gh-subtle)',
+                        }}
+                        onClick={() => openCustomGroupModal(null)}
+                      >
                         <span
                           className="mono-badge"
-                          style={{ background: preset.badgeBg, color: preset.badgeFg }}
+                          style={{ background: 'var(--gh-accent-subtle)', color: 'var(--gh-accent)' }}
                         >
-                          {preset.shortCode}
+                          <Plus size={14} />
                         </span>
-                      )}
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                          <strong style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                            {bi(preset.nameZh, preset.nameEn)}
-                          </strong>
-                          <span className="muted mono" style={{ fontSize: 10, flexShrink: 0 }}>
-                            {preset.domains.length}{bi('域', 'd')}
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ fontWeight: 700, fontSize: 12, color: 'var(--gh-fg)' }}>
+                            {bi('自定义网站 / 域名组', 'Custom Site Group')}
+                          </div>
+                          <div className="muted" style={{ fontSize: 10.5 }}>
+                            {bi('保存后同步浏览器扩展', 'Syncs to browser extension')}
+                          </div>
+                        </div>
+                      </button>
+                    )}
+                    {visibleSitePresets.map((preset) => {
+                      const status = evaluateSitePresetStatus(preset, pacByDomain, effectivePacLine)
+                      const isCurrentLine = status.state === 'checked'
+                      const isOtherLine = status.state === 'other-line'
+                      const isPartial = status.state === 'partial'
+                      const canComplete = isPartial && preset.domains.some((d) => !configuredDomains.has(d.toLowerCase()))
+                      const otherLineName = status.otherLineId
+                        ? maskFreeTextIpsAndPorts(config.lines.find((l) => l.id === status.otherLineId)?.name, masked)
+                        : ''
+
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          role="checkbox"
+                          aria-checked={isPartial ? 'mixed' : isCurrentLine || isOtherLine}
+                          disabled={busy !== null || !effectivePacLine}
+                          className={`check-card ${isCurrentLine ? 'checked' : isOtherLine || isPartial ? 'other-line' : ''}`}
+                          title={preset.domains.join(', ')}
+                          onClick={() => void handleToggleSitePreset(preset)}
+                        >
+                          <span className="check-box">
+                            {(isCurrentLine || isOtherLine) && <Check size={11} strokeWidth={3} />}
+                            {isPartial && <span style={{ width: 7, height: 2, background: 'currentColor', borderRadius: 1 }} />}
                           </span>
-                        </div>
-                        <div className="muted" style={{ fontSize: 10.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {canComplete
-                            ? bi(
-                                `已绑 ${status.matchedCount}/${preset.domains.length} 域（仅补缺失）`,
-                                `${status.matchedCount}/${preset.domains.length} domains (add missing only)`,
-                              )
-                            : isPartial
-                              ? bi('绑定不一致（点击统一改绑）', 'Mixed rules (click to reassign all)')
-                              : isOtherLine
-                                ? bi(`当前走：${otherLineName}`, `On: ${otherLineName}`)
-                                : bi(preset.descZh, preset.descEn)}
-                        </div>
-                      </div>
-                    </button>
-                  )
-                })}
-              </div>
+                          {preset.iconId ? (
+                            <BrandIcon presetId={preset.iconId} size={15} />
+                          ) : (
+                            <span
+                              className="mono-badge"
+                              style={{ background: preset.badgeBg, color: preset.badgeFg }}
+                            >
+                              {preset.shortCode}
+                            </span>
+                          )}
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                              <strong style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                {bi(preset.nameZh, preset.nameEn)}
+                              </strong>
+                              {preset.isCustom && (
+                                <span className="pill pill-info" style={{ fontSize: 9.5, padding: '0 5px', flexShrink: 0 }}>
+                                  {bi('自定义', 'Custom')}
+                                </span>
+                              )}
+                              <span className="muted mono" style={{ fontSize: 10, flexShrink: 0 }}>
+                                {preset.domains.length}{bi('域', 'd')}
+                              </span>
+                            </div>
+                            <div className="muted" style={{ fontSize: 10.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {canComplete
+                                ? bi(
+                                    `已绑 ${status.matchedCount}/${preset.domains.length} 域（仅补缺失）`,
+                                    `${status.matchedCount}/${preset.domains.length} domains (add missing only)`,
+                                  )
+                                : isPartial
+                                  ? bi('绑定不一致（点击统一改绑）', 'Mixed rules (click to reassign all)')
+                                  : isOtherLine
+                                    ? bi(`当前走：${otherLineName}`, `On: ${otherLineName}`)
+                                    : bi(preset.descZh, preset.descEn)}
+                            </div>
+                          </div>
+                          {preset.isCustom && onSaveLocalPresets && (
+                            <span
+                              style={{ display: 'inline-flex', alignItems: 'center', gap: 3, flexShrink: 0 }}
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <span
+                                role="button"
+                                tabIndex={0}
+                                title={bi('编辑自定义网站组', 'Edit custom group')}
+                                style={{ padding: 3, borderRadius: 4, color: 'var(--gh-fg-muted)' }}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  openCustomGroupModal(preset)
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault()
+                                    e.stopPropagation()
+                                    openCustomGroupModal(preset)
+                                  }
+                                }}
+                              >
+                                <Pencil size={11} />
+                              </span>
+                              <span
+                                role="button"
+                                tabIndex={0}
+                                title={bi('删除自定义网站组', 'Delete custom group')}
+                                style={{ padding: 3, borderRadius: 4, color: 'var(--gh-danger-fg)' }}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  void handleDeleteCustomGroup(preset)
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault()
+                                    e.stopPropagation()
+                                    void handleDeleteCustomGroup(preset)
+                                  }
+                                }}
+                              >
+                                <Trash2 size={11} />
+                              </span>
+                            </span>
+                          )}
+                        </button>
+                      )
+                    })}
+                  </div>
+                  {canFoldSites && (hiddenSitePresetCount > 0 || showAllSites) && (
+                    <div style={{ marginTop: 10, display: 'flex', justifyContent: 'center' }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => setShowAllSites((v) => !v)}
+                      >
+                        {showAllSites ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                        {showAllSites
+                          ? bi('收起预置列表（仅显示精选与已启用）', 'Collapse presets (featured & enabled)')
+                          : bi(
+                              `展开其余 ${hiddenSitePresetCount} 个预置网站`,
+                              `Show ${hiddenSitePresetCount} more website presets`,
+                            )}
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
             </div>
           </section>
 
@@ -1312,15 +1613,17 @@ export function WorkspacesView({
                     )}
                   </div>
 
-                  <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) 180px auto', gap: 8 }}>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
                     <input
                       className="input mono"
+                      style={{ flex: '1 1 220px', minWidth: 0 }}
                       value={pacDomain}
                       onChange={(e) => setPacDomain(e.target.value)}
                       placeholder={bi('输入域名、单个 IP 或 CIDR（逗号/空格批量，如 api.mycorp.com, 203.0.113.5, 198.51.100.0/24）', 'Domain, IP, or CIDR (e.g. 203.0.113.5, 198.51.100.0/24)')}
                     />
                     <input
                       className="input"
+                      style={{ flex: '0 1 160px', minWidth: 0 }}
                       value={pacNote}
                       onChange={(e) => setPacNote(e.target.value)}
                       placeholder={bi('备注（可选）', 'Note (optional)')}
@@ -2202,23 +2505,70 @@ export function WorkspacesView({
               </div>
             </div>
 
-            <div className="segmented" role="group">
-              <button type="button" aria-pressed={presetCat === 'all'} onClick={() => setPresetCat('all')}>
-                {bi(`全部 (${WORKSPACE_PRESETS.length})`, `All (${WORKSPACE_PRESETS.length})`)}
-              </button>
-              {PRESET_CATEGORIES.map((cat) => (
-                <button
-                  key={cat.id}
-                  type="button"
-                  aria-pressed={presetCat === cat.id}
-                  onClick={() => setPresetCat(cat.id)}
-                >
-                  {bi(cat.zh, cat.en)}
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+              <div className="segmented" role="group">
+                <button type="button" aria-pressed={presetCat === 'all'} onClick={() => setPresetCat('all')}>
+                  {bi(`全部 (${WORKSPACE_PRESETS.length})`, `All (${WORKSPACE_PRESETS.length})`)}
                 </button>
-              ))}
+                {PRESET_CATEGORIES.map((cat) => (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    aria-pressed={presetCat === cat.id}
+                    onClick={() => setPresetCat(cat.id)}
+                  >
+                    {bi(cat.zh, cat.en)}
+                  </button>
+                ))}
+              </div>
+              <div style={{ position: 'relative', minWidth: 170, maxWidth: 220, flex: '1 1 180px' }}>
+                <Search
+                  size={12}
+                  style={{ position: 'absolute', left: 9, top: '50%', transform: 'translateY(-50%)', color: 'var(--gh-fg-muted)' }}
+                />
+                <input
+                  className="input"
+                  style={{ paddingLeft: 28, height: 28, fontSize: 12 }}
+                  value={presetSearch}
+                  onChange={(e) => setPresetSearch(e.target.value)}
+                  placeholder={bi(`搜索 ${WORKSPACE_PRESETS.length} 款场景…`, `Search ${WORKSPACE_PRESETS.length} presets…`)}
+                />
+              </div>
             </div>
 
             <div className="preset-grid">
+              <div
+                className="preset-card"
+                style={{ borderStyle: 'dashed', background: 'var(--gh-subtle)' }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                  <span
+                    className="mono-badge"
+                    style={{ width: 32, height: 32, borderRadius: 9, background: 'var(--gh-accent-subtle)', color: 'var(--gh-accent)' }}
+                  >
+                    <Plus size={16} />
+                  </span>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 700, fontSize: 13 }}>
+                      {bi('自定义空白隔离空间', 'Custom Blank Workspace')}
+                    </div>
+                    <div className="muted" style={{ fontSize: 11.5 }}>
+                      {bi('自由指定网址、浏览器、CLI 或桌面程序', 'Any URL, browser, CLI, or desktop app')}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => {
+                    setPresetsModalOpen(false)
+                    setOpen(true)
+                  }}
+                >
+                  <Plus size={12} />
+                  {bi('创建', 'New')}
+                </button>
+              </div>
               {filteredPresets.map((preset) => (
                 <div key={preset.id} className="preset-card">
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
@@ -2823,6 +3173,110 @@ export function WorkspacesView({
         onClose={() => setAgentSnippetTarget(null)}
         onCopyText={onCopyText}
       />
+
+      {/* Visual Custom Site-Group Modal */}
+      {customGroupModalOpen && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setCustomGroupModalOpen(false)
+          }}
+        >
+          <div className="modal" style={{ maxWidth: 480, width: '92vw' }}>
+            <div className="modal-header">
+              <h3 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 8, fontSize: 15 }}>
+                <Sparkles size={15} color="var(--gh-accent)" />
+                {editingCustomGroupId
+                  ? bi('编辑自定义网站组', 'Edit Custom Site Group')
+                  : bi('新建自定义网站 / 域名组', 'New Custom Site Group')}
+              </h3>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() => setCustomGroupModalOpen(false)}
+                aria-label="Close"
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {cgError && (
+                <div className="gh-callout gh-callout-warn" style={{ fontSize: 12 }}>
+                  {cgError}
+                </div>
+              )}
+              <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1.4fr) minmax(0, 1fr)', gap: 10 }}>
+                <div className="field" style={{ minWidth: 0 }}>
+                  <label>{bi('分组名称', 'Group Name')}</label>
+                  <input
+                    className="input"
+                    value={cgName}
+                    onChange={(e) => setCgName(e.target.value)}
+                    placeholder={bi('如：公司后台 / MySaaS', 'e.g. Internal SaaS')}
+                  />
+                </div>
+                <div className="field" style={{ minWidth: 0 }}>
+                  <label>{bi('所属分类', 'Category')}</label>
+                  <select
+                    className="select"
+                    value={cgCategory}
+                    onChange={(e) => setCgCategory(e.target.value as SitePresetCategory)}
+                  >
+                    {SITE_PRESET_CATEGORIES.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {bi(c.zh, c.en)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div className="field" style={{ minWidth: 0 }}>
+                <label>{bi('域名 / IP / CIDR（每行或逗号分隔）', 'Domains / IPs / CIDRs (newline or comma separated)')}</label>
+                <textarea
+                  className="input mono"
+                  rows={4}
+                  style={{ fontSize: 12, resize: 'vertical' }}
+                  value={cgDomainsText}
+                  onChange={(e) => setCgDomainsText(e.target.value)}
+                  placeholder={'api.example.com\napp.example.com\n203.0.113.0/24'}
+                />
+              </div>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={cgBindNow}
+                  onChange={(e) => setCgBindNow(e.target.checked)}
+                />
+                <span>
+                  {bi(
+                    '保存后立即绑定到当前选中的固定 IP 专线',
+                    'Immediately bind these domains to the selected fixed line',
+                  )}
+                </span>
+              </label>
+            </div>
+            <div className="modal-footer" style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setCustomGroupModalOpen(false)}
+              >
+                {bi('取消', 'Cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={cgSaving}
+                onClick={() => void handleSaveCustomGroup()}
+              >
+                {cgSaving ? bi('保存中…', 'Saving…') : bi('保存网站组', 'Save Group')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

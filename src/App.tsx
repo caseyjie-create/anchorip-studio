@@ -41,6 +41,7 @@ import {
   confirmExitSwapAndResume,
   createWorkspaceShortcut,
   deleteAppRoute,
+  deleteCustomAiClient,
   deleteLine,
   deletePacRule,
   deleteWorkspace,
@@ -74,8 +75,10 @@ import {
   replaceLineExit,
   resetTrafficLedger,
   runSceneRoutine,
+  saveCustomAiClient,
   saveLocalRoutingPresets,
   saveStudioSettings,
+  setBuiltinAiClientPath,
   setLineLockBaseline,
   startOneClickBrowserPairing,
   subscribeCatalogUpdates,
@@ -1748,6 +1751,26 @@ export function App() {
                   configureIdeProxySettings({ appId, proxyUrl }),
                 )
               }
+              onSaveCustomClient={async (client) => {
+                await runAction('saveCustomAi', async () => {
+                  const saved = await saveCustomAiClient(client)
+                  return bi(`已保存自定义客户端「${saved.name}」`, `Saved custom client "${saved.name}"`)
+                })
+              }}
+              onDeleteCustomClient={async (id) => {
+                await runAction(`delCustomAi:${id}`, async () => {
+                  await deleteCustomAiClient(id)
+                  return bi('已删除自定义客户端', 'Deleted custom client')
+                })
+              }}
+              onSetBuiltinPath={async (appId, path) => {
+                await runAction(`setAiPath:${appId}`, async () => {
+                  await setBuiltinAiClientPath(appId, path)
+                  return path
+                    ? bi('已保存手动路径', 'Saved custom executable path')
+                    : bi('已恢复自动探测', 'Reset to auto-detect')
+                })
+              }}
               onCreateWorkspace={handleCreateWorkspaceReturning}
               onRefreshRadar={handleRefreshRadar}
               onGoSettingsAi={() => {

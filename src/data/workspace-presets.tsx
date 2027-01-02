@@ -293,6 +293,239 @@ export const WORKSPACE_PRESETS: WorkspacePreset[] = [
     brandBg: '#003087',
     brandFg: '#FFFFFF',
   },
+  // --- Expanded v1.3.6 Presets (17 -> 36) ---
+  {
+    id: 'windsurf',
+    category: 'ai',
+    nameZh: 'Windsurf IDE',
+    nameEn: 'Windsurf IDE',
+    descZh: '以固定专线启动 Windsurf AI 编程 IDE',
+    descEn: 'Launch Windsurf IDE bound to fixed IP',
+    kind: 'app',
+    startupUrls: [],
+    pacDomains: ['windsurf.com', 'codeium.com', 'codeiumdata.com'],
+    brandBg: '#0EA5E9',
+    brandFg: '#FFFFFF',
+  },
+  {
+    id: 'zed',
+    category: 'ai',
+    nameZh: 'Zed 编辑器',
+    nameEn: 'Zed Editor',
+    descZh: '高性能 Zed 编辑器与 AI 助手固定出口',
+    descEn: 'Launch Zed editor with pinned fixed IP',
+    kind: 'app',
+    startupUrls: [],
+    pacDomains: ['zed.dev'],
+    brandBg: '#084CCF',
+    brandFg: '#FFFFFF',
+  },
+  {
+    id: 'codex-cli',
+    category: 'ai',
+    nameZh: 'Codex CLI 终端',
+    nameEn: 'Codex CLI',
+    descZh: '注入固定 IP 与 NODE_USE_ENV_PROXY=1 启动 Codex',
+    descEn: 'Terminal with fixed IP env for OpenAI Codex CLI',
+    kind: 'terminal',
+    startupUrls: [],
+    pacDomains: ['openai.com', 'chatgpt.com'],
+    brandBg: '#0F766E',
+    brandFg: '#FFFFFF',
+  },
+  {
+    id: 'opencode-cli',
+    category: 'ai',
+    nameZh: 'OpenCode CLI 终端',
+    nameEn: 'OpenCode CLI',
+    descZh: '自动附带 --standalone 避免本机守护进程绕过',
+    descEn: 'Terminal for OpenCode with --standalone flag',
+    kind: 'terminal',
+    startupUrls: [],
+    pacDomains: ['openrouter.ai', 'anthropic.com', 'openai.com'],
+    brandBg: '#18181B',
+    brandFg: '#FFFFFF',
+  },
+  {
+    id: 'pi-cli',
+    category: 'ai',
+    nameZh: 'Pi Agent CLI 终端',
+    nameEn: 'Pi Agent CLI',
+    descZh: '自动注入 PI_PROXY_URL 与 NODE_USE_ENV_PROXY=1',
+    descEn: 'Terminal with PI_PROXY_URL for Pi coding agent',
+    kind: 'terminal',
+    startupUrls: [],
+    pacDomains: ['openrouter.ai', 'anthropic.com', 'openai.com'],
+    brandBg: '#7C3AED',
+    brandFg: '#FFFFFF',
+  },
+  {
+    id: 'gemini-cli',
+    category: 'ai',
+    nameZh: 'Gemini CLI 终端',
+    nameEn: 'Gemini CLI',
+    descZh: '注入固定 IP 环境变量启动 Google Gemini CLI',
+    descEn: 'Terminal with fixed IP env for Gemini CLI',
+    kind: 'terminal',
+    startupUrls: [],
+    pacDomains: ['generativelanguage.googleapis.com', 'aistudio.google.com'],
+    brandBg: '#4285F4',
+    brandFg: '#FFFFFF',
+  },
+  {
+    id: 'openrouter',
+    category: 'ai',
+    nameZh: 'OpenRouter 控制台',
+    nameEn: 'OpenRouter',
+    descZh: '固定出口管理多模型 API Key 与账单',
+    descEn: 'Pinned workspace for OpenRouter API & billing',
+    kind: 'browser',
+    defaultBrowser: 'chrome',
+    startupUrls: ['https://openrouter.ai'],
+    pacDomains: ['openrouter.ai'],
+    brandBg: '#4F46E5',
+    brandFg: '#FFFFFF',
+  },
+  {
+    id: 'perplexity',
+    category: 'ai',
+    nameZh: 'Perplexity AI',
+    nameEn: 'Perplexity AI',
+    descZh: '独立浏览器访问 Perplexity 搜索与 Pro',
+    descEn: 'Isolated browser for Perplexity AI',
+    kind: 'browser',
+    defaultBrowser: 'chrome',
+    startupUrls: ['https://www.perplexity.ai'],
+    pacDomains: ['perplexity.ai', 'pplx.ai'],
+    brandBg: '#1F2937',
+    brandFg: '#22D3EE',
+  },
+  {
+    id: 'huggingface',
+    category: 'ai',
+    nameZh: 'Hugging Face',
+    nameEn: 'Hugging Face',
+    descZh: '模型下载、Spaces 与 Access Token 管理',
+    descEn: 'Isolated workspace for Hugging Face Hub',
+    kind: 'browser',
+    defaultBrowser: 'chrome',
+    startupUrls: ['https://huggingface.co'],
+    pacDomains: ['huggingface.co', 'hf.co', 'hf.space'],
+    brandBg: '#FFD21E',
+    brandFg: '#111827',
+  },
+  {
+    id: 'wise',
+    category: 'finance',
+    nameZh: 'Wise 多币种账户',
+    nameEn: 'Wise',
+    descZh: '强烈建议开启精确 IP 锁定保护资金安全',
+    descEn: 'Wise account with pinned residential IP',
+    kind: 'browser',
+    defaultBrowser: 'chrome',
+    startupUrls: ['https://wise.com'],
+    pacDomains: ['wise.com'],
+    brandBg: '#9FE870',
+    brandFg: '#163300',
+  },
+  {
+    id: 'mercury',
+    category: 'finance',
+    nameZh: 'Mercury 美国银行',
+    nameEn: 'Mercury Bank',
+    descZh: '美国公司银行账户，固定原生住宅出口',
+    descEn: 'US corporate banking pinned to static IP',
+    kind: 'browser',
+    defaultBrowser: 'chrome',
+    startupUrls: ['https://app.mercury.com'],
+    pacDomains: ['mercury.com'],
+    brandBg: '#18181B',
+    brandFg: '#FFFFFF',
+  },
+  {
+    id: 'airwallex',
+    category: 'finance',
+    nameZh: 'Airwallex 空中云汇',
+    nameEn: 'Airwallex',
+    descZh: '跨境企业多币种收付款后台',
+    descEn: 'Airwallex global treasury dashboard',
+    kind: 'browser',
+    defaultBrowser: 'chrome',
+    startupUrls: ['https://www.airwallex.com'],
+    pacDomains: ['airwallex.com'],
+    brandBg: '#612FFF',
+    brandFg: '#FFFFFF',
+  },
+  {
+    id: 'ibkr',
+    category: 'finance',
+    nameZh: 'Interactive Brokers',
+    nameEn: 'IBKR Portal',
+    descZh: '盈透证券网页门户，严防异地登录风控',
+    descEn: 'IBKR brokerage portal with fixed IP',
+    kind: 'browser',
+    defaultBrowser: 'chrome',
+    startupUrls: ['https://www.interactivebrokers.com'],
+    pacDomains: ['interactivebrokers.com', 'ibkr.com'],
+    brandBg: '#DA2128',
+    brandFg: '#FFFFFF',
+  },
+  {
+    id: 'tradingview',
+    category: 'finance',
+    nameZh: 'TradingView',
+    nameEn: 'TradingView',
+    descZh: '固定出口访问实时图表与策略警报',
+    descEn: 'Isolated workspace for TradingView charts',
+    kind: 'browser',
+    defaultBrowser: 'chrome',
+    startupUrls: ['https://www.tradingview.com'],
+    pacDomains: ['tradingview.com'],
+    brandBg: '#131722',
+    brandFg: '#FFFFFF',
+  },
+  {
+    id: 'coinbase',
+    category: 'finance',
+    nameZh: 'Coinbase 交易所',
+    nameEn: 'Coinbase',
+    descZh: '合规交易所账户，推荐精确 IP 锁定',
+    descEn: 'Coinbase exchange pinned to static IP',
+    kind: 'browser',
+    defaultBrowser: 'chrome',
+    startupUrls: ['https://www.coinbase.com'],
+    pacDomains: ['coinbase.com'],
+    brandBg: '#0052FF',
+    brandFg: '#FFFFFF',
+  },
+  {
+    id: 'linkedin',
+    category: 'social',
+    nameZh: 'LinkedIn 领英',
+    nameEn: 'LinkedIn',
+    descZh: '外贸 B2B 与海外招聘矩阵固定出口',
+    descEn: 'Isolated LinkedIn workspace for outreach',
+    kind: 'browser',
+    defaultBrowser: 'chrome',
+    startupUrls: ['https://www.linkedin.com'],
+    pacDomains: ['linkedin.com', 'licdn.com'],
+    brandBg: '#0A66C2',
+    brandFg: '#FFFFFF',
+  },
+  {
+    id: 'reddit',
+    category: 'social',
+    nameZh: 'Reddit 社区',
+    nameEn: 'Reddit',
+    descZh: '纯净住宅 IP 避免发帖或养号风控',
+    descEn: 'Clean residential exit for Reddit accounts',
+    kind: 'browser',
+    defaultBrowser: 'chrome',
+    startupUrls: ['https://www.reddit.com'],
+    pacDomains: ['reddit.com', 'redd.it', 'redditstatic.com'],
+    brandBg: '#FF4500',
+    brandFg: '#FFFFFF',
+  },
 ]
 
 export function getPresetById(id?: string | null): WorkspacePreset | undefined {
@@ -453,6 +686,53 @@ export function BrandIcon({
         return (
           <svg width={size} height={size} viewBox="0 0 24 24" fill="none">
             <path d="M7.5 18.5L9.6 6.5h4.8c2.2 0 3.6 1.1 3.2 3.2-.4 2.3-2 3.4-4.4 3.4h-2l-.9 5.4H7.5Z" stroke={fg} strokeWidth="2" strokeLinejoin="round" />
+          </svg>
+        )
+      case 'windsurf':
+        return (
+          <svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+            <path d="M4 15.5c2.5-3.2 5.2-4.8 8-4.8 2.1 0 4 .9 6.2 2.6M4 11c2.5-3.2 5.2-4.8 8-4.8 2.4 0 4.6 1.1 7 3.2M6 18.8c2.1-2 4.3-3 6.6-3 1.9 0 3.7.8 5.4 2.2" stroke={fg} strokeWidth="2" strokeLinecap="round" />
+          </svg>
+        )
+      case 'zed':
+        return (
+          <svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+            <path d="M5.5 6.5h13L7 17.5h11.5" stroke={fg} strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        )
+      case 'codex-cli':
+      case 'opencode-cli':
+      case 'pi-cli':
+      case 'gemini-cli':
+        return (
+          <svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+            <path d="M5 7l5 5-5 5M12.5 17H19" stroke={fg} strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        )
+      case 'openrouter':
+        return (
+          <svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+            <path d="M4 12h6l3-5h7M10 12l3 5h7" stroke={fg} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+            <circle cx="20" cy="7" r="1.6" fill={fg} />
+            <circle cx="20" cy="17" r="1.6" fill={fg} />
+          </svg>
+        )
+      case 'tradingview':
+        return (
+          <svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+            <path d="M4 16l5-6 4 3 7-7" stroke={fg} strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        )
+      case 'ibkr':
+        return (
+          <svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+            <path d="M8 17.5L12.5 6l4.5 11.5H8Z" fill={fg} />
+          </svg>
+        )
+      case 'coinbase':
+        return (
+          <svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+            <path d="M16.5 9.2A5.5 5.5 0 1 0 16.5 14.8" stroke={fg} strokeWidth="2.6" strokeLinecap="round" />
           </svg>
         )
       default:

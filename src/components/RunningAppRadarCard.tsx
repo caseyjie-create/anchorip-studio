@@ -1,7 +1,22 @@
 import { AlertTriangle, CheckCircle2, Globe, Radar, RefreshCw, Sparkles, Zap } from 'lucide-react'
+import { useState } from 'react'
 import type { RunningAppRadarItem } from '../types'
 
-const AI_LAUNCHABLE_IDS = new Set(['antigravity', 'cursor', 'claude-desktop', 'windsurf', 'vscode'])
+const AI_LAUNCHABLE_FALLBACK = new Set([
+  'antigravity',
+  'cursor',
+  'claude-desktop',
+  'codex',
+  'windsurf',
+  'vscode',
+  'trae',
+  'kiro',
+  'zed',
+  'cherry-studio',
+  'chatbox',
+  'lm-studio',
+  'tradingview',
+])
 
 export function RunningAppRadarCard({
   items,
@@ -24,7 +39,10 @@ export function RunningAppRadarCard({
   onGoAiApps?: () => void
   compact?: boolean
 }) {
+  const [showAll, setShowAll] = useState(false)
   const list = items ?? []
+  const visibleList = compact && !showAll && list.length > 6 ? list.slice(0, 6) : list
+  const hiddenCount = Math.max(0, list.length - visibleList.length)
   const bypassingCount = list.filter((i) => i.status === 'bypassing').length
   const routedCount = list.filter(
     (i) => i.status === 'routed' || i.status === 'partial_routed',
@@ -72,15 +90,19 @@ export function RunningAppRadarCard({
             )}
           </div>
         ) : (
-          list.map((item) => {
+          <>
+          {visibleList.map((item) => {
             const isBypass = item.status === 'bypassing'
             const isRouted = item.status === 'routed'
             const isSplit = item.status === 'partial_routed'
             const portsLabel = item.anchorPorts.length
               ? item.anchorPorts.map((p) => `:${masked ? '••••' : p}`).join(', ')
               : ''
-            const canLaunchAi = AI_LAUNCHABLE_IDS.has(item.appId) && Boolean(onLaunchAiClient)
+            const canLaunchAi =
+              Boolean(item.canLaunchFixedIp || AI_LAUNCHABLE_FALLBACK.has(item.appId)) &&
+              Boolean(onLaunchAiClient)
             const isBrowser = item.category === 'browser'
+            const domesticCount = item.domesticDirectCount ?? 0
 
             return (
               <div
@@ -113,6 +135,11 @@ export function RunningAppRadarCard({
                   <div style={{ minWidth: 0 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                       <strong style={{ fontSize: 12.5 }}>{item.displayName}</strong>
+                      {item.isCustom && (
+                        <span className="pill pill-info" style={{ fontSize: 10, padding: '1px 6px' }}>
+                          {bi('自定义', 'Custom')}
+                        </span>
+                      )}
                       <span className="muted mono" style={{ fontSize: 10.5 }}>
                         {item.processCount} {bi('进程', 'proc')}
                       </span>
@@ -120,13 +147,13 @@ export function RunningAppRadarCard({
                     <div className="muted" style={{ fontSize: 11.5 }}>
                       {isRouted
                         ? bi(
-                            `已走固定专线 ${portsLabel}（${item.viaAnchorCount} 条受控连接 · 0 旁路）`,
-                            `On fixed IP ${portsLabel} (${item.viaAnchorCount} controlled · 0 bypass)`,
+                            `已走固定专线 ${portsLabel}（${item.viaAnchorCount} 条受控连接${domesticCount > 0 ? ` · 国内直连 ${domesticCount}` : ''} · 0 旁路）`,
+                            `On fixed IP ${portsLabel} (${item.viaAnchorCount} controlled${domesticCount > 0 ? ` · ${domesticCount} CN direct` : ''} · 0 bypass)`,
                           )
                         : isSplit
                           ? bi(
-                              `按规则分流中：${item.viaAnchorCount} 条走专线 ${portsLabel}，${item.bypassCount} 条直连/其他`,
-                              `Split-routed: ${item.viaAnchorCount} via ${portsLabel}, ${item.bypassCount} direct/other`,
+                              `按规则分流中：${item.viaAnchorCount} 条走专线 ${portsLabel}，${item.bypassCount} 条直连/其他${domesticCount > 0 ? `，国内直连 ${domesticCount}` : ''}`,
+                              `Split-routed: ${item.viaAnchorCount} via ${portsLabel}, ${item.bypassCount} direct/other${domesticCount > 0 ? `, ${domesticCount} CN direct` : ''}`,
                             )
                           : isBypass
                             ? isBrowser
@@ -138,12 +165,22 @@ export function RunningAppRadarCard({
                                   `发现 ${item.bypassCount} 条外联未走专线（从桌面图标直接打开默认不走 AnchorIP）`,
                                   `${item.bypassCount} socket(s) bypassing AnchorIP (direct launch ignores proxy env)`,
                                 )
-                            : bi('已启动，暂无活跃外联连接', 'Running, idle (no active external sockets)')}
+                            : domesticCount > 0
+                              ? bi(
+                                  `仅国内直连 ${domesticCount} 条（0 旁路泄漏）`,
+                                  `${domesticCount} domestic direct socket(s) (0 bypass)`,
+                                )
+                              : bi('已启动，暂无活跃外联连接', 'Running, idle (no active external sockets)')}
                     </div>
                   </div>
                 </div>
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', flexShrink: 0 }}>
+                  {domesticCount > 0 && (
+                    <span className="pill" style={{ fontSize: 10.5 }}>
+                      {bi(`🏠 国内直连 ${domesticCount}`, `🏠 CN ${domesticCount}`)}
+                    </span>
+                  )}
                   <span
                     className={`pill ${
                       isRouted ? 'pill-ok' : isSplit ? 'pill-info' : isBypass ? 'pill-warn' : ''
@@ -190,7 +227,20 @@ export function RunningAppRadarCard({
                 </div>
               </div>
             )
-          })
+          })}
+          {compact && list.length > 6 && (
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              style={{ alignSelf: 'center', marginTop: 2 }}
+              onClick={() => setShowAll((v) => !v)}
+            >
+              {showAll
+                ? bi('收起列表', 'Show less')
+                : bi(`查看全部 ${list.length} 个运行中软件（+${hiddenCount}）`, `Show all ${list.length} running apps (+${hiddenCount})`)}
+            </button>
+          )}
+          </>
         )}
       </div>
     </section>

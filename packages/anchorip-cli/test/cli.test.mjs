@@ -17,6 +17,7 @@ import {
   parseAnchorYaml,
   parsePairingInput,
   verifyLineForRun,
+  verifySmartRouterForRun,
 } from '../lib/core.mjs'
 
 const CLI_BIN_PATH = fileURLToPath(new URL('../bin/anchor.mjs', import.meta.url))
@@ -146,7 +147,7 @@ test('Fail-Closed refuses run when target line is pausedByLock, missing snapshot
   assert.equal(ok.line.id, 'line_us_01')
   assert.equal(ok.envPatch.HTTP_PROXY, 'http://127.0.0.1:18101')
   assert.equal(ok.envPatch.ALL_PROXY, 'socks5h://127.0.0.1:18101')
-  assert.equal(ok.envPatch.NO_PROXY, '127.0.0.1,localhost')
+  assert.equal(ok.envPatch.NO_PROXY, '127.0.0.1,localhost,::1')
   assert.equal(ok.envPatch.NODE_USE_ENV_PROXY, '1')
 
   // verifyExit + strictMode rejects rotationDetected or failed probe
@@ -473,8 +474,8 @@ test('inspectLocalEnvConflicts and fetchDeepDoctor detect conflicting proxy vars
   assert.ok(issues.some((m) => m.includes('no_proxy=*')))
 
   const patch = buildProxyEnvPatch({ name: 'US', localPort: 18101 })
-  assert.equal(patch.NO_PROXY, '127.0.0.1,localhost')
-  assert.equal(patch.no_proxy, '127.0.0.1,localhost')
+  assert.equal(patch.NO_PROXY, '127.0.0.1,localhost,::1')
+  assert.equal(patch.no_proxy, '127.0.0.1,localhost,::1')
 
   const deep = await fetchDeepDoctor({
     port: 18199,
@@ -524,4 +525,41 @@ test('buildSpawnSpec prevents cmd.exe command injection and preserves non-zero e
   assert.equal(res.status, 7)
   assert.equal(res.stdout.trim(), 'hello&echo INJECTED')
   assert.equal(res.stdout.includes('\nINJECTED'), false)
+})
+
+test('verifySmartRouterForRun fails closed when :18100 is stopped and injects smart-router env when listening', async () => {
+  await assert.rejects(
+    () =>
+      verifySmartRouterForRun({
+        port: 18199,
+        token: 'ast_test',
+        fetchImpl: async () => ({
+          ok: true,
+          json: async () => ({
+            smartRouter: { listening: false, listenPort: 18100 },
+            lines: [],
+            snapshots: [],
+            pacRules: [],
+          }),
+        }),
+      }),
+    (err) => err.exitCode === 2 && /Fail-Closed/.test(err.message),
+  )
+
+  const ok = await verifySmartRouterForRun({
+    port: 18199,
+    token: 'ast_test',
+    fetchImpl: async () => ({
+      ok: true,
+      json: async () => ({
+        smartRouter: { listening: true, listenPort: 18100 },
+        lines: [{ id: 'us1', name: 'US 1', localPort: 18101, enabled: true, standby: false }],
+        snapshots: [{ lineId: 'us1', listening: true, gateState: 'active' }],
+        pacRules: [{ domain: 'openai.com', lineId: 'us1', enabled: true }],
+      }),
+    }),
+  })
+  assert.equal(ok.envPatch.HTTP_PROXY, 'http://127.0.0.1:18100')
+  assert.equal(ok.envPatch.NO_PROXY, '127.0.0.1,localhost,::1')
+  assert.equal(ok.envPatch.NODE_USE_ENV_PROXY, '1')
 })

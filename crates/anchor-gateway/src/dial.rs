@@ -230,9 +230,76 @@ pub async fn dial_upstream_or_direct(
                 }
             }
         }
-        return Err(last_err.unwrap_or_else(|| anyhow!("默认分流上游代理连接失败")));
+        // Unmatched Smart Router fallback traffic gracefully degrades to direct broadband when
+        // the optional local upstream proxy is offline (note: `dial_for_line` stays strictly Fail-Closed).
+        let _ = last_err;
     }
 
+    dial_direct_only_inner(reserved_local_ports, clean_host, target_host, target_port, allow_private_lan, "direct").await
+}
+
+/// Strictly dials a target directly over local broadband without traversing any upstream proxy.
+/// Used exclusively by Smart Router `DirectDomestic` traffic (`.cn` / Tencent / Alibaba / Feishu etc.)
+/// so domestic services always see the user's real local broadband IP even when an upstream proxy is global.
+pub async fn dial_direct_only(
+    reserved_local_ports: &[u16],
+    target_host: &str,
+    target_port: u16,
+    allow_private_lan: bool,
+) -> Result<DialOutcome> {
+    let clean_host = target_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+
+    if is_non_canonical_numeric_ipv4(clean_host) {
+        bail!(
+            "安全拦截：拒绝非规范数字/八进制/十六进制 IPv4 目标 ({target_host}:{target_port}) 以防止回环与内网绕过"
+        );
+    }
+    let norm_host = crate::domain_guard::normalize_target_host(clean_host);
+    if crate::domain_guard::is_loopback_host(&norm_host) {
+        bail!(
+            "安全拦截：国内直连目标 ({target_host}:{target_port}) 指向本机回环地址，已拒绝穿透"
+        );
+    }
+    if clean_host.parse::<IpAddr>().is_err() && is_known_dns_rebinding_domain(clean_host) {
+        bail!(
+            "安全拦截：拒绝已知回环解析域 ({target_host}:{target_port}) 以防 SSRF 绕过"
+        );
+    }
+    if let Ok(ip) = clean_host.parse::<IpAddr>() {
+        if is_loopback_or_unspecified_ip(ip) {
+            bail!(
+                "安全拦截：国内直连目标 ({target_host}:{target_port}) 指向本机回环地址，已拒绝穿透"
+            );
+        }
+        if !allow_private_lan && is_non_public_ip(ip) {
+            bail!(
+                "安全拦截：外部局域网 / SNI 嗅探请求禁止穿透内网或保留地址 ({ip})"
+            );
+        }
+    }
+
+    dial_direct_only_inner(
+        reserved_local_ports,
+        clean_host,
+        target_host,
+        target_port,
+        allow_private_lan,
+        "direct-domestic",
+    )
+    .await
+}
+
+async fn dial_direct_only_inner(
+    reserved_local_ports: &[u16],
+    clean_host: &str,
+    target_host: &str,
+    target_port: u16,
+    allow_private_lan: bool,
+    via_label: &str,
+) -> Result<DialOutcome> {
     let resolved: Vec<SocketAddr> = timeout(
         HOP_CONNECT_TIMEOUT,
         lookup_host((clean_host, target_port)),
@@ -271,7 +338,7 @@ pub async fn dial_upstream_or_direct(
                 let _ = stream.set_nodelay(true);
                 return Ok(DialOutcome {
                     stream,
-                    via_upstream: Some("direct".to_owned()),
+                    via_upstream: Some(via_label.to_owned()),
                 });
             }
             Ok(Err(e)) => last_conn_err = Some(anyhow!(e)),

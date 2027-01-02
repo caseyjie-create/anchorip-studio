@@ -16,10 +16,10 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
-test('extractSitePresetsFromTs parses all 39 built-in official site presets', () => {
+test('extractSitePresetsFromTs parses all built-in official site presets (90+)', () => {
   const src = fs.readFileSync(path.resolve(__dirname, '../src/data/routing-presets.ts'), 'utf8')
   const presets = extractSitePresetsFromTs(src)
-  assert.equal(presets.length, 39)
+  assert.ok(presets.length >= 90, `expected >= 90 official site presets, got ${presets.length}`)
   const claude = presets.find((p) => p.id === 'site-claude')
   assert.ok(claude)
   assert.ok(claude.domains.includes('claude.ai'))
@@ -87,36 +87,38 @@ test('buildAuditMarkdownReport merges static findings, high-vote community sugge
   assert.ok(!md.includes('google-analytics.com'))
 })
 
-test('browser extension DOMAIN_BUNDLES matches all 39 official site presets in routing-presets.ts', () => {
+test('browser extension preset-bundles.js and local_api.rs match all official site presets in routing-presets.ts', () => {
   const tsSrc = fs.readFileSync(path.resolve(__dirname, '../src/data/routing-presets.ts'), 'utf8')
-  const popupSrc = fs.readFileSync(
-    path.resolve(__dirname, '../packages/browser-extension/popup.js'),
+  const bundlesSrc = fs.readFileSync(
+    path.resolve(__dirname, '../packages/browser-extension/preset-bundles.js'),
+    'utf8',
+  )
+  const localApiSrc = fs.readFileSync(
+    path.resolve(__dirname, '../src-tauri/src/local_api.rs'),
     'utf8',
   )
   const tsPresets = extractSitePresetsFromTs(tsSrc)
-  assert.equal(tsPresets.length, 39)
+  assert.ok(tsPresets.length >= 90, `expected >= 90 official site presets, got ${tsPresets.length}`)
 
-  const bundleBlockMatch = popupSrc.match(/const DOMAIN_BUNDLES = \[([\s\S]*?)\n\]/)
-  assert.ok(bundleBlockMatch, 'DOMAIN_BUNDLES block must exist in popup.js')
-  const popupPresets = []
-  const itemRe = /presetId:\s*'([^']+)'[\s\S]*?domains:\s*\[([\s\S]*?)\]/g
-  let m
-  while ((m = itemRe.exec(bundleBlockMatch[1])) !== null) {
-    const domains = []
-    const strRe = /'([^']+)'/g
-    let dm
-    while ((dm = strRe.exec(m[2])) !== null) {
-      domains.push(dm[1].trim().toLowerCase())
-    }
-    popupPresets.push({ id: m[1], domains })
-  }
-
-  assert.equal(popupPresets.length, 39)
-  const popupMap = new Map(popupPresets.map((p) => [p.id, p.domains]))
+  const bundleCtx = vm.createContext({})
+  vm.runInContext(bundlesSrc, bundleCtx)
+  const extBundles = bundleCtx.ANCHOR_DOMAIN_BUNDLES
+  assert.ok(Array.isArray(extBundles), 'globalThis.ANCHOR_DOMAIN_BUNDLES must be an array')
+  assert.equal(extBundles.length, tsPresets.length)
+  const extMap = new Map(extBundles.map((p) => [p.presetId, Array.from(p.domains)]))
   for (const tsPreset of tsPresets) {
-    assert.ok(popupMap.has(tsPreset.id), `missing ${tsPreset.id} in popup.js DOMAIN_BUNDLES`)
-    assert.deepEqual(popupMap.get(tsPreset.id), tsPreset.domains, `domain mismatch for ${tsPreset.id}`)
+    assert.ok(extMap.has(tsPreset.id), `missing ${tsPreset.id} in preset-bundles.js`)
+    assert.deepEqual(extMap.get(tsPreset.id), tsPreset.domains, `domain mismatch for ${tsPreset.id}`)
   }
+
+  const rsMatch = localApiSrc.match(/const OFFICIAL_SITE_PRESET_IDS: &\[&str\] = &\[([\s\S]*?)\];/)
+  assert.ok(rsMatch, 'OFFICIAL_SITE_PRESET_IDS must exist in local_api.rs')
+  const rsIds = Array.from(rsMatch[1].matchAll(/"(site-[a-z0-9-]+)"/g), (m) => m[1])
+  assert.deepEqual(
+    rsIds,
+    tsPresets.map((p) => p.id),
+    'OFFICIAL_SITE_PRESET_IDS must stay in exact 3-way parity with routing-presets.ts',
+  )
 })
 
 test('browser extension popup helpers and background deep sniffer handle ccSLDs, multi-tenant hosts, 25 concurrent events, and permission revocation', async () => {

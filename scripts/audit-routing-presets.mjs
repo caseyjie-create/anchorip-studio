@@ -304,12 +304,20 @@ async function main() {
 
   const staticFindings = new Map()
   if (!offline) {
-    for (const preset of presets) {
-      const primary = preset.domains.find((d) => !d.includes('/'))
-      if (!primary) continue
-      const hosts = await fetchStaticPresetHosts(primary)
-      staticFindings.set(preset.id, hosts)
-    }
+    const queue = presets
+      .map((preset) => ({ preset, primary: preset.domains.find((d) => !d.includes('/')) }))
+      .filter((item) => Boolean(item.primary))
+    const concurrency = Math.min(6, queue.length)
+    let cursor = 0
+    await Promise.all(
+      Array.from({ length: concurrency }, async () => {
+        while (cursor < queue.length) {
+          const item = queue[cursor++]
+          const hosts = await fetchStaticPresetHosts(item.primary)
+          staticFindings.set(item.preset.id, hosts)
+        }
+      }),
+    )
   }
 
   let communitySuggestions = []

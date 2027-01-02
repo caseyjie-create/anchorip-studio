@@ -135,6 +135,8 @@ export interface SmartRouterSettings {
   lanShare: boolean
   lanUsername?: string | null
   lanPassword?: string | null
+  bypassDomesticDirect?: boolean
+  directDomains?: string[]
 }
 
 export interface SmartRouterSnapshot {
@@ -148,6 +150,7 @@ export interface SmartRouterSnapshot {
   totalConnections: number
   routedToLineCount: number
   routedToFallbackCount: number
+  routedToDirectCount?: number
   blockedCount: number
   wslSubnets: string[]
   lastError?: string | null
@@ -578,6 +581,8 @@ export interface StudioConfig {
   ruleSuggestionsEnabled?: boolean
   syncDir?: SyncDirSettings
   smartRouter?: SmartRouterSettings
+  aiClientPaths?: Record<string, string>
+  customAiClients?: CustomAiClientConfig[]
   mcpControl?: McpControlSettings
   scenes?: SceneRoutine[]
   remotePanel?: RemotePanelSettings
@@ -820,14 +825,60 @@ export interface TrafficLedgerSnapshot {
   updatedAt: string
 }
 
+export type AiClientCategory = 'ide' | 'desktopApp' | 'financeApp' | 'cliAgent'
+export type AiLaunchStrategy =
+  | 'electronChromium'
+  | 'nativeEnvOnly'
+  | 'tauriWebview'
+  | 'jvmIde'
+  | 'terminalCli'
+
+export type IdeProxyConfigKind =
+  | { kind: 'none' }
+  | { kind: 'vscodeSettingsJson'; folder: string }
+  | { kind: 'zedSettingsJson' }
+  | { kind: 'customJsonKey'; settingsPath: string; jsonKey: string }
+
+export interface CustomAiClientConfig {
+  id: string
+  name: string
+  category: AiClientCategory
+  executablePath: string
+  processNames: string[]
+  launchStrategy: AiLaunchStrategy
+  workingDir?: string | null
+  extraArgs: string[]
+  associatedDomains: string[]
+  singleInstanceCheck: boolean
+  ideProxyKind: IdeProxyConfigKind
+  enabled: boolean
+}
+
+export interface InspectedExecutableInfo {
+  inputPath: string
+  resolvedExecutable: string
+  displayName: string
+  processNames: string[]
+  detectedStrategy: AiLaunchStrategy
+  exists: boolean
+}
+
+export interface RunningProcessCandidate {
+  pid: number
+  processName: string
+}
+
 export interface RunningAppRadarItem {
   appId: string
   displayName: string
-  category: 'ai_client' | 'browser' | 'desktop_app' | string
+  category: 'ai_client' | 'ide' | 'cli_agent' | 'finance' | 'browser' | 'desktop_app' | string
   rootPid: number
   processCount: number
   viaAnchorCount: number
   bypassCount: number
+  domesticDirectCount?: number
+  isCustom?: boolean
+  canLaunchFixedIp?: boolean
   anchorPorts: number[]
   status: 'routed' | 'partial_routed' | 'bypassing' | 'running_idle' | string
 }
@@ -840,6 +891,16 @@ export interface InstalledAiApp {
   supportsIdeSettings: boolean
   ideProxyConfigured: boolean
   ideProxyValue?: string | null
+  category?: AiClientCategory
+  launchStrategy?: AiLaunchStrategy
+  detected?: boolean
+  isCustom?: boolean
+  isPathOverridden?: boolean
+  processNames?: string[]
+  associatedDomains?: string[]
+  extraArgs?: string[]
+  workingDir?: string | null
+  sandboxHint?: string | null
 }
 
 export interface ExtensionStatusSummary {

@@ -9,19 +9,25 @@ pub mod sni;
 pub mod types;
 
 pub use dial::{
-    HopTimingSegment, TimedDialOutcome, dial_for_line_timed, dial_hops_timed, ensure_no_self_loop,
+    HopTimingSegment, TimedDialOutcome, dial_direct_only, dial_for_line_timed, dial_hops_timed,
+    ensure_no_self_loop,
 };
 pub use domain_guard::{
-    DEFAULT_GATEWAY_HEAVY_UPDATE_DOMAINS, DomainGuardDecision, DomainGuardMode,
-    DomainGuardPolicies, LineDomainGuard,
+    DEFAULT_DOMESTIC_DIRECT_DOMAINS, DEFAULT_GATEWAY_HEAVY_UPDATE_DOMAINS, DomainGuardDecision,
+    DomainGuardMode, DomainGuardPolicies, LineDomainGuard, is_likely_domestic_cn_ipv4,
+    match_domestic_direct_domain,
 };
 pub use lease_proxy::LeaseProxySnapshot;
 pub use manager::GatewayManager;
-pub use process::{audit_processes_for_bypasses, is_pid_alive, scan_known_running_apps};
+pub use process::{
+    DynamicAppRadarSpec, audit_processes_for_bypasses, is_pid_alive, list_running_processes_basic,
+    scan_known_running_apps, scan_running_apps_extended,
+};
 pub use smart_router::{
-    DEFAULT_SMART_ROUTER_PORT, SMART_FALLBACK_LINE_ID, SMART_FALLBACK_LINE_NAME,
-    SmartFallbackMode, SmartRouteDecision, SmartRouteRule, SmartRouterPolicy,
-    SmartRouterSnapshot, detect_wsl_docker_subnets, evaluate_smart_route,
+    DEFAULT_SMART_ROUTER_PORT, SMART_DIRECT_DOMESTIC_LINE_ID, SMART_DIRECT_DOMESTIC_LINE_NAME,
+    SMART_FALLBACK_LINE_ID, SMART_FALLBACK_LINE_NAME, SmartFallbackMode, SmartRouteDecision,
+    SmartRouteRule, SmartRouterPolicy, SmartRouterSnapshot, detect_wsl_docker_subnets,
+    evaluate_smart_route,
 };
 pub use types::{
     AuditTarget, BypassSocketLeak, ChainMode, ConnectionRecord, LineGateState,

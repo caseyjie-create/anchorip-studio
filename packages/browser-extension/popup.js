@@ -1,282 +1,6 @@
 const $ = (id) => document.getElementById(id)
 
-const DOMAIN_BUNDLES = [
-  // AI & LLMs (9)
-  {
-    presetId: 'site-chatgpt',
-    name: 'ChatGPT / OpenAI 全套',
-    domains: [
-      'chatgpt.com',
-      'openai.com',
-      'oaistatic.com',
-      'oaiusercontent.com',
-      'oaistatsig.com',
-      'sora.com',
-      'chat.com',
-    ],
-  },
-  {
-    presetId: 'site-claude',
-    name: 'Claude 全套 (含 IP 段)',
-    domains: [
-      'claude.ai',
-      'claude.com',
-      'anthropic.com',
-      'claudeusercontent.com',
-      '160.79.104.0/23',
-      '153.61.224.0/22',
-    ],
-  },
-  {
-    presetId: 'site-gemini',
-    name: 'Gemini / AI Studio 全套',
-    domains: [
-      'gemini.google.com',
-      'aistudio.google.com',
-      'generativelanguage.googleapis.com',
-      'alkalimakersuite-pa.clients6.googleapis.com',
-      'notebooklm.google.com',
-      'deepmind.google',
-      'labs.google',
-    ],
-  },
-  {
-    presetId: 'site-antigravity',
-    name: 'Google Antigravity (反重力) 全套',
-    domains: [
-      'antigravity.google',
-      'antigravity-unleash.goog',
-      'cloudcode-pa.googleapis.com',
-      'daily-cloudcode-pa.sandbox.googleapis.com',
-      'generativelanguage.googleapis.com',
-      'alkalimakersuite-pa.clients6.googleapis.com',
-      'aistudio.google.com',
-      'deepmind.google',
-    ],
-  },
-  {
-    presetId: 'site-cursor',
-    name: 'Cursor 全套',
-    domains: ['cursor.sh', 'cursor.com', 'cursor-cdn.com', 'cursorapi.com'],
-  },
-  {
-    presetId: 'site-github',
-    name: 'GitHub & Copilot 全套',
-    domains: [
-      'github.com',
-      'githubcopilot.com',
-      'githubusercontent.com',
-      'githubassets.com',
-      'github.dev',
-    ],
-  },
-  {
-    presetId: 'site-perplexity',
-    name: 'Perplexity AI 全套',
-    domains: ['perplexity.ai', 'pplx.ai'],
-  },
-  {
-    presetId: 'site-grok',
-    name: 'Grok (xAI) 全套',
-    domains: ['grok.com', 'x.ai'],
-  },
-  {
-    presetId: 'site-midjourney',
-    name: 'Midjourney 全套',
-    domains: ['midjourney.com', 'mjcdn.net'],
-  },
-  {
-    presetId: 'site-huggingface',
-    name: 'Hugging Face 全套',
-    domains: ['huggingface.co', 'hf.co', 'hf.space'],
-  },
-
-  // E-Commerce (9)
-  {
-    presetId: 'site-amazon',
-    name: 'Amazon 卖家全套',
-    domains: [
-      'amazon.com',
-      'amazon.co.uk',
-      'amazon.de',
-      'amazon.co.jp',
-      'amazon.ca',
-      'media-amazon.com',
-    ],
-  },
-  {
-    presetId: 'site-tiktok',
-    name: 'TikTok Shop 全套',
-    domains: [
-      'tiktok.com',
-      'tiktokv.com',
-      'tiktokv.us',
-      'tiktokcdn.com',
-      'tiktokcdn-us.com',
-      'ttwstatic.com',
-      'byteoversea.com',
-    ],
-  },
-  {
-    presetId: 'site-shopify',
-    name: 'Shopify 全套',
-    domains: ['shopify.com', 'myshopify.com', 'shopifycdn.com', 'shop.app'],
-  },
-  {
-    presetId: 'site-shopee',
-    name: 'Shopee 虾皮卖家全套',
-    domains: [
-      'shopee.com',
-      'shopee.sg',
-      'shopee.com.my',
-      'shopee.co.th',
-      'shopee.vn',
-      'shopee.ph',
-      'shopee.tw',
-      'shopee.com.br',
-      'shopeemobile.com',
-    ],
-  },
-  {
-    presetId: 'site-etsy',
-    name: 'Etsy 店铺全套',
-    domains: ['etsy.com', 'etsystatic.com'],
-  },
-  {
-    presetId: 'site-ebay',
-    name: 'eBay 卖家全套',
-    domains: ['ebay.com', 'ebaystatic.com', 'ebayimg.com'],
-  },
-  {
-    presetId: 'site-temu',
-    name: 'Temu 卖家全套',
-    domains: ['temu.com', 'seller.kuajingmaihuo.com', 'kwcdn.com'],
-  },
-  {
-    presetId: 'site-walmart',
-    name: 'Walmart 卖家全套',
-    domains: ['walmart.com', 'walmartimages.com'],
-  },
-  {
-    presetId: 'site-aliexpress',
-    name: 'AliExpress / SHEIN 全套',
-    domains: ['aliexpress.com', 'shein.com'],
-  },
-
-  // Social & Media (8)
-  {
-    presetId: 'site-x',
-    name: 'X / Twitter 全套',
-    domains: ['x.com', 'twitter.com', 'twimg.com', 't.co'],
-  },
-  {
-    presetId: 'site-youtube',
-    name: 'YouTube & Studio 全套',
-    domains: ['youtube.com', 'youtu.be', 'ytimg.com', 'googlevideo.com', 'ggpht.com'],
-  },
-  {
-    presetId: 'site-instagram',
-    name: 'Instagram 全套',
-    domains: ['instagram.com', 'cdninstagram.com', 'ig.me'],
-  },
-  {
-    presetId: 'site-facebook',
-    name: 'Facebook & Meta 广告全套',
-    domains: ['facebook.com', 'fb.com', 'fbcdn.net', 'meta.com'],
-  },
-  {
-    presetId: 'site-reddit',
-    name: 'Reddit 全套',
-    domains: ['reddit.com', 'redd.it', 'redditstatic.com', 'redditmedia.com'],
-  },
-  {
-    presetId: 'site-linkedin',
-    name: 'LinkedIn 领英全套',
-    domains: ['linkedin.com', 'licdn.com'],
-  },
-  {
-    presetId: 'site-discord',
-    name: 'Discord 全套',
-    domains: ['discord.com', 'discordapp.com', 'discord.gg', 'discordapp.net', 'discord.media'],
-  },
-  {
-    presetId: 'site-telegram',
-    name: 'Telegram Web 全套',
-    domains: ['telegram.org', 't.me', 'tdesktop.com', 'telesco.pe'],
-  },
-
-  // Finance & Pay (6)
-  {
-    presetId: 'site-stripe',
-    name: 'Stripe 全套',
-    domains: ['stripe.com', 'stripecdn.com', 'stripe.network'],
-  },
-  {
-    presetId: 'site-paypal',
-    name: 'PayPal 全套',
-    domains: ['paypal.com', 'paypalobjects.com', 'paypal.me'],
-  },
-  {
-    presetId: 'site-wise',
-    name: 'Wise 跨境汇款全套',
-    domains: ['wise.com', 'transferwise.com'],
-  },
-  {
-    presetId: 'site-payoneer',
-    name: 'Payoneer 派安盈',
-    domains: ['payoneer.com'],
-  },
-  {
-    presetId: 'site-airwallex',
-    name: 'Airwallex 空中云汇',
-    domains: ['airwallex.com'],
-  },
-  {
-    presetId: 'site-mercury',
-    name: 'Mercury 海外网银',
-    domains: ['mercury.com'],
-  },
-
-  // Dev & Cloud (6)
-  {
-    presetId: 'site-cloudflare',
-    name: 'Cloudflare 控制台全套',
-    domains: ['cloudflare.com', 'workers.dev', 'pages.dev'],
-  },
-  {
-    presetId: 'site-vercel',
-    name: 'Vercel 全套',
-    domains: ['vercel.com', 'vercel.app', 'vercel.sh'],
-  },
-  {
-    presetId: 'site-google-workspace',
-    name: 'Gmail / Google 文档全套',
-    domains: [
-      'mail.google.com',
-      'drive.google.com',
-      'docs.google.com',
-      'accounts.google.com',
-      'calendar.google.com',
-      'meet.google.com',
-      'workspace.google.com',
-    ],
-  },
-  {
-    presetId: 'site-notion',
-    name: 'Notion 全套',
-    domains: ['notion.so', 'notion.site', 'notion.com', 'notion-static.com'],
-  },
-  {
-    presetId: 'site-figma',
-    name: 'Figma 全套',
-    domains: ['figma.com', 'figma.site'],
-  },
-  {
-    presetId: 'site-npm-pypi',
-    name: 'npm / PyPI 包源全套',
-    domains: ['npmjs.org', 'npmjs.com', 'pypi.org', 'files.pythonhosted.org'],
-  },
-]
+const BUILTIN_DOMAIN_BUNDLES = Array.isArray(globalThis.ANCHOR_DOMAIN_BUNDLES) ? globalThis.ANCHOR_DOMAIN_BUNDLES : []
 
 const DEFAULT_HEAVY_BYPASS = [
   'gvt1.com',
@@ -310,6 +34,13 @@ const MULTI_TENANT_SHARED_SUFFIXES = new Set([
   'myshopify.com',
   'notion.site',
   'figma.site',
+  'supabase.co',
+  'netlify.app',
+  'lovable.app',
+  'replit.app',
+  'up.railway.app',
+  'onrender.com',
+  'fly.dev',
 ])
 
 function isMultiPartCcSld(lastTwo) {
@@ -415,9 +146,29 @@ function domainMatches(host, ruleDomain) {
   return h === r || h.endsWith(`.${r}`)
 }
 
-function findBundleForDomain(host) {
+function getEffectiveDomainBundles(status) {
+  const customRaw = Array.isArray(status?.customSiteBundles) ? status.customSiteBundles : []
+  const custom = customRaw
+    .filter((b) => b && b.presetId && Array.isArray(b.domains) && b.domains.length > 0)
+    .map((b) => ({
+      presetId: String(b.presetId),
+      name: String(b.nameZh || b.name || b.presetId),
+      nameEn: String(b.nameEn || b.nameZh || b.name || b.presetId),
+      domains: b.domains.map((d) => String(d).trim().toLowerCase()).filter(Boolean),
+      isCustom: true,
+    }))
+    .filter((b) => b.domains.length > 0)
+  return [...custom, ...BUILTIN_DOMAIN_BUNDLES]
+}
+
+function bundleDisplayName(bundle) {
+  if (!bundle) return ''
+  return IS_EN && bundle.nameEn ? bundle.nameEn : bundle.name
+}
+
+function findBundleForDomain(host, status) {
   if (!host) return null
-  return DOMAIN_BUNDLES.find((b) => b.domains.some((d) => domainMatches(host, d))) || null
+  return getEffectiveDomainBundles(status).find((b) => b.domains.some((d) => domainMatches(host, d))) || null
 }
 
 function showMsg(text, isErr = false) {
@@ -763,12 +514,13 @@ async function refreshAll() {
       subBtn.classList.add('hidden')
     }
 
-    currentBundle = findBundleForDomain(currentDomain)
+    currentBundle = findBundleForDomain(currentDomain, status)
     const bundleBtn = $('bundle-btn')
     if (currentBundle && currentBundle.domains.length > 1) {
+      const label = bundleDisplayName(currentBundle)
       bundleBtn.textContent = IS_EN
-        ? `Bind bundle "${currentBundle.name}" (${currentBundle.domains.length} domains)`
-        : `一键绑定「${currentBundle.name}」(${currentBundle.domains.length} 个关联域名)`
+        ? `Bind bundle "${label}" (${currentBundle.domains.length} domains)`
+        : `一键绑定「${label}」(${currentBundle.domains.length} 个关联域名)`
       bundleBtn.classList.remove('hidden')
     } else {
       bundleBtn.classList.add('hidden')
@@ -1133,7 +885,7 @@ async function refreshSubdomainSniffer() {
     ? `Found ${hosts.length} companion host(s): ${boundHosts.length} fixed IP · ${unboundHosts.length} unbound${bypassSuffix}.`
     : `共发现 ${hosts.length} 个伴生域：${boundHosts.length} 个已走固定 IP · ${unboundHosts.length} 个未绑定${bypassSuffix}。`
   const canSuggest = Boolean(
-    currentBundle?.presetId && latestStatus?.ruleSuggestionsEnabled !== false,
+    currentBundle?.presetId && !currentBundle.isCustom && latestStatus?.ruleSuggestionsEnabled !== false,
   )
 
   unboundList.innerHTML = ''
@@ -1167,8 +919,8 @@ async function refreshSubdomainSniffer() {
         sugBtn.className = 'mini-btn'
         sugBtn.textContent = IS_EN ? 'Suggest' : '贡献规则'
         sugBtn.title = IS_EN
-          ? `Submit a public rule suggestion for "${currentBundle.name}" (previewed before sending)`
-          : `显式提交到「${currentBundle.name}」公共规则建议（提交前会先预览确认）`
+          ? `Submit a public rule suggestion for "${bundleDisplayName(currentBundle)}" (previewed before sending)`
+          : `显式提交到「${bundleDisplayName(currentBundle)}」公共规则建议（提交前会先预览确认）`
         sugBtn.addEventListener('click', () => {
           openSuggestionConfirm(currentBundle.presetId, h)
         })
@@ -1336,14 +1088,14 @@ $('bundle-btn').addEventListener('click', async () => {
       body: JSON.stringify({
         domains: currentBundle.domains,
         lineId,
-        note: currentBundle.name,
+        note: bundleDisplayName(currentBundle),
       }),
     })
     await syncAndApplyLocalPac(true)
     showMsg(
       IS_EN
-        ? `Bound ${res.appliedCount} companion rules for "${currentBundle.name}".`
-        : `已一键绑定「${currentBundle.name}」共 ${res.appliedCount} 个关联域名，登录与 API 出口一致`,
+        ? `Bound ${res.appliedCount} companion rules for "${bundleDisplayName(currentBundle)}".`
+        : `已一键绑定「${bundleDisplayName(currentBundle)}」共 ${res.appliedCount} 个关联域名，登录与 API 出口一致`,
     )
     await refreshAll()
   } catch (err) {

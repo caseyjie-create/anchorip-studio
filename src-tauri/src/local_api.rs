@@ -59,11 +59,98 @@ const OFFICIAL_SITE_PRESET_IDS: &[&str] = &[
     "site-notion",
     "site-figma",
     "site-npm-pypi",
+    "site-windsurf",
+    "site-trae",
+    "site-devin",
+    "site-openrouter",
+    "site-groq",
+    "site-together-ai",
+    "site-replicate",
+    "site-mistral",
+    "site-cohere",
+    "site-poe",
+    "site-bolt-new",
+    "site-v0",
+    "site-lovable",
+    "site-replit",
+    "site-elevenlabs",
+    "site-runway",
+    "site-suno-udio",
+    "site-brex",
+    "site-ramp",
+    "site-revolut",
+    "site-lemonsqueezy",
+    "site-paddle",
+    "site-gumroad",
+    "site-ibkr",
+    "site-schwab",
+    "site-tradingview",
+    "site-coinbase",
+    "site-kraken",
+    "site-binance",
+    "site-okx",
+    "site-bybit",
+    "site-hyperliquid",
+    "site-polymarket",
+    "site-mercadolibre",
+    "site-lazada",
+    "site-rakuten",
+    "site-coupang",
+    "site-allegro",
+    "site-wayfair",
+    "site-threads",
+    "site-pinterest",
+    "site-snapchat",
+    "site-whatsapp",
+    "site-twitch",
+    "site-substack",
+    "site-google-ads",
+    "site-apple-dev",
+    "site-google-play-console",
+    "site-aws",
+    "site-gcp",
+    "site-azure",
+    "site-supabase",
+    "site-netlify",
+    "site-railway-render",
+    "site-digitalocean",
+    "site-docker-hub",
+    "site-linear",
+    "site-slack",
 ];
 
 fn rule_suggestion_dedup_cache() -> &'static Mutex<HashMap<String, Instant>> {
     static CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn read_custom_site_bundles() -> Vec<serde_json::Value> {
+    let Ok(dir) = storage::data_dir() else {
+        return Vec::new();
+    };
+    let path = dir.join("routing_presets.local.json");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<crate::providers::RemoteRoutingPresets>(&raw) else {
+        return Vec::new();
+    };
+    let cleaned = crate::providers::sanitize_routing_presets(parsed);
+    cleaned
+        .site_presets
+        .into_iter()
+        .filter(|p| !p.hidden && !p.domains.is_empty())
+        .map(|p| {
+            let name_zh = p.name_zh.unwrap_or_else(|| p.id.clone());
+            let name_en = p.name_en.unwrap_or_else(|| name_zh.clone());
+            serde_json::json!({
+                "presetId": p.id,
+                "nameZh": name_zh,
+                "nameEn": name_en,
+                "domains": p.domains,
+            })
+        })
+        .collect()
 }
 
 pub fn is_official_site_preset_id(preset_id: &str) -> bool {
@@ -789,6 +876,7 @@ async fn handle_http_request(
             let pac_hash = pac_script_hash(&pac_script);
             let safe_upstream =
                 redact_upstream_health_for_status(state.upstream_health.read().clone());
+            let custom_site_bundles = read_custom_site_bundles();
             let payload = serde_json::json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "upstreamHealth": safe_upstream,
@@ -801,8 +889,11 @@ async fn handle_http_request(
                 "tempRoutes": active_temp,
                 "bypassHeavyDomains": cfg.bypass_heavy_domains,
                 "bypassDomains": cfg.bypass_domains,
+                "bypassDomesticDirect": cfg.smart_router.bypass_domestic_direct,
+                "directDomains": cfg.smart_router.direct_domains,
                 "domainGuardEnabled": cfg.domain_guard_enabled,
                 "ruleSuggestionsEnabled": cfg.rule_suggestions_enabled,
+                "customSiteBundles": custom_site_bundles,
                 "pacScript": pac_script,
                 "pacHash": pac_hash,
             });
@@ -1466,7 +1557,7 @@ async fn handle_http_request(
                 write_json(
                     socket,
                     400,
-                    &serde_json::json!({ "error": "仅支持向官方 38 组预置套件提交公共规则建议" }),
+                    &serde_json::json!({ "error": "仅支持向官方预置套件提交公共规则建议" }),
                     &cors_origin,
                 )
                 .await?;

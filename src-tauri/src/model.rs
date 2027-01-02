@@ -52,6 +52,10 @@ pub struct SmartRouterSettings {
     pub lan_username: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan_password: Option<String>,
+    #[serde(default = "default_true")]
+    pub bypass_domestic_direct: bool,
+    #[serde(default)]
+    pub direct_domains: Vec<String>,
 }
 
 impl Default for SmartRouterSettings {
@@ -64,6 +68,8 @@ impl Default for SmartRouterSettings {
             lan_share: false,
             lan_username: None,
             lan_password: None,
+            bypass_domestic_direct: true,
+            direct_domains: Vec::new(),
         }
     }
 }
@@ -541,6 +547,12 @@ pub struct StudioConfig {
     pub pac_rules: Vec<PacRule>,
     #[serde(default)]
     pub app_routes: Vec<AppRouteBinding>,
+    /// Machine-local path overrides for built-in AI client presets (excluded from cross-machine sync_dir).
+    #[serde(default)]
+    pub ai_client_paths: std::collections::BTreeMap<String, String>,
+    /// Machine-local user-added custom AI desktop apps & CLI coding agents (excluded from cross-machine sync_dir).
+    #[serde(default)]
+    pub custom_ai_clients: Vec<CustomAiClientConfig>,
     #[serde(default = "default_local_api_port")]
     pub local_api_port: u16,
     // A missing field must follow the same persisted migration as an empty token.
@@ -581,6 +593,8 @@ impl Default for StudioConfig {
             workspaces: Vec::new(),
             pac_rules: Vec::new(),
             app_routes: Vec::new(),
+            ai_client_paths: std::collections::BTreeMap::new(),
+            custom_ai_clients: Vec::new(),
             local_api_port: default_local_api_port(),
             api_token: default_api_token(),
         }
@@ -718,6 +732,81 @@ pub struct InstalledBrowser {
     pub executable: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AiClientCategory {
+    #[default]
+    Ide,
+    DesktopApp,
+    FinanceApp,
+    CliAgent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AiLaunchStrategy {
+    ElectronChromium,
+    #[default]
+    NativeEnvOnly,
+    TauriWebview,
+    JvmIde,
+    TerminalCli,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum IdeProxyConfigKind {
+    #[default]
+    None,
+    VscodeSettingsJson { folder: String },
+    ZedSettingsJson,
+    CustomJsonKey { settings_path: String, json_key: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomAiClientConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub category: AiClientCategory,
+    pub executable_path: String,
+    #[serde(default)]
+    pub process_names: Vec<String>,
+    #[serde(default)]
+    pub launch_strategy: AiLaunchStrategy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+    #[serde(default)]
+    pub associated_domains: Vec<String>,
+    #[serde(default = "default_true")]
+    pub single_instance_check: bool,
+    #[serde(default)]
+    pub ide_proxy_kind: IdeProxyConfigKind,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectedExecutableInfo {
+    pub input_path: String,
+    pub resolved_executable: String,
+    pub display_name: String,
+    pub process_names: Vec<String>,
+    pub detected_strategy: AiLaunchStrategy,
+    pub exists: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningProcessCandidate {
+    pub pid: u32,
+    pub process_name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstalledAiApp {
@@ -729,6 +818,26 @@ pub struct InstalledAiApp {
     pub ide_proxy_configured: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ide_proxy_value: Option<String>,
+    #[serde(default)]
+    pub category: AiClientCategory,
+    #[serde(default)]
+    pub launch_strategy: AiLaunchStrategy,
+    #[serde(default = "default_true")]
+    pub detected: bool,
+    #[serde(default)]
+    pub is_custom: bool,
+    #[serde(default)]
+    pub is_path_overridden: bool,
+    #[serde(default)]
+    pub process_names: Vec<String>,
+    #[serde(default)]
+    pub associated_domains: Vec<String>,
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_hint: Option<String>,
 }
 
 /// Summary of local browser extension presence (intentionally omits timestamps for zero delta churn).

@@ -35,6 +35,7 @@ const runtimeFiles = [
   'background.js',
   'pair-bridge.js',
   'pac-builder.js',
+  'preset-bundles.js',
   'popup.html',
   'popup.css',
   'popup.js',
@@ -76,7 +77,7 @@ for (const locale of ['en', 'zh_CN', 'zh_TW']) {
 }
 
 // 3. Static Chrome Web Store policy guard (zero remote PAC execution, zero eval/inline handlers)
-for (const jsFile of ['background.js', 'pair-bridge.js', 'pac-builder.js', 'popup.js']) {
+for (const jsFile of ['background.js', 'pair-bridge.js', 'pac-builder.js', 'preset-bundles.js', 'popup.js']) {
   const src = readFileSync(join(extDir, jsFile), 'utf8')
   const forbidden = [
     /\beval\s*\(/,
