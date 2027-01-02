@@ -38,12 +38,14 @@ jobs:
       - run: node --check scripts/audit-routing-presets.mjs
       - run: node --check scripts/generate-homebrew-cask.mjs
       - run: node --check scripts/extract-release-notes.mjs
+      - run: node --check scripts/publish-browser-stores.mjs
       - run: node scripts/extract-release-notes.mjs --verify
       - run: node --test packages/anchorip-studio-mcp/test/mcp.test.mjs
       - run: node --test packages/anchorip-cli/test/cli.test.mjs
       - run: node --test scripts/audit-routing-presets.test.mjs
       - run: node --test scripts/generate-homebrew-cask.test.mjs
       - run: node --test scripts/pac-builder.test.mjs
+      - run: node --test scripts/publish-browser-stores.test.mjs
       - run: node --test scripts/ui-regressions.test.mjs
       - run: node --test scripts/route-map.test.mjs scripts/workspace-layout.test.mjs
       - run: node --test scripts/dashboard-delta.test.mjs scripts/recorder-session.test.mjs scripts/tray-idle.test.mjs
@@ -291,3 +293,25 @@ jobs:
             git commit -m "chore(cask): bump anchorip-studio to v${VER}"
             git push origin HEAD
           fi
+      - name: Publish Browser Extensions to Official Stores (Optional)
+        shell: bash
+        env:
+          CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
+          CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
+          CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
+          CWS_PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
+          CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
+          EDGE_CLIENT_ID: ${{ secrets.EDGE_CLIENT_ID }}
+          EDGE_API_KEY: ${{ secrets.EDGE_API_KEY }}
+          EDGE_PRODUCT_ID: ${{ secrets.EDGE_PRODUCT_ID }}
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+          AMO_ADDON_ID: ${{ secrets.AMO_ADDON_ID }}
+        run: |
+          set -euo pipefail
+          VER="$(node -p "require('./package.json').version")"
+          node scripts/publish-browser-stores.mjs \
+            --chrome-zip "all-artifacts/AnchorIP-Chrome-Extension_v${VER}.zip" \
+            --firefox-zip "all-artifacts/AnchorIP-Firefox-Extension_v${VER}.zip" \
+            --notes "AnchorIP Studio v${VER} maintenance update (see GitHub Release notes)." \
+            --soft-fail

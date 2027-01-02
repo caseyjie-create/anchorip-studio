@@ -1,0 +1,82 @@
+name: Publish Browser Extensions
+
+on:
+  workflow_dispatch:
+    inputs:
+      stores:
+        description: 'Comma-separated stores to publish: chrome,edge,firefox'
+        required: false
+        default: 'chrome,edge,firefox'
+        type: string
+      dry_run:
+        description: 'Validate packages and configured secrets without submitting'
+        required: false
+        default: false
+        type: boolean
+      notes:
+        description: 'Optional English release/reviewer notes'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish-extensions:
+    name: Pack & Publish Extensions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run Extension Tests & Build Store Packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --check scripts/publish-browser-stores.mjs
+          node --test scripts/pac-builder.test.mjs scripts/publish-browser-stores.test.mjs
+          VER="$(node -p "require('./package.json').version")"
+          echo "EXT_VER=$VER" >> "$GITHUB_ENV"
+          mkdir -p dist/store
+          node scripts/pack-chrome-store.mjs --out "dist/store/AnchorIP-Chrome-Extension_v${VER}.zip"
+          node scripts/pack-firefox-amo.mjs --out "dist/store/AnchorIP-Firefox-Extension_v${VER}.zip"
+          ls -lh dist/store/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: browser-extensions-store-packages
+          path: dist/store/*.zip
+      - name: Publish to Official Browser Extension Stores
+        shell: bash
+        env:
+          INPUT_STORES: ${{ inputs.stores }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_NOTES: ${{ inputs.notes }}
+          CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
+          CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
+          CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
+          CWS_PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
+          CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
+          EDGE_CLIENT_ID: ${{ secrets.EDGE_CLIENT_ID }}
+          EDGE_API_KEY: ${{ secrets.EDGE_API_KEY }}
+          EDGE_PRODUCT_ID: ${{ secrets.EDGE_PRODUCT_ID }}
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+          AMO_ADDON_ID: ${{ secrets.AMO_ADDON_ID }}
+        run: |
+          set -euo pipefail
+          ARGS=(
+            "--chrome-zip" "dist/store/AnchorIP-Chrome-Extension_v${EXT_VER}.zip"
+            "--firefox-zip" "dist/store/AnchorIP-Firefox-Extension_v${EXT_VER}.zip"
+            "--stores" "${INPUT_STORES:-chrome,edge,firefox}"
+          )
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            ARGS+=("--dry-run")
+          else
+            ARGS+=("--require-any")
+          fi
+          if [ -n "${INPUT_NOTES:-}" ]; then
+            ARGS+=("--notes" "$INPUT_NOTES")
+          fi
+          node scripts/publish-browser-stores.mjs "${ARGS[@]}"
