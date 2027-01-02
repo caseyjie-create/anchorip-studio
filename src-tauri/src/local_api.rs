@@ -606,7 +606,7 @@ async fn handle_http_request(
                 | "/api/v1/extension/exchange-ticket"
         )
     {
-        if !is_extension_origin(&origin) {
+        if !is_trusted_extension_caller(&origin, &client_header) {
             write_json(
                 socket,
                 403,
@@ -664,7 +664,12 @@ async fn handle_http_request(
                     crate::extension_pairing::PollResult::Approved => {
                         let (port, token) = {
                             let cfg = state.config.read();
-                            (cfg.local_api_port, cfg.api_token.clone())
+                            let p = if cfg.local_api_port == 0 {
+                                18199
+                            } else {
+                                cfg.local_api_port
+                            };
+                            (p, cfg.api_token.clone())
                         };
                         serde_json::json!({
                             "status": "approved",
@@ -682,7 +687,12 @@ async fn handle_http_request(
                 if state.extension_pairing.exchange_ticket(ticket, &client_header, &origin) {
                     let (port, token) = {
                         let cfg = state.config.read();
-                        (cfg.local_api_port, cfg.api_token.clone())
+                        let p = if cfg.local_api_port == 0 {
+                            18199
+                        } else {
+                            cfg.local_api_port
+                        };
+                        (p, cfg.api_token.clone())
                     };
                     write_json(
                         socket,
@@ -2224,7 +2234,7 @@ async fn write_response(
         headers.push_str(&format!(
             "Access-Control-Allow-Origin: {cors_origin}\r\n\
              Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
-             Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
+             Access-Control-Allow-Headers: Authorization, Content-Type, X-AnchorIP-Client\r\n"
         ));
     }
     headers.push_str("\r\n");
@@ -2235,9 +2245,15 @@ async fn write_response(
     Ok(())
 }
 
-fn is_extension_origin(origin: &str) -> bool {
+fn is_trusted_extension_caller(origin: &str, client_header: &str) -> bool {
     let o = origin.trim();
-    o.starts_with("chrome-extension://") || o.starts_with("moz-extension://")
+    if !o.is_empty() {
+        return o.starts_with("chrome-extension://") || o.starts_with("moz-extension://");
+    }
+    matches!(
+        client_header.trim().to_ascii_lowercase().as_str(),
+        "chrome-mv3" | "edge-mv3" | "firefox-amo"
+    )
 }
 
 fn render_pair_page_html() -> &'static str {
@@ -2913,11 +2929,21 @@ mod tests {
             (status, serde_json::from_str(body).unwrap_or(serde_json::Value::Null))
         }
 
-        // Evil web origin and empty origin MUST receive 403
-        let evil = "POST /api/v1/extension/pair-request HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{}";
+        // Evil web origin, sandboxed null origin, and headerless requests MUST receive 403
+        let evil = "POST /api/v1/extension/pair-request HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nX-AnchorIP-Client: firefox-amo\r\nContent-Length: 2\r\n\r\n{}";
         assert_eq!(send_raw(&state, evil.to_owned()).await.0, 403);
+        let null_orig = "POST /api/v1/extension/pair-request HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: null\r\nX-AnchorIP-Client: firefox-amo\r\nContent-Length: 2\r\n\r\n{}";
+        assert_eq!(send_raw(&state, null_orig.to_owned()).await.0, 403);
         let no_origin = "POST /api/v1/extension/exchange-ticket HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}";
         assert_eq!(send_raw(&state, no_origin.to_owned()).await.0, 403);
+
+        // Firefox MV2 privileged background omitting Origin succeeds when X-AnchorIP-Client matches
+        let ff_no_orig = "POST /api/v1/extension/pair-request HTTP/1.1\r\nHost: 127.0.0.1\r\nX-AnchorIP-Client: firefox-amo\r\nContent-Length: 2\r\n\r\n{}";
+        let (ff_st, ff_j) = send_raw(&state, ff_no_orig.to_owned()).await;
+        assert_eq!(ff_st, 200);
+        if let Some(id) = ff_j["requestId"].as_str() {
+            let _ = state.extension_pairing.reject_request(id);
+        }
 
         // Full pair-request -> approve -> poll returns token once, then expires
         let req_raw = "POST /api/v1/extension/pair-request HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://abcdef\r\nX-AnchorIP-Client: chrome-mv3\r\nContent-Length: 2\r\n\r\n{}";

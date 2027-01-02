@@ -463,7 +463,7 @@ export function DashboardView({
         const upOk = Boolean(upstreamHealth?.reachable || upstreamHealth?.directOnline)
         const poolOk = listeningCount > 0 && pausedLines.length === 0
         const bypassingApps = (state.runningAppRadar ?? []).filter(
-          (i) => i.status === 'bypassing_direct',
+          (i) => i.status === 'bypassing',
         )
         const extOnline = Boolean(state.extensionStatus?.online)
         const clientsOk = extOnline && bypassingApps.length === 0

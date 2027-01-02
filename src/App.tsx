@@ -689,8 +689,8 @@ export function App() {
     void runAction('pairBrowser', async () => {
       await startOneClickBrowserPairing()
       return bi(
-        '已打开一键配对页！在浏览器中点击确认后，本机将弹出 4 位确认码弹窗',
-        'Opened 1-click pairing page. Confirm in browser to trigger the 4-digit desktop prompt.',
+        '已在默认浏览器打开免码配对页：若已安装扩展将自动完成配对；若未安装可直接点击页内官方商店按钮',
+        'Opened 1-click pairing page: pairs automatically if extension is installed, or shows official store links.',
       )
     })
   }
@@ -903,7 +903,7 @@ export function App() {
   const liveConnCount = state.snapshots.reduce((sum, s) => sum + s.activeConnections, 0)
   const enabledPacCount = state.config.pacRules.filter((r) => r.enabled).length
   const bypassingAiCount = (state.runningAppRadar ?? []).filter(
-    (i) => i.category === 'ai_client' && i.status === 'bypassing_direct',
+    (i) => i.category === 'ai_client' && i.status === 'bypassing',
   ).length
   const extOfflineWithRules =
     enabledPacCount > 0 && Boolean(state.extensionStatus) && !state.extensionStatus?.online

@@ -2769,7 +2769,7 @@ let previewState: DashboardState = {
       viaAnchorCount: 0,
       bypassCount: 3,
       anchorPorts: [],
-      status: 'bypassing_direct',
+      status: 'bypassing',
     },
     {
       appId: 'chrome',
@@ -2780,7 +2780,7 @@ let previewState: DashboardState = {
       viaAnchorCount: 5,
       bypassCount: 0,
       anchorPorts: [18101],
-      status: 'routed_fixed_ip',
+      status: 'routed',
     },
     {
       appId: 'cursor',
@@ -2791,7 +2791,7 @@ let previewState: DashboardState = {
       viaAnchorCount: 2,
       bypassCount: 0,
       anchorPorts: [18101],
-      status: 'routed_fixed_ip',
+      status: 'routed',
     },
   ],
   installedAiApps: [

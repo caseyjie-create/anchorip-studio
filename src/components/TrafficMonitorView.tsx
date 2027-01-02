@@ -1469,7 +1469,7 @@ export function TrafficMonitorView({
       {/* Bypassing Running App Alert Strip (explains why e.g. Antigravity isn't showing traffic) */}
       {(() => {
         const bypassing = (state.runningAppRadar ?? []).filter(
-          (i) => i.status === 'bypassing_direct',
+          (i) => i.status === 'bypassing',
         )
         if (bypassing.length === 0) return null
         return (
@@ -1510,7 +1510,7 @@ export function TrafficMonitorView({
                     onLaunchAiClient(bypassing.find((b) => b.category === 'ai_client')!.appId)
                   }
                 >
-                  {bi('用固定 IP 重开客户端', 'Relaunch on Fixed IP')}
+                  {bi('退出后用固定 IP 启动', 'Quit & Launch Fixed IP')}
                 </button>
               ) : onGoAiApps ? (
                 <button type="button" className="btn btn-sm" onClick={onGoAiApps}>
@@ -1975,10 +1975,10 @@ export function TrafficMonitorView({
                       )}
                     </strong>
                     <div style={{ fontSize: 12, lineHeight: 1.55, color: 'var(--gh-fg-secondary)' }}>
-                      {(state.runningAppRadar ?? []).some((i) => i.status === 'bypassing_direct')
+                      {(state.runningAppRadar ?? []).some((i) => i.status === 'bypassing')
                         ? bi(
-                            `检测到以下正在运行的软件绕过了专线：${(state.runningAppRadar ?? []).filter((i) => i.status === 'bypassing_direct').map((i) => i.displayName).join('、')}。直接从桌面图标或未配对扩展的浏览器打开，请求会继续走系统默认网络。`,
-                            `Bypassing apps detected: ${(state.runningAppRadar ?? []).filter((i) => i.status === 'bypassing_direct').map((i) => i.displayName).join(', ')}.`,
+                            `检测到以下正在运行的软件绕过了专线：${(state.runningAppRadar ?? []).filter((i) => i.status === 'bypassing').map((i) => i.displayName).join('、')}。直接从桌面图标或未配对扩展的浏览器打开，请求会继续走系统默认网络。`,
+                            `Bypassing apps detected: ${(state.runningAppRadar ?? []).filter((i) => i.status === 'bypassing').map((i) => i.displayName).join(', ')}.`,
                           )
                         : config.pacRules.length > 0 && !state.extensionStatus?.online
                           ? bi(

@@ -829,7 +829,7 @@ export interface RunningAppRadarItem {
   viaAnchorCount: number
   bypassCount: number
   anchorPorts: number[]
-  status: 'routed_fixed_ip' | 'partial_or_split' | 'bypassing_direct' | 'running_idle' | string
+  status: 'routed' | 'partial_routed' | 'bypassing' | 'running_idle' | string
 }
 
 export interface InstalledAiApp {

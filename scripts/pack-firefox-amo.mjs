@@ -39,6 +39,7 @@ if (!dcp || !Array.isArray(dcp.required) || !dcp.required.includes('none')) {
 const runtimeFiles = [
   'manifest.json',
   'background.js',
+  'pair-bridge.js',
   'popup.html',
   'popup.css',
   'popup.js',
@@ -52,6 +53,15 @@ const runtimeFiles = [
   '_locales/zh_TW/messages.json',
 ]
 
+const manifestScripts = [
+  ...(manifest.background?.scripts || []),
+  ...(manifest.content_scripts || []).flatMap((cs) => cs.js || []),
+]
+for (const script of manifestScripts) {
+  if (!runtimeFiles.includes(script)) {
+    throw new Error(`Manifest script missing from runtimeFiles whitelist: ${script}`)
+  }
+}
 for (const rel of runtimeFiles) {
   if (!existsSync(join(extDir, rel))) {
     throw new Error(`Missing required Firefox extension file: ${rel}`)
@@ -59,7 +69,7 @@ for (const rel of runtimeFiles) {
 }
 
 // Static Mozilla addons-linter safety checks
-for (const jsFile of ['background.js', 'popup.js']) {
+for (const jsFile of ['background.js', 'pair-bridge.js', 'popup.js']) {
   const src = readFileSync(join(extDir, jsFile), 'utf8')
   const forbidden = [/\beval\s*\(/, /\bnew\s+Function\s*\(/, /\.innerHTML\s*=/, /\.outerHTML\s*=/]
   for (const re of forbidden) {

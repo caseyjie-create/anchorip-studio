@@ -33,6 +33,7 @@ function parseOutArg(argv) {
 const runtimeFiles = [
   'manifest.json',
   'background.js',
+  'pair-bridge.js',
   'pac-builder.js',
   'popup.html',
   'popup.css',
@@ -46,7 +47,17 @@ const runtimeFiles = [
   '_locales/zh_TW/messages.json',
 ]
 
-// 1. Validate all required runtime files exist
+// 1. Validate all required runtime files exist (and every manifest script is packaged)
+const manifestScripts = [
+  ...(manifest.background?.service_worker ? [manifest.background.service_worker] : []),
+  ...(manifest.background?.scripts || []),
+  ...(manifest.content_scripts || []).flatMap((cs) => cs.js || []),
+]
+for (const script of manifestScripts) {
+  if (!runtimeFiles.includes(script)) {
+    throw new Error(`Manifest script missing from runtimeFiles whitelist: ${script}`)
+  }
+}
 for (const rel of runtimeFiles) {
   const full = join(extDir, rel)
   if (!existsSync(full)) {
@@ -65,7 +76,7 @@ for (const locale of ['en', 'zh_CN', 'zh_TW']) {
 }
 
 // 3. Static Chrome Web Store policy guard (zero remote PAC execution, zero eval/inline handlers)
-for (const jsFile of ['background.js', 'pac-builder.js', 'popup.js']) {
+for (const jsFile of ['background.js', 'pair-bridge.js', 'pac-builder.js', 'popup.js']) {
   const src = readFileSync(join(extDir, jsFile), 'utf8')
   const forbidden = [
     /\beval\s*\(/,

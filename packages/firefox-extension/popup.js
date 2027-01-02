@@ -44,6 +44,17 @@ function parsePair(raw) {
   }
 }
 
+function setPairControlsVisible(visible) {
+  const show = Boolean(visible)
+  $('one-click-pair')?.classList.toggle('hidden', !show)
+  $('manual-pair-details')?.classList.toggle('hidden', !show)
+  $('download-btn')?.classList.toggle('hidden', !show)
+  if (!show) {
+    stopFfPolling()
+    $('pair-confirm-box')?.classList.add('hidden')
+  }
+}
+
 let renderSeq = 0
 
 async function render() {
@@ -68,6 +79,7 @@ async function render() {
 
   if (!saved.studioToken) {
     stepsEl.classList.remove('hidden')
+    setPairControlsVisible(true)
     retryBtn.classList.add('hidden')
     connPill.textContent = IS_ZH ? '待配对' : 'Unpaired'
     connPill.className = 'pill'
@@ -84,6 +96,7 @@ async function render() {
   if (!res?.ok) {
     const isAuthErr = res?.status === 401 || res?.status === 403
     stepsEl.classList.remove('hidden')
+    setPairControlsVisible(true)
     if (isAuthErr) retryBtn.classList.add('hidden')
     else retryBtn.classList.remove('hidden')
     connPill.textContent = isAuthErr
@@ -112,6 +125,7 @@ async function render() {
   const lines = res.lines || []
   const snapById = new Map((res.snapshots || []).map((s) => [s.lineId, s]))
   stepsEl.classList.add('hidden')
+  setPairControlsVisible(false)
   retryBtn.classList.add('hidden')
   connPill.textContent = IS_ZH ? `已连接 · ${lines.length} 线` : `Live · ${lines.length} lines`
   connPill.className = 'pill ok'
@@ -222,6 +236,8 @@ async function render() {
 }
 
 $('pair-save').addEventListener('click', async () => {
+  stopFfPolling()
+  $('pair-confirm-box')?.classList.add('hidden')
   const { port, token } = parsePair($('pair-input').value)
   if (!token) {
     const statusEl = $('status')
@@ -254,18 +270,48 @@ $('privacy-btn').addEventListener('click', () => {
 })
 
 $('reset-btn').addEventListener('click', async () => {
+  stopFfPolling()
+  $('pair-confirm-box')?.classList.add('hidden')
   await browser.storage.local.remove(['studioToken'])
   await render()
 })
+
+const MULTI_PART_PUBLIC_SUFFIXES = new Set([
+  'co.uk', 'org.uk', 'ac.uk', 'com.au', 'co.jp', 'ne.jp', 'or.jp',
+  'com.hk', 'com.sg', 'com.tw', 'com.my', 'co.kr', 'com.br', 'com.mx',
+  'co.in', 'co.nz',
+])
+const MULTI_TENANT_ROOTS = new Set([
+  'googleapis.com', 'myshopify.com', 'workers.dev', 'pages.dev',
+  'github.io', 'vercel.app', 'netlify.app', 'fly.dev', 'web.app',
+  'firebaseapp.com',
+])
 
 function rootDomainFromUrl(rawUrl) {
   try {
     const u = new URL(rawUrl || '')
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return ''
-    const host = u.hostname.toLowerCase().replace(/\.+$/, '')
-    if (!host || host === '127.0.0.1' || host === 'localhost') return ''
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+    if (
+      !host ||
+      host === 'localhost' ||
+      host.endsWith('.localhost') ||
+      host.includes(':') ||
+      /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)
+    ) {
+      return ''
+    }
     const parts = host.split('.').filter(Boolean)
-    return parts.length <= 2 ? host : parts.slice(-2).join('.')
+    if (parts.length <= 2) return host
+    const lastTwo = parts.slice(-2).join('.')
+    if (
+      MULTI_PART_PUBLIC_SUFFIXES.has(lastTwo) ||
+      MULTI_TENANT_ROOTS.has(lastTwo) ||
+      (lastTwo === 'google.com' && host !== 'www.google.com')
+    ) {
+      return parts.slice(-3).join('.')
+    }
+    return lastTwo
   } catch {
     return ''
   }

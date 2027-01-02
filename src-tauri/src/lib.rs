@@ -72,7 +72,7 @@ const LAN_IP_CACHE_TTL: Duration = Duration::from_secs(30);
 const PROFILE_SIZE_CACHE_TTL: Duration = Duration::from_secs(60);
 const BYPASS_AUDIT_CACHE_TTL: Duration = Duration::from_secs(4);
 const RUNNING_APP_RADAR_CACHE_TTL: Duration = Duration::from_secs(6);
-const AI_APPS_CACHE_TTL: Duration = Duration::from_secs(15);
+const AI_APPS_CACHE_TTL: Duration = Duration::from_secs(60);
 const ACTIVE_USAGE_FLUSH_SECS: u64 = 60;
 const UPSTREAM_OFFLINE_RETRY_SECS: u64 = 20;
 
@@ -2039,11 +2039,11 @@ async fn get_dashboard_state(state: State<'_, Arc<AppState>>) -> Result<Dashboar
             .cached_ai_apps
             .read()
             .as_ref()
-            .filter(|(ts, _)| ts.elapsed() < AI_APPS_CACHE_TTL)
-            .map(|(_, list)| list.clone());
+            .map(|(ts, list)| (ts.elapsed(), list.clone()));
         match cached {
-            Some(list) => list,
-            None => {
+            Some((age, list)) if !is_window_visible || age < AI_APPS_CACHE_TTL => list,
+            _ if !is_window_visible => Vec::new(),
+            _ => {
                 let discovered =
                     tokio::task::spawn_blocking(launcher::discover_installed_ai_apps)
                         .await
@@ -2260,7 +2260,59 @@ fn reject_extension_pairing(
     Ok(())
 }
 
-async fn enable_smart_router_for_local_client(state: &Arc<AppState>) -> u16 {
+fn canonical_ai_client_domains(app_id: &str) -> &'static [&'static str] {
+    match app_id {
+        "antigravity" => &[
+            "antigravity.google",
+            "antigravity-unleash.goog",
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.sandbox.googleapis.com",
+            "generativelanguage.googleapis.com",
+            "alkalimakersuite-pa.clients6.googleapis.com",
+            "aistudio.google.com",
+            "deepmind.google",
+        ],
+        "cursor" => &["cursor.sh", "cursor.com", "cursor-cdn.com", "cursorapi.com"],
+        "claude-desktop" => &[
+            "claude.ai",
+            "claude.com",
+            "anthropic.com",
+            "claudeusercontent.com",
+            "160.79.104.0/23",
+            "153.61.224.0/22",
+        ],
+        "windsurf" => &["windsurf.com", "codeium.com", "codeiumdata.com", "exafunction.com"],
+        "vscode" => &[
+            "github.com",
+            "githubcopilot.com",
+            "githubusercontent.com",
+            "githubassets.com",
+            "github.dev",
+        ],
+        _ => &[],
+    }
+}
+
+fn validate_loopback_proxy_url(raw: &str) -> Result<(), String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| lower.strip_prefix("socks5://127.0.0.1:"))
+        .or_else(|| lower.strip_prefix("socks5h://127.0.0.1:"))
+        .ok_or_else(|| {
+            "仅允许写入本机 127.0.0.1 回环代理端口 / Only local 127.0.0.1 proxy URLs are allowed"
+                .to_owned()
+        })?;
+    let port: u16 = rest.parse().map_err(|_| {
+        "仅允许写入合法的本机端口号 (1-65535) / Invalid loopback proxy port".to_owned()
+    })?;
+    if port == 0 {
+        return Err("代理端口号不能为 0 / Proxy port must be 1-65535".to_owned());
+    }
+    Ok(())
+}
+
+async fn enable_smart_router_for_local_client(state: &Arc<AppState>) -> Result<u16, String> {
     let port = {
         let mut cfg = state.config.write();
         let port = if cfg.smart_router.listen_port == 0 {
@@ -2275,8 +2327,17 @@ async fn enable_smart_router_for_local_client(state: &Arc<AppState>) -> u16 {
         }
         port
     };
-    let _ = state.sync_smart_router().await;
-    port
+    state
+        .sync_smart_router()
+        .await
+        .map_err(|e| format!("启用智能总口 :{port} 失败：{e}"))?;
+    let snap = state.gateway.smart_router_snapshot();
+    if !snap.listening || snap.listen_port == 0 {
+        return Err(format!(
+            "智能总口 :{port} 未能成功监听（可能端口被占用），已取消启动以防流量跑偏"
+        ));
+    }
+    Ok(snap.listen_port)
 }
 
 #[tauri::command]
@@ -2294,38 +2355,125 @@ async fn launch_ai_client_fixed_ip(
         return Err("未在本机自动检测到该 AI 客户端，请在「多账号隔离空间」手动指定路径".to_owned());
     };
     let use_sr = use_smart_router.unwrap_or(false);
-    let chosen_line = {
+    let (chosen_line, is_en, anchor_ports, api_port) = {
         let cfg = state.config.read();
-        if let Some(ref want_id) = line_id
+        let line = if let Some(ref want_id) = line_id
             && !want_id.trim().is_empty()
         {
-            cfg.lines
-                .iter()
-                .find(|l| l.id == want_id.trim() && !l.standby && l.local_port > 0)
-                .cloned()
+            match cfg.lines.iter().find(|l| l.id == want_id.trim()) {
+                Some(l) if l.enabled && !l.standby && l.local_port > 0 => Some(l.clone()),
+                Some(l) => {
+                    return Err(format!(
+                        "目标专线「{}」未启用或位于热备池，请先启用后再启动客户端",
+                        l.name
+                    ));
+                }
+                None => None,
+            }
         } else {
             cfg.lines
                 .iter()
                 .find(|l| l.enabled && !l.standby && l.local_port > 0)
                 .cloned()
+        };
+        let mut ports: Vec<u16> = cfg
+            .lines
+            .iter()
+            .filter(|l| !l.standby && l.local_port > 0)
+            .map(|l| l.local_port)
+            .collect();
+        let sr_snap = state.gateway.smart_router_snapshot();
+        if sr_snap.listening && sr_snap.listen_port > 0 {
+            ports.push(sr_snap.listen_port);
         }
-    }
-    .ok_or_else(|| "请先在「固定 IP 池」添加并启用至少一条固定住宅 IP 专线".to_owned())?;
+        for lease in state.agent_leases.list(&state.gateway) {
+            if lease.lease_proxy_port > 0 {
+                ports.push(lease.lease_proxy_port);
+            }
+        }
+        (line, cfg.language == "en", ports, cfg.local_api_port)
+    };
+    let chosen_line = chosen_line
+        .ok_or_else(|| "请先在「固定 IP 池」添加并启用至少一条固定住宅 IP 专线".to_owned())?;
 
-    let proxy_port = if use_sr {
-        enable_smart_router_for_local_client(&state).await
-    } else {
-        let snap = state
-            .gateway
-            .snapshots()
-            .into_iter()
-            .find(|s| s.line_id == chosen_line.id);
-        if snap.as_ref().is_some_and(|s| s.gate_state == LineGateState::PausedByLock) {
+    // Strict Fail-Closed gate check on target fixed line in BOTH Smart Router and direct-port modes.
+    match state
+        .gateway
+        .snapshots()
+        .into_iter()
+        .find(|s| s.line_id == chosen_line.id)
+    {
+        Some(snap) if !snap.listening => {
             return Err(format!(
-                "专线「{}」当前因 IP 漂移处于熔断保护中，已拒绝启动以防泄漏",
+                "专线「{}」本地监听端口 (:{}) 未就绪，已阻止启动以防流量跑偏",
+                chosen_line.name, chosen_line.local_port
+            ));
+        }
+        Some(snap) if !matches!(snap.gate_state, LineGateState::Active | LineGateState::Verifying) => {
+            return Err(format!(
+                "专线「{}」当前处于熔断/暂停状态，已拒绝启动以防暴露真实 IP",
                 chosen_line.name
             ));
         }
+        None => {
+            return Err(format!(
+                "专线「{}」本地转发通道 (:{}) 未启动，已拒绝启动以防暴露真实 IP",
+                chosen_line.name, chosen_line.local_port
+            ));
+        }
+        _ => {}
+    }
+
+    // Refuse launching over an already-running unproxied Electron instance whose single-instance lock
+    // would silently swallow our newly injected proxy environment variables.
+    let app_id_check = clean_id.clone();
+    let app_name_err = app.name.clone();
+    let existing = tokio::task::spawn_blocking(move || {
+        scan_known_running_apps(&anchor_ports, api_port)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if let Some(hit) = existing
+        .iter()
+        .find(|i| i.app_id == app_id_check && i.via_anchor_count == 0)
+    {
+        let _ = hit;
+        return Err(if is_en {
+            format!(
+                "{app_name_err} is already running without AnchorIP proxy. Quit it completely (Cmd+Q on macOS / exit from tray on Windows) before launching so child processes inherit the fixed IP."
+            )
+        } else {
+            format!(
+                "检测到「{app_name_err}」已在运行且未走 AnchorIP 专线（单实例锁会忽略新代理参数）。请先彻底退出该客户端（macOS 按 ⌘Q / Windows 完全关闭进程），再点击「用固定 IP 一键启动」。"
+            )
+        });
+    }
+
+    let proxy_port = if use_sr {
+        // Ensure canonical AI client domains exist in PAC/SmartRouter rules (only_missing).
+        let seed_domains = canonical_ai_client_domains(&clean_id);
+        if !seed_domains.is_empty() {
+            let mut cfg = state.config.write();
+            let mut added = 0usize;
+            for dom in seed_domains {
+                let norm = dom.trim().to_ascii_lowercase();
+                if !cfg.pac_rules.iter().any(|r| r.domain.trim().to_ascii_lowercase() == norm) {
+                    cfg.pac_rules.push(PacRule {
+                        id: format!("pac_{}", uuid::Uuid::new_v4().simple()),
+                        domain: norm,
+                        line_id: chosen_line.id.clone(),
+                        enabled: true,
+                        note: app.name.clone(),
+                    });
+                    added += 1;
+                }
+            }
+            if added > 0 {
+                let _ = storage::save_config(&cfg);
+            }
+        }
+        enable_smart_router_for_local_client(&state).await?
+    } else {
         chosen_line.local_port
     };
 
@@ -2395,10 +2543,11 @@ async fn configure_ide_proxy_settings(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
     if let Some(ref url) = cleaned_url {
+        validate_loopback_proxy_url(url)?;
         let lower = url.to_ascii_lowercase();
         let sr_port = state.config.read().smart_router.listen_port;
         if lower.contains(":18100") || (sr_port > 0 && lower.contains(&format!(":{sr_port}"))) {
-            let _ = enable_smart_router_for_local_client(&state).await;
+            let _ = enable_smart_router_for_local_client(&state).await?;
         }
     }
     let id_clone = clean_id.clone();

@@ -576,12 +576,31 @@ test('traffic monitor empty state diagnoses bypassing running apps and unpaired 
   const state = dashboard()
   state.connections = []
   state.runningAppRadar = [
-    { appId: 'antigravity', displayName: 'Google Antigravity', category: 'ai_client', status: 'bypassing_direct', bypassCount: 2, viaAnchorCount: 0, processCount: 3, rootPid: 100, anchorPorts: [] },
+    { appId: 'antigravity', displayName: 'Google Antigravity', category: 'ai_client', status: 'bypassing', bypassCount: 2, viaAnchorCount: 0, processCount: 3, rootPid: 100, anchorPorts: [] },
   ]
   const render = mount('TrafficMonitorView')
   const tree = render({ state, sitePresets: [] })
   assert.ok(find(tree, (p) => typeof p.children === 'string' && p.children.includes('Smart Diagnostics')))
   assert.ok(find(tree, (p) => typeof p.children === 'string' && p.children.includes('Google Antigravity')))
+})
+
+test('running app radar card maps all 4 Rust status values distinctly', () => {
+  const render = mount('RunningAppRadarCard')
+  const tree = render({
+    items: [
+      { appId: 'cursor', displayName: 'Cursor IDE', category: 'ai_client', status: 'routed', bypassCount: 0, viaAnchorCount: 2, processCount: 2, rootPid: 1, anchorPorts: [18101] },
+      { appId: 'chrome', displayName: 'Google Chrome', category: 'browser', status: 'partial_routed', bypassCount: 1, viaAnchorCount: 1, processCount: 2, rootPid: 2, anchorPorts: [18101] },
+      { appId: 'antigravity', displayName: 'Google Antigravity', category: 'ai_client', status: 'bypassing', bypassCount: 2, viaAnchorCount: 0, processCount: 2, rootPid: 3, anchorPorts: [] },
+      { appId: 'telegram', displayName: 'Telegram', category: 'messenger', status: 'running_idle', bypassCount: 0, viaAnchorCount: 0, processCount: 1, rootPid: 4, anchorPorts: [] },
+    ],
+    onLaunchAiClient: empty,
+    onStartBrowserPairing: empty,
+  })
+  assert.ok(find(tree, (p) => p.children === 'On Fixed IP'))
+  assert.ok(find(tree, (p) => p.children === 'Split-Routed'))
+  assert.ok(find(tree, (p) => p.children === 'Bypassing'))
+  assert.ok(find(tree, (p) => p.children === 'Idle'))
+  assert.ok(button(tree, 'Quit & Launch Fixed IP'))
 })
 
 test('browser-rules focus mode cross-links desktop AI clients when antigravity is ticked', () => {

@@ -32,9 +32,11 @@ jobs:
       - run: cargo test --workspace
       - run: node --check packages/browser-extension/popup.js
       - run: node --check packages/browser-extension/background.js
+      - run: node --check packages/browser-extension/pair-bridge.js
       - run: node --check packages/browser-extension/pac-builder.js
       - run: node --check packages/firefox-extension/popup.js
       - run: node --check packages/firefox-extension/background.js
+      - run: node --check packages/firefox-extension/pair-bridge.js
       - run: node --check scripts/audit-routing-presets.mjs
       - run: node --check scripts/generate-homebrew-cask.mjs
       - run: node --check scripts/extract-release-notes.mjs

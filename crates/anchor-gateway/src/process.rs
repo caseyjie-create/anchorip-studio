@@ -155,6 +155,30 @@ fn read_os_process_snapshot() -> HashMap<u32, (u32, String)> {
     map
 }
 
+#[cfg_attr(windows, allow(dead_code))]
+fn extract_unix_process_name(comm_raw: &str) -> String {
+    let trimmed = comm_raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let exe_name = std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(trimmed);
+    if exe_name.eq_ignore_ascii_case("electron")
+        && let Some(idx) = lower.find(".app/contents/")
+    {
+        let before_app = &trimmed[..idx];
+        let bundle_stem = before_app
+            .rsplit('/')
+            .next()
+            .unwrap_or(before_app)
+            .trim();
+        if !bundle_stem.is_empty() {
+            return bundle_stem.to_owned();
+        }
+    }
+    exe_name.to_owned()
+}
+
 #[cfg(not(windows))]
 fn read_os_process_snapshot() -> HashMap<u32, (u32, String)> {
     let mut map = HashMap::new();
@@ -176,11 +200,7 @@ fn read_os_process_snapshot() -> HashMap<u32, (u32, String)> {
             continue;
         };
         let comm_raw = parts.collect::<Vec<_>>().join(" ");
-        let name = std::path::Path::new(&comm_raw)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(&comm_raw)
-            .to_owned();
+        let name = extract_unix_process_name(&comm_raw);
         map.insert(pid, (ppid, name));
     }
     map
@@ -383,7 +403,7 @@ fn read_os_active_tcp_sockets() -> Vec<OsTcpSocket> {
     else {
         return Vec::new();
     };
-    if !output.status.success() {
+    if output.stdout.is_empty() {
         return Vec::new();
     }
     let text = String::from_utf8_lossy(&output.stdout);
@@ -468,7 +488,7 @@ const KNOWN_RUNNING_APPS: &[KnownAppSpec] = &[
         app_id: "vscode",
         display_name: "VS Code",
         category: "ai_client",
-        match_stems: &["code"],
+        match_stems: &["code", "visual studio code"],
     },
     KnownAppSpec {
         app_id: "chrome",
@@ -978,7 +998,7 @@ pub fn lookup_local_process(peer_addr: SocketAddr, local_port: u16) -> (Option<u
     if let Ok(output) = std::process::Command::new("lsof")
         .args(["-nP", "-i", target, "-sTCP:ESTABLISHED", "-F", "pcn"])
         .output()
-        && output.status.success()
+        && !output.stdout.is_empty()
     {
         let text = String::from_utf8_lossy(&output.stdout);
         combined.extend(parse_lsof_loopback_owners(&text));
@@ -1164,5 +1184,31 @@ n192.168.1.5:50000->1.1.1.1:443
 
         let tg = by_id["telegram"];
         assert_eq!(tg.status, "running_idle");
+    }
+
+    #[test]
+    fn extracts_macos_electron_bundle_stem_and_detects_vscode() {
+        assert_eq!(
+            extract_unix_process_name("/Applications/Visual Studio Code.app/Contents/MacOS/Electron"),
+            "Visual Studio Code"
+        );
+        assert_eq!(
+            extract_unix_process_name("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            "Google Chrome"
+        );
+        assert_eq!(extract_unix_process_name("/usr/bin/curl"), "curl");
+
+        let mut proc_snap = HashMap::new();
+        proc_snap.insert(
+            500,
+            (
+                1,
+                extract_unix_process_name("/Applications/Visual Studio Code.app/Contents/MacOS/Electron"),
+            ),
+        );
+        let items = build_running_app_radar(&proc_snap, &[], &[18100], 18199);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].app_id, "vscode");
+        assert_eq!(items[0].status, "running_idle");
     }
 }

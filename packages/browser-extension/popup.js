@@ -1223,6 +1223,8 @@ function parsePairingInput(rawInput) {
 }
 
 $('pair-save').addEventListener('click', async () => {
+  stopPairPolling()
+  $('pair-confirm-box')?.classList.add('hidden')
   const { port, token } = parsePairingInput($('pair-input').value)
   if (!token) {
     return showMsg(
@@ -1441,6 +1443,8 @@ $('check-btn').addEventListener('click', () => {
 })
 
 $('reset-pair').addEventListener('click', async () => {
+  stopPairPolling()
+  $('pair-confirm-box')?.classList.add('hidden')
   cfg.token = ''
   if ($('pair-input')) $('pair-input').value = ''
   await chrome.storage.local.remove(['studioToken', 'lastStatus', 'lastPacHash'])

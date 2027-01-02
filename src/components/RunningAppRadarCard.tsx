@@ -25,9 +25,9 @@ export function RunningAppRadarCard({
   compact?: boolean
 }) {
   const list = items ?? []
-  const bypassingCount = list.filter((i) => i.status === 'bypassing_direct').length
+  const bypassingCount = list.filter((i) => i.status === 'bypassing').length
   const routedCount = list.filter(
-    (i) => i.status === 'routed_fixed_ip' || i.status === 'partial_or_split',
+    (i) => i.status === 'routed' || i.status === 'partial_routed',
   ).length
 
   return (
@@ -73,9 +73,9 @@ export function RunningAppRadarCard({
           </div>
         ) : (
           list.map((item) => {
-            const isBypass = item.status === 'bypassing_direct'
-            const isRouted = item.status === 'routed_fixed_ip'
-            const isSplit = item.status === 'partial_or_split'
+            const isBypass = item.status === 'bypassing'
+            const isRouted = item.status === 'routed'
+            const isSplit = item.status === 'partial_routed'
             const portsLabel = item.anchorPorts.length
               ? item.anchorPorts.map((p) => `:${masked ? '••••' : p}`).join(', ')
               : ''
@@ -178,7 +178,7 @@ export function RunningAppRadarCard({
                       onClick={() => onLaunchAiClient?.(item.appId)}
                     >
                       <Zap size={12} />
-                      {bi('用固定 IP 重开', 'Relaunch on Fixed IP')}
+                      {bi('退出后用固定 IP 启动', 'Quit & Launch Fixed IP')}
                     </button>
                   )}
 

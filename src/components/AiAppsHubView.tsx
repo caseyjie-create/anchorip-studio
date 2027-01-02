@@ -287,9 +287,9 @@ export function AiAppsHubView({
             {CANONICAL_AI_CLIENTS.map((meta) => {
               const detected = installedMap.get(meta.appId)
               const radar = radarMap.get(meta.appId)
-              const isBypass = radar?.status === 'bypassing_direct'
+              const isBypass = radar?.status === 'bypassing'
               const isRouted =
-                radar?.status === 'routed_fixed_ip' || radar?.status === 'partial_or_split'
+                radar?.status === 'routed' || radar?.status === 'partial_routed'
 
               return (
                 <div
