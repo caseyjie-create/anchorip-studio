@@ -105,7 +105,7 @@ export function buildReleaseNotesMarkdown({
     `- **macOS (Homebrew — Apple Silicon & Intel)**: \`brew install --cask caseyjie-create/tap/anchorip-studio\``,
     `- **macOS Apple Silicon (M1–M4)**: [AnchorIP-Studio_${cleanVer}_aarch64.dmg](${REPO_URL}/releases/download/v${cleanVer}/AnchorIP-Studio_${cleanVer}_aarch64.dmg)`,
     `- **macOS Intel (x64)**: [AnchorIP-Studio_${cleanVer}_x64.dmg](${REPO_URL}/releases/download/v${cleanVer}/AnchorIP-Studio_${cleanVer}_x64.dmg)`,
-    `- **Browser Extensions**: [Microsoft Edge Add-ons Store (1-Click)](https://microsoftedge.microsoft.com/addons/detail/lhnegbihpbapcfdmopedepihpfmchapl) · [Mozilla Firefox Add-ons / AMO (1-Click)](https://addons.mozilla.org/firefox/addon/anchorip-container-router/) · [Chrome Offline ZIP](${REPO_URL}/releases/download/v${cleanVer}/AnchorIP-Chrome-Extension_v${cleanVer}.zip) · [Firefox Offline ZIP](${REPO_URL}/releases/download/v${cleanVer}/AnchorIP-Firefox-Extension_v${cleanVer}.zip)`,
+    `- **Browser Extensions**: [Chrome Web Store (1-Click)](https://chromewebstore.google.com/detail/kdpogkpgcchbcicaajdnbofbdhndmjph) · [Microsoft Edge Add-ons Store (1-Click)](https://microsoftedge.microsoft.com/addons/detail/lhnegbihpbapcfdmopedepihpfmchapl) · [Mozilla Firefox Add-ons / AMO (1-Click)](https://addons.mozilla.org/firefox/addon/anchorip-container-router/) · [Chrome Offline ZIP](${REPO_URL}/releases/download/v${cleanVer}/AnchorIP-Chrome-Extension_v${cleanVer}.zip) · [Firefox Offline ZIP](${REPO_URL}/releases/download/v${cleanVer}/AnchorIP-Firefox-Extension_v${cleanVer}.zip)`,
     '- **Docs & Online IP Check**: [anchor-ip.cc](https://anchor-ip.cc) · [Download Mirrors](https://anchor-ip.cc/download/) · [IP Check](https://anchor-ip.cc/check/)',
   ]
 
