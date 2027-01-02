@@ -34,7 +34,12 @@ pub fn compute_tray_fingerprint(cfg: &StudioConfig, snapshots: &[LineRuntimeSnap
     for ws in cfg
         .workspaces
         .iter()
-        .filter(|ws| matches!(ws.kind, WorkspaceKind::Browser | WorkspaceKind::Terminal))
+        .filter(|ws| {
+            matches!(
+                ws.kind,
+                WorkspaceKind::Browser | WorkspaceKind::Terminal | WorkspaceKind::App
+            )
+        })
         .take(8)
     {
         ws.id.hash(&mut h);
@@ -73,6 +78,7 @@ pub fn build_tray_menu(
     let status_item = MenuItem::with_id(app, "status_readonly", status_text, false, None::<&str>)?;
     let show = MenuItem::with_id(app, "show", "打开 AnchorIP Studio", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
+    let pair_ext = MenuItem::with_id(app, "open_pair_page", "一键连接浏览器扩展", true, None::<&str>)?;
     let probe_now = MenuItem::with_id(app, "probe_all", "立即全量复检固定出口", true, None::<&str>)?;
     let panic_pause = MenuItem::with_id(
         app,
@@ -93,6 +99,7 @@ pub fn build_tray_menu(
     menu.append(&status_item)?;
     menu.append(&show)?;
     menu.append(&sep1)?;
+    menu.append(&pair_ext)?;
     menu.append(&probe_now)?;
     menu.append(&panic_pause)?;
     if manual_paused_count > 0 {
@@ -102,7 +109,12 @@ pub fn build_tray_menu(
     let quick_workspaces: Vec<_> = cfg
         .workspaces
         .iter()
-        .filter(|ws| matches!(ws.kind, WorkspaceKind::Browser | WorkspaceKind::Terminal))
+        .filter(|ws| {
+            matches!(
+                ws.kind,
+                WorkspaceKind::Browser | WorkspaceKind::Terminal | WorkspaceKind::App
+            )
+        })
         .take(8)
         .collect();
     if !quick_workspaces.is_empty() {
@@ -228,6 +240,15 @@ pub fn setup_tray(app: &tauri::App, state: Arc<AppState>) -> tauri::Result<()> {
             let id = event.id.as_ref();
             if id == "show" {
                 crate::tray_idle::show(app);
+            } else if id == "open_pair_page" {
+                let port = {
+                    let p = tray_state.config.read().local_api_port;
+                    if p == 0 { 18199 } else { p }
+                };
+                let ticket = tray_state.extension_pairing.create_ticket();
+                let url = format!("http://127.0.0.1:{port}/pair#ticket={ticket}");
+                use tauri_plugin_opener::OpenerExt;
+                let _ = app.opener().open_url(url, None::<&str>);
             } else if id == "probe_all" {
                 let st = Arc::clone(&tray_state);
                 tauri::async_runtime::spawn(async move {
@@ -332,7 +353,7 @@ mod tests {
         let mut cfg = StudioConfig::default();
         let fp_empty = compute_tray_fingerprint(&cfg, &[]);
 
-        // App-kind workspaces are omitted from tray submenu, so adding one must not churn fingerprint
+        // App-kind workspaces now appear in tray submenu (e.g. Antigravity), so fingerprint MUST update
         cfg.workspaces.push(WorkspaceConfig {
             id: "ws_app".to_owned(),
             name: "Desktop App".to_owned(),
@@ -353,9 +374,10 @@ mod tests {
             custom_browser_path: None,
             created_at: Utc::now(),
         });
-        assert_eq!(compute_tray_fingerprint(&cfg, &[]), fp_empty);
+        let fp_with_app = compute_tray_fingerprint(&cfg, &[]);
+        assert_ne!(fp_with_app, fp_empty);
 
-        // Browser-kind workspace DOES appear in tray submenu -> fingerprint MUST update
+        // Browser-kind workspace DOES appear in tray submenu -> fingerprint MUST update again
         cfg.workspaces.push(WorkspaceConfig {
             id: "ws_browser".to_owned(),
             name: "Claude Browser".to_owned(),
@@ -376,6 +398,6 @@ mod tests {
             custom_browser_path: None,
             created_at: Utc::now(),
         });
-        assert_ne!(compute_tray_fingerprint(&cfg, &[]), fp_empty);
+        assert_ne!(compute_tray_fingerprint(&cfg, &[]), fp_with_app);
     }
 }

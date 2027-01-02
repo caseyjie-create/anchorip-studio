@@ -170,6 +170,22 @@ pub struct ProcessBypassAudit {
     pub audited_at: DateTime<Utc>,
 }
 
+/// Snapshot entry for the Live Running-App Socket Radar (intentionally omits wall-clock timestamps
+/// so dashboard delta hashing stays silent when running-app routing state has not changed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningAppRadarItem {
+    pub app_id: String,
+    pub display_name: String,
+    pub category: String,
+    pub root_pid: u32,
+    pub process_count: usize,
+    pub via_anchor_count: usize,
+    pub bypass_count: usize,
+    pub anchor_ports: Vec<u16>,
+    pub status: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionRecord {

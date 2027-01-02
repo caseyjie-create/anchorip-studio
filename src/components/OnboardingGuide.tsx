@@ -57,6 +57,8 @@ export function OnboardingGuide({
   onGoProviders,
   onGoRoutingSites,
   onGoLines,
+  onStartBrowserPairing,
+  onGoAiApps,
 }: {
   state: DashboardState
   bi: (zh: string, en: string) => string
@@ -77,6 +79,8 @@ export function OnboardingGuide({
   onGoProviders: () => void
   onGoRoutingSites: () => void
   onGoLines: () => void
+  onStartBrowserPairing?: () => void
+  onGoAiApps?: () => void
 }) {
   const { upstreamHealth, config, probes, browsers } = state
   const upstreamOk = Boolean(upstreamHealth?.reachable)
@@ -1046,9 +1050,55 @@ export function OnboardingGuide({
             </div>
           )}
 
+          {onStartBrowserPairing && (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                flexWrap: 'wrap',
+                padding: '8px 11px',
+                borderRadius: 8,
+                background: state.extensionStatus?.online ? 'var(--emerald-soft)' : 'var(--gh-warn-bg)',
+                border: state.extensionStatus?.online
+                  ? '1px solid var(--gh-success-border)'
+                  : '1px solid var(--gh-warn-border)',
+                fontSize: 12,
+              }}
+            >
+              <span>
+                {state.extensionStatus?.online
+                  ? bi(
+                      '✓ 浏览器扩展已在线连接，上方勾选的网站规则已自动生效',
+                      '✓ Browser extension connected — ticked site rules are active',
+                    )
+                  : bi(
+                      '提示：勾选上方网站后，请点右侧「一键免码配对浏览器」让 Chrome / Edge / Firefox 真正接管！',
+                      'After ticking sites above, click 1-Click Pair Browser so your browser extension enforces them.',
+                    )}
+              </span>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-emerald btn-sm"
+                  disabled={busy !== null}
+                  onClick={onStartBrowserPairing}
+                >
+                  {bi('⚡ 一键免码配对浏览器', '⚡ 1-Click Pair Browser')}
+                </button>
+                {onGoAiApps && (
+                  <button type="button" className="btn btn-sm" onClick={onGoAiApps}>
+                    {bi('接管反重力 / Cursor 客户端', 'Route AI Clients')}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           <div className="row-actions" style={{ justifyContent: 'space-between' }}>
             <button type="button" className="btn btn-sm" onClick={onGoRoutingSites}>
-              {bi('去「分流与场景」勾选全部 38 个常用网站 / 添加自定义 IP →', 'Browse all 38 website presets & custom IPs →')}
+              {bi('去「日常浏览器分流」勾选全部 39 个常用网站 / 添加自定义 IP →', 'Browse all 39 website presets & custom IPs →')}
             </button>
             <button type="button" className="btn btn-primary btn-sm" onClick={onDismiss}>
               <CheckCircle2 size={13} />

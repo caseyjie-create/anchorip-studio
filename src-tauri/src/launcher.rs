@@ -1,6 +1,6 @@
 use crate::model::{
-    BrowserKind, FixedLineConfig, InstalledBrowser, ProbeReport, WorkspaceConfig, WorkspaceKind,
-    WorkspaceRuntimeInfo,
+    BrowserKind, FixedLineConfig, InstalledAiApp, InstalledBrowser, ProbeReport, WorkspaceConfig,
+    WorkspaceKind, WorkspaceRuntimeInfo,
 };
 use crate::storage::profiles_dir;
 use anyhow::{Context, Result, bail};
@@ -102,44 +102,56 @@ pub fn discover_browsers() -> Vec<InstalledBrowser> {
 
     #[cfg(target_os = "macos")]
     {
+        let home = std::env::var("HOME").unwrap_or_default();
         let specs = [
             (
                 BrowserKind::Chrome,
                 "Google Chrome",
-                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "Google Chrome.app/Contents/MacOS/Google Chrome",
             ),
             (
                 BrowserKind::Edge,
                 "Microsoft Edge",
-                "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+                "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
             ),
             (
                 BrowserKind::Brave,
                 "Brave Browser",
-                "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+                "Brave Browser.app/Contents/MacOS/Brave Browser",
             ),
             (
                 BrowserKind::Firefox,
                 "Mozilla Firefox",
-                "/Applications/Firefox.app/Contents/MacOS/firefox",
+                "Firefox.app/Contents/MacOS/firefox",
             ),
             (
                 BrowserKind::Camoufox,
                 "Camoufox (开源反检测)",
-                "/Applications/Camoufox.app/Contents/MacOS/camoufox",
+                "Camoufox.app/Contents/MacOS/camoufox",
             ),
             (
                 BrowserKind::CloakBrowser,
                 "CloakBrowser (开源隐身 Chromium)",
-                "/Applications/CloakBrowser.app/Contents/MacOS/CloakBrowser",
+                "CloakBrowser.app/Contents/MacOS/CloakBrowser",
             ),
         ];
-        for (kind, name, path) in specs {
-            if Path::new(path).is_file() {
+        for (kind, name, rel_path) in specs {
+            let sys_path = Path::new("/Applications").join(rel_path);
+            let user_path = if home.is_empty() {
+                None
+            } else {
+                Some(Path::new(&home).join("Applications").join(rel_path))
+            };
+            let picked = if sys_path.is_file() {
+                Some(sys_path)
+            } else {
+                user_path.filter(|p| p.is_file())
+            };
+            if let Some(exe) = picked {
                 found.push(InstalledBrowser {
                     kind,
                     name: name.to_owned(),
-                    executable: path.to_owned(),
+                    executable: exe.display().to_string(),
                 });
             }
         }
@@ -355,35 +367,266 @@ pub fn build_firefox_user_js(
     lines.join("\n") + "\n"
 }
 
-fn detect_default_app_command(preset_id: Option<&str>) -> Option<String> {
-    if preset_id != Some("cursor") {
-        return None;
+/// Resolves a user-supplied executable path, transparently unwrapping macOS `.app` bundle
+/// directories (`Foo.app` -> `Foo.app/Contents/MacOS/<binary>`).
+pub fn resolve_app_executable_path(raw: &str) -> Result<PathBuf> {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() {
+        bail!("应用路径不能为空");
     }
+    let path = PathBuf::from(trimmed);
+    if path.is_file() {
+        return Ok(path);
+    }
+    let looks_like_app = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+    if path.is_dir() && looks_like_app {
+        let macos_dir = path.join("Contents").join("MacOS");
+        if macos_dir.is_dir() {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_owned();
+            let mut preferred = Vec::new();
+            if !stem.is_empty() {
+                preferred.push(stem.clone());
+                if stem.eq_ignore_ascii_case("Visual Studio Code") {
+                    preferred.push("Electron".to_owned());
+                    preferred.push("Code".to_owned());
+                }
+            }
+            for cand in preferred {
+                let p = macos_dir.join(&cand);
+                if p.is_file() {
+                    return Ok(p);
+                }
+            }
+            if let Ok(rd) = fs::read_dir(&macos_dir) {
+                let mut files: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_file())
+                    .collect();
+                files.sort();
+                if let Some(first) = files.into_iter().next() {
+                    return Ok(first);
+                }
+            }
+        }
+        bail!("在应用包内未找到可执行文件: {}", path.display());
+    }
+    Ok(path)
+}
+
+fn ide_settings_json_path(app_id: &str) -> Option<PathBuf> {
+    let folder = match app_id {
+        "antigravity" => "Antigravity",
+        "cursor" => "Cursor",
+        "windsurf" => "Windsurf",
+        "vscode" => "Code",
+        _ => return None,
+    };
+    #[cfg(windows)]
+    {
+        let appdata = std::env::var("APPDATA").ok()?;
+        if appdata.trim().is_empty() {
+            return None;
+        }
+        Some(Path::new(&appdata).join(folder).join("User").join("settings.json"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var("HOME").ok()?;
+        if home.trim().is_empty() {
+            return None;
+        }
+        Some(
+            Path::new(&home)
+                .join("Library")
+                .join("Application Support")
+                .join(folder)
+                .join("User")
+                .join("settings.json"),
+        )
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let home = std::env::var("HOME").ok()?;
+        Some(Path::new(&home).join(".config").join(folder).join("User").join("settings.json"))
+    }
+}
+
+fn read_ide_http_proxy(settings_path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(settings_path).ok()?;
+    let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&raw).ok()?;
+    map.get("http.proxy")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Safely updates or clears `"http.proxy"` inside a VS Code-derived IDE `settings.json`.
+/// SAFETY INVARIANT: Never overwrites unparseable JSON/JSONC files with comments; fails cleanly instead.
+pub fn update_ide_http_proxy(settings_path: &Path, proxy_url: Option<&str>) -> Result<()> {
+    let mut map: serde_json::Map<String, serde_json::Value> = if settings_path.exists() {
+        let raw = fs::read_to_string(settings_path)
+            .with_context(|| format!("读取 IDE 配置失败: {}", settings_path.display()))?;
+        if raw.trim().is_empty() {
+            serde_json::Map::new()
+        } else {
+            serde_json::from_str(&raw).map_err(|_| {
+                anyhow::anyhow!(
+                    "检测到 {} 含注释或非标准 JSONC 格式，为避免损坏原配置已取消自动写入；请改用「用固定 IP 一键启动」",
+                    settings_path.display()
+                )
+            })?
+        }
+    } else {
+        serde_json::Map::new()
+    };
+
+    match proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(url) => {
+            map.insert(
+                "http.proxy".to_owned(),
+                serde_json::Value::String(url.to_owned()),
+            );
+        }
+        None => {
+            map.remove("http.proxy");
+        }
+    }
+
+    if let Some(parent) = settings_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let rendered = serde_json::to_string_pretty(&serde_json::Value::Object(map))? + "\n";
+    let tmp = settings_path.with_extension("json.anchorip.tmp");
+    fs::write(&tmp, rendered)
+        .with_context(|| format!("写入临时配置失败: {}", tmp.display()))?;
+    fs::rename(&tmp, settings_path)
+        .with_context(|| format!("原子更新配置失败: {}", settings_path.display()))?;
+    Ok(())
+}
+
+pub fn configure_installed_ide_proxy(app_id: &str, proxy_url: Option<&str>) -> Result<PathBuf> {
+    let path = ide_settings_json_path(app_id)
+        .ok_or_else(|| anyhow::anyhow!("该客户端不支持自动写入 IDE settings.json 代理"))?;
+    update_ide_http_proxy(&path, proxy_url)?;
+    Ok(path)
+}
+
+fn find_ai_app_executable(app_id: &str) -> Option<(PathBuf, String)> {
     #[cfg(windows)]
     {
         let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
         let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_owned());
-        let candidates = [
-            Path::new(&local).join(r"Programs\cursor\Cursor.exe"),
-            Path::new(&pf).join(r"cursor\Cursor.exe"),
-        ];
-        candidates
-            .into_iter()
-            .find(|p| p.is_file())
-            .map(|p| p.display().to_string())
+        let candidates: Vec<PathBuf> = match app_id {
+            "antigravity" => vec![
+                Path::new(&local).join(r"Programs\Antigravity\Antigravity.exe"),
+                Path::new(&pf).join(r"Antigravity\Antigravity.exe"),
+            ],
+            "cursor" => vec![
+                Path::new(&local).join(r"Programs\cursor\Cursor.exe"),
+                Path::new(&pf).join(r"cursor\Cursor.exe"),
+            ],
+            "claude-desktop" => vec![
+                Path::new(&local).join(r"AnthropicClaude\Claude.exe"),
+                Path::new(&local).join(r"Programs\Claude\Claude.exe"),
+                Path::new(&pf).join(r"Claude\Claude.exe"),
+            ],
+            "windsurf" => vec![
+                Path::new(&local).join(r"Programs\Windsurf\Windsurf.exe"),
+                Path::new(&pf).join(r"Windsurf\Windsurf.exe"),
+            ],
+            "vscode" => vec![
+                Path::new(&local).join(r"Programs\Microsoft VS Code\Code.exe"),
+                Path::new(&pf).join(r"Microsoft VS Code\Code.exe"),
+            ],
+            _ => Vec::new(),
+        };
+        let found = candidates.into_iter().find(|p| p.is_file())?;
+        let display = found.display().to_string();
+        Some((found, display))
     }
+
     #[cfg(target_os = "macos")]
     {
-        let p = Path::new("/Applications/Cursor.app/Contents/MacOS/Cursor");
-        if p.is_file() {
-            return Some(p.display().to_string());
+        let home = std::env::var("HOME").unwrap_or_default();
+        let bundle = match app_id {
+            "antigravity" => "Antigravity.app",
+            "cursor" => "Cursor.app",
+            "claude-desktop" => "Claude.app",
+            "windsurf" => "Windsurf.app",
+            "vscode" => "Visual Studio Code.app",
+            _ => return None,
+        };
+        let mut dirs = vec![PathBuf::from("/Applications")];
+        if !home.is_empty() {
+            dirs.push(Path::new(&home).join("Applications"));
+        }
+        for d in dirs {
+            let app_dir = d.join(bundle);
+            if app_dir.is_dir()
+                && let Ok(exe) = resolve_app_executable_path(&app_dir.display().to_string())
+                && exe.is_file()
+            {
+                return Some((exe, app_dir.display().to_string()));
+            }
         }
         None
     }
+
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
+        let _ = app_id;
         None
     }
+}
+
+pub fn discover_installed_ai_apps() -> Vec<InstalledAiApp> {
+    let specs = [
+        ("antigravity", "Google Antigravity (反重力)", true),
+        ("cursor", "Cursor IDE", true),
+        ("claude-desktop", "Claude Desktop", false),
+        ("windsurf", "Windsurf IDE", true),
+        ("vscode", "VS Code", true),
+    ];
+    let mut found = Vec::new();
+    for (app_id, name, supports_ide_settings) in specs {
+        if let Some((exe, display_path)) = find_ai_app_executable(app_id) {
+            let ide_proxy_value = if supports_ide_settings {
+                ide_settings_json_path(app_id).and_then(|p| read_ide_http_proxy(&p))
+            } else {
+                None
+            };
+            found.push(InstalledAiApp {
+                app_id: app_id.to_owned(),
+                name: name.to_owned(),
+                executable: exe.display().to_string(),
+                display_path,
+                supports_ide_settings,
+                ide_proxy_configured: ide_proxy_value.is_some(),
+                ide_proxy_value,
+            });
+        }
+    }
+    found
+}
+
+fn detect_default_app_command(preset_id: Option<&str>) -> Option<String> {
+    let app_id = match preset_id? {
+        "antigravity" => "antigravity",
+        "cursor" => "cursor",
+        "claude-desktop" => "claude-desktop",
+        "windsurf" => "windsurf",
+        "vscode" => "vscode",
+        _ => return None,
+    };
+    find_ai_app_executable(app_id).map(|(exe, _)| exe.display().to_string())
 }
 
 pub fn workspace_profile_dir(workspace_id: &str) -> Result<PathBuf> {
@@ -643,7 +886,8 @@ pub fn launch_workspace_with_overrides(
                     anyhow::anyhow!("未填写应用可执行路径或命令，请先点击该工作空间的「编辑」填写路径")
                 })?;
 
-            let mut cmd = Command::new(exe);
+            let resolved_exe = resolve_app_executable_path(exe)?;
+            let mut cmd = Command::new(&resolved_exe);
             if let Some(dir) = ws
                 .project_dir
                 .as_deref()
@@ -658,11 +902,15 @@ pub fn launch_workspace_with_overrides(
             cmd.env("HTTP_PROXY", &proxy_http)
                 .env("HTTPS_PROXY", &proxy_http)
                 .env("ALL_PROXY", &proxy_socks)
+                .env("http_proxy", &proxy_http)
+                .env("https_proxy", &proxy_http)
+                .env("all_proxy", &proxy_socks)
                 .env("NO_PROXY", "127.0.0.1,localhost")
+                .env("no_proxy", "127.0.0.1,localhost")
                 .arg(format!("--proxy-server={proxy_http}"));
             let child = cmd
                 .spawn()
-                .with_context(|| format!("启动应用失败: {exe}"))?;
+                .with_context(|| format!("启动应用失败: {}", resolved_exe.display()))?;
             Ok((
                 Some(child.id()),
                 format!(
@@ -1186,6 +1434,46 @@ mod tests {
         assert!(freed >= 4096);
         assert!(!cache_dir.exists());
         assert!(cookie_file.exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolves_macos_app_bundle_to_inner_binary() {
+        let tmp = std::env::temp_dir().join(format!("anchor_app_bundle_{}", uuid::Uuid::new_v4().simple()));
+        let bundle = tmp.join("Antigravity.app");
+        let macos_bin = bundle.join("Contents/MacOS/Antigravity");
+        fs::create_dir_all(macos_bin.parent().unwrap()).unwrap();
+        fs::write(&macos_bin, b"binary").unwrap();
+
+        let resolved = resolve_app_executable_path(&bundle.display().to_string()).unwrap();
+        assert_eq!(resolved, macos_bin);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ide_http_proxy_round_trips_and_refuses_jsonc_corruption() {
+        let tmp = std::env::temp_dir().join(format!("anchor_ide_cfg_{}", uuid::Uuid::new_v4().simple()));
+        let settings = tmp.join("User/settings.json");
+
+        // Create -> set -> clear
+        update_ide_http_proxy(&settings, Some("http://127.0.0.1:18100")).unwrap();
+        assert_eq!(read_ide_http_proxy(&settings).as_deref(), Some("http://127.0.0.1:18100"));
+        update_ide_http_proxy(&settings, None).unwrap();
+        assert_eq!(read_ide_http_proxy(&settings), None);
+
+        // Preserve unrelated keys
+        fs::write(&settings, r#"{"editor.fontSize":14,"workbench.colorTheme":"Dark"}"#).unwrap();
+        update_ide_http_proxy(&settings, Some("http://127.0.0.1:18101")).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(saved["editor.fontSize"], 14);
+        assert_eq!(saved["http.proxy"], "http://127.0.0.1:18101");
+
+        // Refuse to corrupt JSONC with comments
+        let jsonc = "{\n  // user comment\n  \"editor.fontSize\": 15,\n}\n";
+        fs::write(&settings, jsonc).unwrap();
+        assert!(update_ide_http_proxy(&settings, Some("http://127.0.0.1:18100")).is_err());
+        assert_eq!(fs::read_to_string(&settings).unwrap(), jsonc);
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

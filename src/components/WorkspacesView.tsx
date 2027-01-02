@@ -29,6 +29,7 @@ import {
   X,
 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
+import { CHROME_STORE_URL, EDGE_STORE_URL, FIREFOX_STORE_URL, openExternal } from '../api'
 import { actionMenuStyle, listenForMenuDismiss, type ActionMenuStyle } from '../utils/action-menu'
 import { maskFreeTextIpsAndPorts, maskIpDisplay } from '../data/geo-places'
 import {
@@ -112,6 +113,9 @@ export function WorkspacesView({
   masked = false,
   subTab,
   onSubTabChange,
+  focusMode = 'all',
+  onGoAiApps,
+  onStartBrowserPairing,
   onSaveWorkspace,
   onDeleteWorkspace,
   onLaunch,
@@ -151,6 +155,9 @@ export function WorkspacesView({
   masked?: boolean
   subTab: RoutingSubTab
   onSubTabChange: (tab: RoutingSubTab) => void
+  focusMode?: 'all' | 'browser-rules' | 'isolated'
+  onGoAiApps?: () => void
+  onStartBrowserPairing?: () => void
   onSaveWorkspace: (ws: WorkspaceConfig) => Promise<void>
   onDeleteWorkspace: (id: string) => Promise<void>
   onLaunch: (id: string) => void
@@ -700,67 +707,193 @@ export function WorkspacesView({
   const menuWs = menuState ? config.workspaces.find((w) => w.id === menuState.wsId) ?? null : null
   const menuWsLine = menuWs ? activeLines.find((l) => l.id === menuWs.lineId) ?? null : null
   const pacUrl = `http://127.0.0.1:${config.localApiPort || 18199}/proxy.pac`
+  const effectiveSubTab: RoutingSubTab =
+    focusMode === 'browser-rules'
+      ? 'pac'
+      : focusMode === 'isolated'
+        ? 'isolated'
+        : subTab
+  const hasDesktopAiSiteTicked =
+    config.pacRules.some(
+      (r) =>
+        r.enabled &&
+        (r.domain.includes('antigravity') ||
+          r.domain.includes('cloudcode-pa') ||
+          r.domain.includes('cursor.') ||
+          r.domain.includes('claude.ai') ||
+          r.domain.includes('anthropic.com')),
+    )
 
   return (
     <div className="stack" style={{ overflowWrap: 'anywhere' }}>
-      {/* GitHub Signature UnderlineNav (Coral Active Bar) */}
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 12,
-          flexWrap: 'wrap',
-          borderBottom: '1px solid var(--gh-border)',
-        }}
-      >
-        <div className="gh-underline-nav" role="tablist" style={{ borderBottom: 'none' }}>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subTab === 'pac'}
-            className={`gh-underline-tab ${subTab === 'pac' ? 'active' : ''}`}
-            onClick={() => onSubTabChange('pac')}
-          >
-            <Layers size={14} />
-            <span>{bi('网站与 IP 勾选分流', 'Website & IP Checklist')}</span>
-            <span className="gh-counter">{checkedSitePresetCount + customPacRules.length}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subTab === 'isolated'}
-            className={`gh-underline-tab ${subTab === 'isolated' ? 'active' : ''}`}
-            onClick={() => onSubTabChange('isolated')}
-          >
-            <Globe size={14} />
-            <span>{bi('独立隔离浏览器 & 终端', 'Isolated Browsers & CLI')}</span>
-            <span className="gh-counter">{config.workspaces.length}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subTab === 'apps'}
-            className={`gh-underline-tab ${subTab === 'apps' ? 'active' : ''}`}
-            onClick={() => onSubTabChange('apps')}
-          >
-            <AppWindow size={14} />
-            <span>{bi('桌面软件勾选转发', 'Desktop App Checklist')}</span>
-            <span className="gh-counter">{config.appRoutes.length}</span>
-          </button>
+      {/* GitHub Signature UnderlineNav (shown only in legacy unified 'all' mode) */}
+      {focusMode === 'all' && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            flexWrap: 'wrap',
+            borderBottom: '1px solid var(--gh-border)',
+          }}
+        >
+          <div className="gh-underline-nav" role="tablist" style={{ borderBottom: 'none' }}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveSubTab === 'pac'}
+              className={`gh-underline-tab ${effectiveSubTab === 'pac' ? 'active' : ''}`}
+              onClick={() => onSubTabChange('pac')}
+            >
+              <Layers size={14} />
+              <span>{bi('网站与 IP 勾选分流', 'Website & IP Checklist')}</span>
+              <span className="gh-counter">{checkedSitePresetCount + customPacRules.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveSubTab === 'isolated'}
+              className={`gh-underline-tab ${effectiveSubTab === 'isolated' ? 'active' : ''}`}
+              onClick={() => onSubTabChange('isolated')}
+            >
+              <Globe size={14} />
+              <span>{bi('独立隔离浏览器 & 终端', 'Isolated Browsers & CLI')}</span>
+              <span className="gh-counter">{config.workspaces.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveSubTab === 'apps'}
+              className={`gh-underline-tab ${effectiveSubTab === 'apps' ? 'active' : ''}`}
+              onClick={() => onSubTabChange('apps')}
+            >
+              <AppWindow size={14} />
+              <span>{bi('桌面软件勾选转发', 'Desktop App Checklist')}</span>
+              <span className="gh-counter">{config.appRoutes.length}</span>
+            </button>
+          </div>
+          <span className="muted" style={{ fontSize: 11.5, paddingBottom: 6 }}>
+            {effectiveSubTab === 'pac'
+              ? bi('最轻最常用：勾选常用网站或填 IP/CIDR 即在日常浏览器生效', 'Lightest mode: tick sites or add IPs/CIDRs for your regular browser')
+              : effectiveSubTab === 'isolated'
+                ? bi('多店铺/多账号防串号：独立 Cookie、防 WebRTC 泄漏、自动对时区', 'Multi-account isolation: separate Cookies, WebRTC lock & timezone alignment')
+                : bi('让 Cursor / Telegram / Discord 等桌面软件走固定 IP', 'Route native desktop apps through fixed IP')}
+          </span>
         </div>
-        <span className="muted" style={{ fontSize: 11.5, paddingBottom: 6 }}>
-          {subTab === 'pac'
-            ? bi('最轻最常用：勾选常用网站或填 IP/CIDR 即在日常浏览器生效', 'Lightest mode: tick sites or add IPs/CIDRs for your regular browser')
-            : subTab === 'isolated'
-              ? bi('多店铺/多账号防串号：独立 Cookie、防 WebRTC 泄漏、自动对时区', 'Multi-account isolation: separate Cookies, WebRTC lock & timezone alignment')
-              : bi('让 Cursor / Telegram / Discord 等桌面软件走固定 IP', 'Route native desktop apps through fixed IP')}
-        </span>
-      </div>
+      )}
 
       {/* Sub-Tab 1 (DEFAULT): V2.4-Inspired Website & IP Checkbox Wall */}
-      {subTab === 'pac' && (
+      {effectiveSubTab === 'pac' && (
         <div className="stack" style={{ gap: 14, width: '100%' }}>
+          {focusMode === 'browser-rules' && (
+            <section
+              className="gh-box"
+              style={{
+                borderColor: state.extensionStatus?.online
+                  ? 'var(--gh-success-border)'
+                  : 'var(--gh-warn-border)',
+              }}
+            >
+              <div
+                className="gh-box-body"
+                style={{
+                  background: state.extensionStatus?.online
+                    ? 'var(--gh-success-tint)'
+                    : 'var(--gh-warn-bg)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 9,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
+                    <span className={`dot ${state.extensionStatus?.online ? 'dot-ok' : 'dot-warn'}`} />
+                    <strong style={{ fontSize: 13 }}>
+                      {state.extensionStatus?.online
+                        ? bi(
+                            `日常浏览器扩展已连接 (${state.extensionStatus.connectedBrowsers.join(', ') || 'online'})`,
+                            `Browser extension connected (${state.extensionStatus.connectedBrowsers.join(', ') || 'online'})`,
+                          )
+                        : bi(
+                            '未检测到浏览器扩展连接 — 仅勾选下方网站不会在日常浏览器生效！',
+                            'Browser extension not connected — ticked sites will NOT route until paired!',
+                          )}
+                    </strong>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    {onStartBrowserPairing && (
+                      <button
+                        type="button"
+                        className="btn btn-emerald btn-sm"
+                        disabled={busy !== null}
+                        onClick={onStartBrowserPairing}
+                      >
+                        {bi('⚡ 一键免码配对浏览器', '⚡ 1-Click Pair Browser')}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() =>
+                        onCopyText(
+                          `${config.localApiPort || 18199}:${config.apiToken}`,
+                          bi('已复制插件连接码（也可在「设置 → 浏览器扩展配对」随时查看）', 'Copied extension pairing code'),
+                        )
+                      }
+                    >
+                      <Copy size={12} />
+                      {bi('复制插件连接码', 'Copy Code')}
+                    </button>
+                  </div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', fontSize: 11.5 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <span className="muted">{bi('官方商店安装：', 'Official stores:')}</span>
+                    <button type="button" className="btn btn-sm btn-ghost" style={{ height: 24, padding: '0 8px' }} onClick={() => void openExternal(CHROME_STORE_URL)}>
+                      <ExternalLink size={11} /> Chrome
+                    </button>
+                    <button type="button" className="btn btn-sm btn-ghost" style={{ height: 24, padding: '0 8px' }} onClick={() => void openExternal(EDGE_STORE_URL)}>
+                      <ExternalLink size={11} /> Edge
+                    </button>
+                    <button type="button" className="btn btn-sm btn-ghost" style={{ height: 24, padding: '0 8px' }} onClick={() => void openExternal(FIREFOX_STORE_URL)}>
+                      <ExternalLink size={11} /> Firefox AMO
+                    </button>
+                  </div>
+                  <span className="muted">
+                    {bi(
+                      'macOS Safari 不支持 PAC 扩展分流，请改用「多账号隔离空间」启动独立窗口。',
+                      'Safari lacks PAC extension support; use Isolated Workspaces instead.',
+                    )}
+                  </span>
+                </div>
+              </div>
+            </section>
+          )}
+
+          {focusMode === 'browser-rules' && hasDesktopAiSiteTicked && onGoAiApps && (
+            <div
+              className="gh-callout gh-callout-info"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                flexWrap: 'wrap',
+              }}
+            >
+              <span>
+                {bi(
+                  '提示：下方勾选仅对浏览器网页生效；若要让反重力 (Google Antigravity) / Cursor / Claude 桌面客户端走固定 IP，请前往「AI 客户端与开发」一键接管。',
+                  'Note: Ticked rules only apply to browser tabs. To route Google Antigravity, Cursor, or Claude Desktop, use AI Clients & Dev.',
+                )}
+              </span>
+              <button type="button" className="btn btn-primary btn-sm" onClick={onGoAiApps}>
+                {bi('前往 AI 客户端接管 →', 'Open AI Clients & Dev →')}
+              </button>
+            </div>
+          )}
+
           <SmartRouterBar
             settings={
               config.smartRouter ?? {
@@ -1341,7 +1474,7 @@ export function WorkspacesView({
       )}
 
       {/* Sub-Tab 2: Isolated Browser & Terminal Workspaces */}
-      {subTab === 'isolated' && (
+      {effectiveSubTab === 'isolated' && (
         <section className="gh-box">
           <div className="gh-box-header">
             <h3 className="gh-box-title">
@@ -1648,7 +1781,7 @@ export function WorkspacesView({
       )}
 
       {/* Sub-Tab 3: Pre-Built 16 Desktop App Checkbox Wall + Custom .exe */}
-      {subTab === 'apps' && (
+      {effectiveSubTab === 'apps' && (
         <div className="stack" style={{ gap: 14, width: '100%' }}>
           <section className="gh-box">
             <div className="gh-box-body" style={{ background: 'var(--gh-subtle)' }}>

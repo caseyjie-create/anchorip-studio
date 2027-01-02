@@ -9,6 +9,7 @@ mod backup;
 mod batch_verify;
 mod cookie_bridge;
 mod dashboard_delta;
+mod extension_pairing;
 mod health;
 mod hotkey;
 mod launcher;
@@ -42,13 +43,14 @@ mod vps_deploy;
 use anchor_gateway::{
     AuditTarget, ChainMode, ConnectionRecord, DomainGuardMode, DomainGuardPolicies, GatewayManager,
     LineGateState, LineRuntimeSnapshot, LineSpec, ProcessBypassAudit, ProxyEndpoint,
-    audit_processes_for_bypasses, is_pid_alive,
+    RunningAppRadarItem, audit_processes_for_bypasses, is_pid_alive, scan_known_running_apps,
 };
 use app_router::AppRouterStatus;
 use chrono::{DateTime, Local, NaiveDate, Utc};
 use health::{HealthSample, HealthStore, LineHealthSummary};
 use model::{
-    AlertSettings, AppRouteBinding, FixedLineConfig, GuardEvent, InstalledBrowser, PacRule,
+    AlertSettings, AppRouteBinding, ExtensionStatusSummary, FixedLineConfig, GuardEvent,
+    InstalledAiApp, InstalledBrowser, PacRule, PendingExtensionPairingPrompt,
     PreverifiedBatchImportItem, ProbeReport, ProtectionMode, RuntimePaths, SiteCheckResult,
     StudioConfig, UpstreamHealth, UpstreamSettings, WorkspaceConfig, WorkspaceRuntimeInfo,
 };
@@ -69,6 +71,8 @@ const BROWSER_CACHE_TTL: Duration = Duration::from_secs(60);
 const LAN_IP_CACHE_TTL: Duration = Duration::from_secs(30);
 const PROFILE_SIZE_CACHE_TTL: Duration = Duration::from_secs(60);
 const BYPASS_AUDIT_CACHE_TTL: Duration = Duration::from_secs(4);
+const RUNNING_APP_RADAR_CACHE_TTL: Duration = Duration::from_secs(6);
+const AI_APPS_CACHE_TTL: Duration = Duration::from_secs(15);
 const ACTIVE_USAGE_FLUSH_SECS: u64 = 60;
 const UPSTREAM_OFFLINE_RETRY_SECS: u64 = 20;
 
@@ -108,6 +112,9 @@ pub(crate) struct AppState {
     pub(crate) cached_profile_footprints: RwLock<HashMap<String, ProfileFootprintEntry>>,
     pub(crate) tracked_workspaces: RwLock<HashMap<String, TrackedWorkspaceEntry>>,
     pub(crate) cached_bypass_audits: RwLock<Option<(Instant, Vec<ProcessBypassAudit>)>>,
+    pub(crate) cached_running_app_radar: RwLock<Option<(Instant, Vec<RunningAppRadarItem>)>>,
+    pub(crate) cached_ai_apps: RwLock<Option<(Instant, Vec<InstalledAiApp>)>>,
+    pub(crate) extension_pairing: Arc<extension_pairing::ExtensionPairingState>,
     pub(crate) catalog: RwLock<providers::CatalogRuntimeState>,
     pub(crate) catalog_refresh_lock: tokio::sync::Mutex<()>,
     pub(crate) telemetry: RwLock<telemetry::TelemetryStore>,
@@ -403,6 +410,9 @@ impl AppState {
             cached_profile_footprints: RwLock::new(HashMap::new()),
             tracked_workspaces: RwLock::new(HashMap::new()),
             cached_bypass_audits: RwLock::new(None),
+            cached_running_app_radar: RwLock::new(None),
+            cached_ai_apps: RwLock::new(None),
+            extension_pairing: Arc::new(extension_pairing::ExtensionPairingState::new()),
             catalog: RwLock::new(providers::load_initial_state()),
             catalog_refresh_lock: tokio::sync::Mutex::new(()),
             telemetry: RwLock::new(initial_telemetry),
@@ -1496,6 +1506,10 @@ struct DashboardState {
     sticky_countdowns: Vec<sticky::StickyCountdownInfo>,
     remote_panel_listening: bool,
     temp_routes: Vec<anchor_gateway::SmartRouteRule>,
+    running_app_radar: Vec<RunningAppRadarItem>,
+    installed_ai_apps: Vec<InstalledAiApp>,
+    extension_status: ExtensionStatusSummary,
+    pending_pairings: Vec<PendingExtensionPairingPrompt>,
 }
 
 fn has_verifying_lines(state: &Arc<AppState>) -> bool {
@@ -1977,6 +1991,70 @@ async fn get_dashboard_state(state: State<'_, Arc<AppState>>) -> Result<Dashboar
     }
 
     let bypass_audits = run_bypass_audit_cached(&state, &cfg, false).await;
+    let is_window_visible = state
+        .app_handle
+        .read()
+        .as_ref()
+        .and_then(|app| app.get_webview_window("main"))
+        .and_then(|win| win.is_visible().ok())
+        .unwrap_or(true);
+    let running_app_radar = {
+        let cached_opt = state
+            .cached_running_app_radar
+            .read()
+            .as_ref()
+            .map(|(ts, list)| (ts.elapsed(), list.clone()));
+        match cached_opt {
+            Some((age, list)) if !is_window_visible || age < RUNNING_APP_RADAR_CACHE_TTL => list,
+            _ if !is_window_visible => Vec::new(),
+            _ => {
+                let mut anchor_ports: Vec<u16> = cfg
+                    .lines
+                    .iter()
+                    .filter(|l| !l.standby && l.local_port > 0)
+                    .map(|l| l.local_port)
+                    .collect();
+                let sr_snap = state.gateway.smart_router_snapshot();
+                if sr_snap.listening && sr_snap.listen_port > 0 {
+                    anchor_ports.push(sr_snap.listen_port);
+                }
+                for lease in state.agent_leases.list(&state.gateway) {
+                    if lease.lease_proxy_port > 0 {
+                        anchor_ports.push(lease.lease_proxy_port);
+                    }
+                }
+                let api_port = cfg.local_api_port;
+                let fresh = tokio::task::spawn_blocking(move || {
+                    scan_known_running_apps(&anchor_ports, api_port)
+                })
+                .await
+                .unwrap_or_default();
+                *state.cached_running_app_radar.write() = Some((Instant::now(), fresh.clone()));
+                fresh
+            }
+        }
+    };
+    let installed_ai_apps = {
+        let cached = state
+            .cached_ai_apps
+            .read()
+            .as_ref()
+            .filter(|(ts, _)| ts.elapsed() < AI_APPS_CACHE_TTL)
+            .map(|(_, list)| list.clone());
+        match cached {
+            Some(list) => list,
+            None => {
+                let discovered =
+                    tokio::task::spawn_blocking(launcher::discover_installed_ai_apps)
+                        .await
+                        .unwrap_or_default();
+                *state.cached_ai_apps.write() = Some((Instant::now(), discovered.clone()));
+                discovered
+            }
+        }
+    };
+    let extension_status = state.extension_pairing.summary();
+    let pending_pairings = state.extension_pairing.pending_prompts();
     let all_conns = state
         .gateway
         .recent_connections(anchor_gateway::manager::MAX_RECENT_CONNECTIONS);
@@ -2144,7 +2222,231 @@ async fn get_dashboard_state(state: State<'_, Arc<AppState>>) -> Result<Dashboar
         sticky_countdowns,
         remote_panel_listening,
         temp_routes,
+        running_app_radar,
+        installed_ai_apps,
+        extension_status,
+        pending_pairings,
     })
+}
+
+#[tauri::command]
+fn create_browser_pairing_url(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    let port = {
+        let p = state.config.read().local_api_port;
+        if p == 0 { 18199 } else { p }
+    };
+    let ticket = state.extension_pairing.create_ticket();
+    Ok(format!("http://127.0.0.1:{port}/pair#ticket={ticket}"))
+}
+
+#[tauri::command]
+fn approve_extension_pairing(
+    state: State<'_, Arc<AppState>>,
+    request_id: String,
+) -> Result<(), String> {
+    if state.extension_pairing.approve_request(&request_id) {
+        Ok(())
+    } else {
+        Err("配对请求已过期或已处理 / Pairing request expired".to_owned())
+    }
+}
+
+#[tauri::command]
+fn reject_extension_pairing(
+    state: State<'_, Arc<AppState>>,
+    request_id: String,
+) -> Result<(), String> {
+    let _ = state.extension_pairing.reject_request(&request_id);
+    Ok(())
+}
+
+async fn enable_smart_router_for_local_client(state: &Arc<AppState>) -> u16 {
+    let port = {
+        let mut cfg = state.config.write();
+        let port = if cfg.smart_router.listen_port == 0 {
+            anchor_gateway::DEFAULT_SMART_ROUTER_PORT
+        } else {
+            cfg.smart_router.listen_port
+        };
+        if !cfg.smart_router.enabled {
+            cfg.smart_router.enabled = true;
+            cfg.smart_router.listen_port = port;
+            let _ = storage::save_config(&cfg);
+        }
+        port
+    };
+    let _ = state.sync_smart_router().await;
+    port
+}
+
+#[tauri::command]
+async fn launch_ai_client_fixed_ip(
+    state: State<'_, Arc<AppState>>,
+    app_id: String,
+    line_id: Option<String>,
+    use_smart_router: Option<bool>,
+) -> Result<String, String> {
+    let clean_id = app_id.trim().to_ascii_lowercase();
+    let apps = tokio::task::spawn_blocking(launcher::discover_installed_ai_apps)
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(app) = apps.into_iter().find(|a| a.app_id == clean_id) else {
+        return Err("未在本机自动检测到该 AI 客户端，请在「多账号隔离空间」手动指定路径".to_owned());
+    };
+    let use_sr = use_smart_router.unwrap_or(false);
+    let chosen_line = {
+        let cfg = state.config.read();
+        if let Some(ref want_id) = line_id
+            && !want_id.trim().is_empty()
+        {
+            cfg.lines
+                .iter()
+                .find(|l| l.id == want_id.trim() && !l.standby && l.local_port > 0)
+                .cloned()
+        } else {
+            cfg.lines
+                .iter()
+                .find(|l| l.enabled && !l.standby && l.local_port > 0)
+                .cloned()
+        }
+    }
+    .ok_or_else(|| "请先在「固定 IP 池」添加并启用至少一条固定住宅 IP 专线".to_owned())?;
+
+    let proxy_port = if use_sr {
+        enable_smart_router_for_local_client(&state).await
+    } else {
+        let snap = state
+            .gateway
+            .snapshots()
+            .into_iter()
+            .find(|s| s.line_id == chosen_line.id);
+        if snap.as_ref().is_some_and(|s| s.gate_state == LineGateState::PausedByLock) {
+            return Err(format!(
+                "专线「{}」当前因 IP 漂移处于熔断保护中，已拒绝启动以防泄漏",
+                chosen_line.name
+            ));
+        }
+        chosen_line.local_port
+    };
+
+    let ws_id = format!("ai_client_{}", clean_id.replace('-', "_"));
+    let synthetic_ws = WorkspaceConfig {
+        id: ws_id.clone(),
+        name: app.name.clone(),
+        kind: model::WorkspaceKind::App,
+        line_id: chosen_line.id.clone(),
+        preset_id: Some(clean_id.clone()),
+        category: Some("ai".to_owned()),
+        browser: None,
+        startup_urls: Vec::new(),
+        project_dir: None,
+        app_command: Some(app.executable.clone()),
+        preflight_check: false,
+        block_webrtc_leak: false,
+        disable_quic: false,
+        align_timezone_lang: false,
+        cdp_enabled: false,
+        cdp_port: None,
+        custom_browser_path: None,
+        created_at: Utc::now(),
+    };
+    let mut eff_line = chosen_line.clone();
+    eff_line.local_port = proxy_port;
+    let exe_name = app.name.clone();
+    let (pid_opt, msg) = tokio::task::spawn_blocking(move || {
+        launcher::launch_workspace_with_overrides(
+            &synthetic_ws,
+            &eff_line,
+            None,
+            Some(proxy_port),
+            None,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+
+    if let Some(pid) = pid_opt {
+        state.tracked_workspaces.write().insert(
+            ws_id,
+            (
+                pid,
+                exe_name,
+                chosen_line.id.clone(),
+                chosen_line.name.clone(),
+                proxy_port,
+                None,
+                Utc::now(),
+            ),
+        );
+    }
+    *state.cached_running_app_radar.write() = None;
+    Ok(msg)
+}
+
+#[tauri::command]
+async fn configure_ide_proxy_settings(
+    state: State<'_, Arc<AppState>>,
+    app_id: String,
+    proxy_url: Option<String>,
+) -> Result<String, String> {
+    let clean_id = app_id.trim().to_ascii_lowercase();
+    let cleaned_url = proxy_url
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if let Some(ref url) = cleaned_url {
+        let lower = url.to_ascii_lowercase();
+        let sr_port = state.config.read().smart_router.listen_port;
+        if lower.contains(":18100") || (sr_port > 0 && lower.contains(&format!(":{sr_port}"))) {
+            let _ = enable_smart_router_for_local_client(&state).await;
+        }
+    }
+    let id_clone = clean_id.clone();
+    let url_clone = cleaned_url.clone();
+    let path = tokio::task::spawn_blocking(move || {
+        launcher::configure_installed_ide_proxy(&id_clone, url_clone.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    *state.cached_ai_apps.write() = None;
+    if let Some(url) = cleaned_url {
+        Ok(format!("已将代理 {url} 写入 {}", path.display()))
+    } else {
+        Ok(format!("已清除 {} 中的 http.proxy（恢复默认）", path.display()))
+    }
+}
+
+#[tauri::command]
+async fn refresh_running_app_radar(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<RunningAppRadarItem>, String> {
+    *state.cached_running_app_radar.write() = None;
+    *state.cached_ai_apps.write() = None;
+    let cfg = state.config.read().clone();
+    let mut anchor_ports: Vec<u16> = cfg
+        .lines
+        .iter()
+        .filter(|l| !l.standby && l.local_port > 0)
+        .map(|l| l.local_port)
+        .collect();
+    let sr_snap = state.gateway.smart_router_snapshot();
+    if sr_snap.listening && sr_snap.listen_port > 0 {
+        anchor_ports.push(sr_snap.listen_port);
+    }
+    for lease in state.agent_leases.list(&state.gateway) {
+        if lease.lease_proxy_port > 0 {
+            anchor_ports.push(lease.lease_proxy_port);
+        }
+    }
+    let api_port = cfg.local_api_port;
+    let fresh = tokio::task::spawn_blocking(move || {
+        scan_known_running_apps(&anchor_ports, api_port)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    *state.cached_running_app_radar.write() = Some((Instant::now(), fresh.clone()));
+    Ok(fresh)
 }
 
 #[tauri::command]
@@ -9991,6 +10293,12 @@ pub fn run() {
             audit_process_bypasses,
             check_lan_firewall_status,
             download_and_install_update,
+            create_browser_pairing_url,
+            approve_extension_pairing,
+            reject_extension_pairing,
+            launch_ai_client_fixed_ip,
+            configure_ide_proxy_settings,
+            refresh_running_app_radar,
         ])
         .build(context)
         .expect("error while building AnchorIP Studio")

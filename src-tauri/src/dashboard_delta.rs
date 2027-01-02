@@ -131,7 +131,11 @@ impl DashboardCache {
             d.report("roiSummary", s.roi_summary, |v| &mut v.computed_at)?;
             d.field("stickyCountdowns", &s.sticky_countdowns)?;
             d.field("remotePanelListening", &s.remote_panel_listening)?;
-            d.field("tempRoutes", &s.temp_routes)
+            d.field("tempRoutes", &s.temp_routes)?;
+            d.field("runningAppRadar", &s.running_app_radar)?;
+            d.field("installedAiApps", &s.installed_ai_apps)?;
+            d.field("extensionStatus", &s.extension_status)?;
+            d.field("pendingPairings", &s.pending_pairings)
         })
     }
 }

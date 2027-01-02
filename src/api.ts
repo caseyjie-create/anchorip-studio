@@ -45,6 +45,7 @@ import type {
   RemotePanelPairInfo,
   RemoteRoutingPresets,
   RouteVerifyResult,
+  RunningAppRadarItem,
   SceneRoutine,
   SiteCheckResult,
   SmartRouteRule,
@@ -67,6 +68,13 @@ import type {
   WorkspaceSnapshotMeta,
   WslBridgeSnippet,
 } from './types'
+
+export const CHROME_STORE_URL =
+  'https://chromewebstore.google.com/detail/kdpogkpgcchbcicaajdnbofbdhndmjph'
+export const EDGE_STORE_URL =
+  'https://microsoftedge.microsoft.com/addons/detail/lhnegbihpbapcfdmopedepihpfmchapl'
+export const FIREFOX_STORE_URL =
+  'https://addons.mozilla.org/firefox/addon/anchorip-container-router/'
 
 export const isTauri = () =>
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
@@ -709,7 +717,7 @@ export async function previewTelemetryPayload(): Promise<L2TelemetryPayload> {
       schemaVersion: 2,
       deviceHash: '9f84c2a17e0d5b31a6c8e412',
       installCohortDate: '2026-12-25',
-      appVersion: '1.3.4',
+      appVersion: '1.3.5',
       buildChannel: 'official',
       os: 'windows',
       arch: 'x86_64',
@@ -2751,6 +2759,85 @@ let previewState: DashboardState = {
     },
     updatedAt: new Date().toISOString(),
   },
+  runningAppRadar: [
+    {
+      appId: 'antigravity',
+      displayName: 'Google Antigravity',
+      category: 'ai_client',
+      rootPid: 19412,
+      processCount: 4,
+      viaAnchorCount: 0,
+      bypassCount: 3,
+      anchorPorts: [],
+      status: 'bypassing_direct',
+    },
+    {
+      appId: 'chrome',
+      displayName: 'Google Chrome',
+      category: 'browser',
+      rootPid: 9812,
+      processCount: 6,
+      viaAnchorCount: 5,
+      bypassCount: 0,
+      anchorPorts: [18101],
+      status: 'routed_fixed_ip',
+    },
+    {
+      appId: 'cursor',
+      displayName: 'Cursor IDE',
+      category: 'ai_client',
+      rootPid: 16204,
+      processCount: 3,
+      viaAnchorCount: 2,
+      bypassCount: 0,
+      anchorPorts: [18101],
+      status: 'routed_fixed_ip',
+    },
+  ],
+  installedAiApps: [
+    {
+      appId: 'antigravity',
+      name: 'Google Antigravity',
+      executable: 'C:\\Users\\demo\\AppData\\Local\\Programs\\Antigravity\\Antigravity.exe',
+      displayPath: 'Antigravity\\Antigravity.exe',
+      supportsIdeSettings: true,
+      ideProxyConfigured: false,
+      ideProxyValue: null,
+    },
+    {
+      appId: 'cursor',
+      name: 'Cursor IDE',
+      executable: 'C:\\Users\\demo\\AppData\\Local\\Programs\\Cursor\\Cursor.exe',
+      displayPath: 'Cursor\\Cursor.exe',
+      supportsIdeSettings: true,
+      ideProxyConfigured: true,
+      ideProxyValue: 'http://127.0.0.1:18100',
+    },
+    {
+      appId: 'claude-desktop',
+      name: 'Claude Desktop',
+      executable: 'C:\\Users\\demo\\AppData\\Local\\AnthropicClaude\\Claude.exe',
+      displayPath: 'AnthropicClaude\\Claude.exe',
+      supportsIdeSettings: false,
+      ideProxyConfigured: false,
+      ideProxyValue: null,
+    },
+    {
+      appId: 'vscode',
+      name: 'VS Code',
+      executable: 'C:\\Users\\demo\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe',
+      displayPath: 'Microsoft VS Code\\Code.exe',
+      supportsIdeSettings: true,
+      ideProxyConfigured: false,
+      ideProxyValue: null,
+    },
+  ],
+  extensionStatus: {
+    everConnected: true,
+    online: true,
+    connectedBrowsers: ['chrome-mv3'],
+  },
+  pendingPairings: [],
 }
 
 export async function allowDomainGuardHost(
@@ -3563,4 +3650,96 @@ export async function savePanicHotkey(hotkey: string | null): Promise<string | n
     return hotkey
   }
   return invoke<string | null>('save_panic_hotkey', { hotkey })
+}
+
+export async function createBrowserPairingUrl(): Promise<string> {
+  if (!isTauri()) {
+    const port = previewState.config.localApiPort || 18199
+    return `http://127.0.0.1:${port}/pair#ticket=preview_ticket`
+  }
+  return invoke<string>('create_browser_pairing_url')
+}
+
+export async function startOneClickBrowserPairing(): Promise<string> {
+  const url = await createBrowserPairingUrl()
+  if (isTauri()) {
+    await openExternal(url)
+  }
+  return url
+}
+
+export async function approveExtensionPairing(requestId: string): Promise<void> {
+  if (!isTauri()) {
+    previewState = {
+      ...previewState,
+      extensionStatus: {
+        everConnected: true,
+        online: true,
+        connectedBrowsers: ['chrome-mv3'],
+      },
+      pendingPairings: (previewState.pendingPairings ?? []).filter((p) => p.requestId !== requestId),
+    }
+    return
+  }
+  return invoke<void>('approve_extension_pairing', { requestId })
+}
+
+export async function rejectExtensionPairing(requestId: string): Promise<void> {
+  if (!isTauri()) {
+    previewState = {
+      ...previewState,
+      pendingPairings: (previewState.pendingPairings ?? []).filter((p) => p.requestId !== requestId),
+    }
+    return
+  }
+  return invoke<void>('reject_extension_pairing', { requestId })
+}
+
+export async function launchAiClientFixedIp(params: {
+  appId: string
+  lineId?: string | null
+  useSmartRouter?: boolean
+}): Promise<string> {
+  if (!isTauri()) {
+    const port = params.useSmartRouter
+      ? previewState.config.smartRouter?.listenPort || 18100
+      : previewState.config.lines.find((l) => l.id === params.lineId)?.localPort || 18101
+    return `预览模式：已模拟通过 127.0.0.1:${port} 启动 ${params.appId}`
+  }
+  return invoke<string>('launch_ai_client_fixed_ip', {
+    appId: params.appId,
+    lineId: params.lineId ?? null,
+    useSmartRouter: params.useSmartRouter ?? true,
+  })
+}
+
+export async function configureIdeProxySettings(params: {
+  appId: string
+  proxyUrl?: string | null
+}): Promise<string> {
+  if (!isTauri()) {
+    const url = params.proxyUrl?.trim() || null
+    previewState = {
+      ...previewState,
+      installedAiApps: (previewState.installedAiApps ?? []).map((a) =>
+        a.appId === params.appId
+          ? { ...a, ideProxyConfigured: Boolean(url), ideProxyValue: url }
+          : a,
+      ),
+    }
+    return url
+      ? `预览模式：已写入 http.proxy = ${url}`
+      : '预览模式：已清除 http.proxy 配置'
+  }
+  return invoke<string>('configure_ide_proxy_settings', {
+    appId: params.appId,
+    proxyUrl: params.proxyUrl ?? null,
+  })
+}
+
+export async function refreshRunningAppRadar(): Promise<RunningAppRadarItem[]> {
+  if (!isTauri()) {
+    return previewState.runningAppRadar ?? []
+  }
+  return invoke<RunningAppRadarItem[]>('refresh_running_app_radar')
 }

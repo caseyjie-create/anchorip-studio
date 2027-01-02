@@ -186,6 +186,48 @@ button.link:hover {
   align-items: center;
   gap: 8px;
 }
+.w-full {
+  width: 100%;
+}
+.confirm-box {
+  margin-top: 7px;
+  padding: 8px;
+  border-radius: 7px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  text-align: center;
+}
+.confirm-code {
+  margin-top: 3px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 20px;
+  font-weight: 800;
+  letter-spacing: 0.2em;
+  color: #1d4ed8;
+}
+.manual-details {
+  margin-top: 7px;
+  font-size: 11px;
+  color: #475569;
+}
+.manual-details summary {
+  cursor: pointer;
+  color: #2457cb;
+  font-weight: 600;
+}
+.warn-card {
+  background: #fffbeb;
+  border-color: #fcd34d;
+  color: #92400e;
+}
+.auto-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  margin-top: 6px;
+  cursor: pointer;
+}
 .hidden {
   display: none;
 }

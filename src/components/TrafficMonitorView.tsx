@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   Activity,
   AppWindow,
   ArrowUpDown,
@@ -24,7 +25,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
-import { auditProcessBypasses, openExternal, runDeepDoctor, verifyTargetRoute } from '../api'
+import { CHROME_STORE_URL, EDGE_STORE_URL, FIREFOX_STORE_URL, auditProcessBypasses, openExternal, runDeepDoctor, verifyTargetRoute } from '../api'
 import { maskFreeTextIpsAndPorts, maskIpDisplay } from '../data/geo-places'
 import { SITE_ROUTING_PRESETS, type SiteRoutingPreset } from '../data/routing-presets'
 import { computeSafeParentDomain } from '../utils/rule-recorder'
@@ -341,6 +342,10 @@ export function TrafficMonitorView({
   onProbeCoreSites,
   onCheckUpstream,
   onCopyText,
+  onStartBrowserPairing,
+  onGoBrowserRules,
+  onGoAiApps,
+  onLaunchAiClient,
 }: {
   state: DashboardState
   trafficSample?: { elapsedMs: number }
@@ -362,6 +367,10 @@ export function TrafficMonitorView({
   onProbeCoreSites: (lineId: string, suite?: string) => void
   onCheckUpstream: () => void
   onCopyText: (text: string, label: string) => void
+  onStartBrowserPairing?: () => void
+  onGoBrowserRules?: () => void
+  onGoAiApps?: () => void
+  onLaunchAiClient?: (appId: string) => void
 }) {
   const { config, snapshots, probes, connections, dailyTrafficBytes, trafficLedger } = state
   const [activeTab, setActiveTab] = useState<MonitorTab>('trace')
@@ -1457,6 +1466,62 @@ export function TrafficMonitorView({
         </section>
       </div>
 
+      {/* Bypassing Running App Alert Strip (explains why e.g. Antigravity isn't showing traffic) */}
+      {(() => {
+        const bypassing = (state.runningAppRadar ?? []).filter(
+          (i) => i.status === 'bypassing_direct',
+        )
+        if (bypassing.length === 0) return null
+        return (
+          <div
+            className="gh-callout gh-callout-warn"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              flexWrap: 'wrap',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+              <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+              <span>
+                {bi(
+                  `实时雷达提醒：检测到 ${bypassing.map((b) => b.displayName).join('、')} 正在运行但未经过 AnchorIP 专线，因此不会出现在下方连接表中。`,
+                  `Live Radar: ${bypassing.map((b) => b.displayName).join(', ')} are running directly without routing through AnchorIP.`,
+                )}
+              </span>
+            </div>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {bypassing.some((b) => b.category === 'browser') && onStartBrowserPairing && (
+                <button
+                  type="button"
+                  className="btn btn-emerald btn-sm"
+                  onClick={onStartBrowserPairing}
+                >
+                  {bi('⚡ 一键配对浏览器扩展', 'Pair Browser Extension')}
+                </button>
+              )}
+              {bypassing.find((b) => b.category === 'ai_client') && onLaunchAiClient ? (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() =>
+                    onLaunchAiClient(bypassing.find((b) => b.category === 'ai_client')!.appId)
+                  }
+                >
+                  {bi('用固定 IP 重开客户端', 'Relaunch on Fixed IP')}
+                </button>
+              ) : onGoAiApps ? (
+                <button type="button" className="btn btn-sm" onClick={onGoAiApps}>
+                  {bi('前往 AI 客户端接管 →', 'Open AI Clients →')}
+                </button>
+              ) : null}
+            </div>
+          </div>
+        )
+      })()}
+
       {/* Unified 4-Tab Telemetry Workbench */}
       <section className="gh-box">
         <div className="gh-box-header" style={{ paddingTop: 0, paddingBottom: 0 }}>
@@ -1893,14 +1958,89 @@ export function TrafficMonitorView({
                       )}
                     </div>
                   </div>
+                ) : connections.length === 0 ? (
+                  <div
+                    className="gh-callout gh-callout-warn"
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 10,
+                      margin: 14,
+                    }}
+                  >
+                    <strong style={{ fontSize: 13 }}>
+                      {bi(
+                        '智能诊断：当前还没有任何流量进入 AnchorIP 固定专线端口',
+                        'Smart Diagnostics: No traffic has entered any AnchorIP fixed-IP port yet',
+                      )}
+                    </strong>
+                    <div style={{ fontSize: 12, lineHeight: 1.55, color: 'var(--gh-fg-secondary)' }}>
+                      {(state.runningAppRadar ?? []).some((i) => i.status === 'bypassing_direct')
+                        ? bi(
+                            `检测到以下正在运行的软件绕过了专线：${(state.runningAppRadar ?? []).filter((i) => i.status === 'bypassing_direct').map((i) => i.displayName).join('、')}。直接从桌面图标或未配对扩展的浏览器打开，请求会继续走系统默认网络。`,
+                            `Bypassing apps detected: ${(state.runningAppRadar ?? []).filter((i) => i.status === 'bypassing_direct').map((i) => i.displayName).join(', ')}.`,
+                          )
+                        : config.pacRules.length > 0 && !state.extensionStatus?.online
+                          ? bi(
+                              `你已勾选 ${config.pacRules.length} 条网站分流规则，但尚未检测到浏览器扩展在线连接 — 日常 Chrome / Edge / Firefox 必须安装并配对扩展后才会走固定 IP。`,
+                              `${config.pacRules.length} website rule(s) are saved, but no browser extension is connected yet.`,
+                            )
+                          : bi(
+                              '你可以点击下方按钮一键免码配对浏览器扩展、接管反重力 / Cursor 桌面客户端，或在「多账号隔离空间」启动自带防漏代理的独立浏览器。',
+                              'Pair your browser extension in 1 click, launch an AI desktop client on a fixed IP, or open an Isolated Browser workspace.',
+                            )}
+                    </div>
+                    <div className="row-actions" style={{ gap: 8, flexWrap: 'wrap' }}>
+                      {onStartBrowserPairing && (
+                        <button
+                          type="button"
+                          className="btn btn-emerald btn-sm"
+                          onClick={onStartBrowserPairing}
+                        >
+                          {bi('⚡ 一键免码配对浏览器扩展', '⚡ 1-Click Pair Browser Extension')}
+                        </button>
+                      )}
+                      {onGoAiApps && (
+                        <button type="button" className="btn btn-primary btn-sm" onClick={onGoAiApps}>
+                          {bi('⚡ 接管反重力 / Cursor 客户端', 'Route Antigravity / Cursor')}
+                        </button>
+                      )}
+                      {onGoBrowserRules && (
+                        <button type="button" className="btn btn-sm" onClick={onGoBrowserRules}>
+                          {bi('检查日常浏览器规则', 'Check Browser Rules')}
+                        </button>
+                      )}
+                      {onGoIsolatedWorkspaces && (
+                        <button type="button" className="btn btn-sm" onClick={onGoIsolatedWorkspaces}>
+                          {bi('启动独立隔离浏览器', 'Open Isolated Browser')}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => void openExternal(CHROME_STORE_URL)}
+                      >
+                        {bi('Chrome 商店', 'Chrome Store')}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => void openExternal(EDGE_STORE_URL)}
+                      >
+                        {bi('Edge 商店', 'Edge Store')}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => void openExternal(FIREFOX_STORE_URL)}
+                      >
+                        {bi('Firefox 商店', 'Firefox AMO')}
+                      </button>
+                    </div>
+                  </div>
                 ) : (
                   <div className="empty-state">
-                    {connections.length === 0
-                      ? bi(
-                          '暂无连接记录。启动隔离浏览器、AdsPower 指纹环境或在日常 Chrome 开启扩展访问网站后，每条连接的来源软件、实时网速、经过链路与实走固定 IP 将实时出现在这里。',
-                          'No connections recorded yet. Traffic through your fixed-IP ports will appear here live.',
-                        )
-                      : bi('当前筛选条件下暂无匹配记录。', 'No connections match the active filters.')}
+                    {bi('当前筛选条件下暂无匹配记录。', 'No connections match the active filters.')}
                   </div>
                 )}
               </div>

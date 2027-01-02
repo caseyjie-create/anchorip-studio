@@ -29,16 +29,25 @@
       <div id="offline-banner" class="offline-banner hidden"></div>
 
       <ol class="onboard-steps">
-        <li id="step-1">打开免费开源桌面端 <strong>AnchorIP Studio</strong>（v1.3+）</li>
-        <li id="step-2">进入「设置 → 浏览器扩展」复制配对码（<code>18199:ast_...</code>）</li>
-        <li id="step-3">粘贴到下方完成本地安全配对</li>
+        <li id="step-1">打开免费开源桌面端 <strong>AnchorIP Studio</strong>（v1.3.5+）</li>
+        <li id="step-2">点击下方按钮后，在桌面端弹窗点一下 <strong>「允许」</strong> 即可</li>
+        <li id="step-3">自动同步分流规则并锁定 WebRTC 防漏，无需找任何令牌</li>
       </ol>
 
-      <label id="pair-label" for="pair-input">粘贴 AnchorIP Studio 扩展配对码（端口:令牌）</label>
-      <div class="row">
-        <input id="pair-input" type="password" autocomplete="off" placeholder="18199:ast_..." />
-        <button id="pair-save" class="primary">配对</button>
+      <button id="one-click-pair" class="primary w-full">⚡ 一键连接本机 AnchorIP Studio</button>
+      <div id="pair-confirm-box" class="confirm-box hidden">
+        <div id="pair-confirm-label" class="muted small mt-0">请在桌面端核对 4 位确认码并点击「允许」：</div>
+        <div id="pair-confirm-code" class="confirm-code">—</div>
       </div>
+
+      <details id="manual-pair-details" class="manual-details">
+        <summary id="manual-pair-summary">或者手动粘贴配对码（设置 → 浏览器扩展）</summary>
+        <label id="pair-label" for="pair-input" class="mt-6">粘贴 AnchorIP Studio 扩展配对码（端口:令牌）</label>
+        <div class="row">
+          <input id="pair-input" type="password" autocomplete="off" placeholder="18199:ast_..." />
+          <button id="pair-save">配对</button>
+        </div>
+      </details>
 
       <div class="row onboard-actions">
         <button id="retry-connect" class="hidden flex-1">重试连接本机</button>
@@ -104,6 +113,10 @@
       <div class="card row between">
         <button id="pac-toggle">同步并启用 PAC 分流</button>
         <button id="webrtc-toggle" title="锁定浏览器 WebRTC 仅走代理，防止泄漏真实公网/局域网 IP">WebRTC 防漏：检查中</button>
+      </div>
+      <div class="card row between">
+        <span id="offline-lock-label" class="muted small mt-0">桌面端未开时防裸奔锁（阻止高敏站直连）</span>
+        <button id="offline-lock-toggle" class="mini-btn">防裸奔：开</button>
       </div>
       <div class="card row between">
         <span id="sovereignty-pill" class="muted small mt-0">代理控制权：检查中…</span>

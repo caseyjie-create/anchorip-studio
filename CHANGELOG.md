@@ -7,6 +7,30 @@ From `v1.3.3` onward, every GitHub Release automatically embeds the matching bil
 
 ---
 
+## [1.3.5] - 2027-01-02
+
+### 中文更新说明
+
+本次更新推出 **UI 4.0 全流程交互重构**，彻底解决「浏览器扩展配对码难找」「勾了规则不知道有没有生效」「独立桌面软件（如反重力 Antigravity）绕过专线」三大核心痛点，并新增免输码一键配对、本机运行中软件真走流雷达与 90 秒 4 步真机闭环引导。
+
+- **3 组 8 栏 + 底部设置新导航（含 v1.4 路由器网关预告栏）**：按用户心智重排为「状态与核验」（总览与接入体检 / 实时走流与防漏）、「接入与使用」（日常浏览器分流 / AI 客户端与开发 / 多账号隔离空间 / 路由器与常驻网关预告）、「IP 资产与生态」（固定 IP 池 / 服务商与账本），设置页新增「浏览器扩展配对与本地 API」独立分组，全面对齐插件引导文案。
+- **本机运行中软件真走流体检雷达**：只读扫描正在运行的 Antigravity（反重力）、Cursor、Claude Desktop、Windsurf、VS Code、Chrome、Edge、Firefox、Safari 与 Telegram 及其子进程树（Windows TCP 表 / macOS `lsof`），实时亮出「已走固定专线 / 部分分流 / 绕过中 / 待命」三色状态并提供一键修复按钮。
+- **Google Antigravity（反重力）及 AI 桌面客户端一键接管中心**：自动探测本机已安装 AI 客户端，原生支持 macOS `.app` 包内部二进制解析与大小写全量代理环境变量注入；内置 `site-antigravity` 专属域名套件，并提供非破坏性 IDE `settings.json` 代理写入（拒绝覆盖含注释的 JSONC 文件）。
+- **浏览器扩展免输码一键配对与离线防裸奔锁**：Chrome / Edge / Firefox 扩展升级支持点击「一键连接本机 AnchorIP Studio」发起 4 位确认码授权与桌面端 `/pair` 一次性票据无感配对（严格校验 `chrome-extension://` / `moz-extension://` 来源），内置三大官方商店一键跳转；Chrome/Edge 新增桌面端未启动时防裸奔锁定开关，Firefox 新增普通标签页防绕过重开与域名自动切容器。
+- **4 步真机闭环引导与跨平台细节拉齐**：引导页收尾自动核验真实接入状态；监控页空态自动诊断未配对或绕过原因；macOS 自动显示 `⌘K`、生成 `zsh/bash export` 环境变量并隐藏仅 Windows 适用的 ProxiFyre 转发说明。
+
+### English Release Notes
+
+This release introduces the **UI 4.0 End-to-End UX Redesign**, eliminating hard-to-find extension pairing codes, silent rule confusion, and unrouted desktop AI clients (such as Google Antigravity). It adds zero-code 1-click extension pairing, a Live Running-App Socket Radar, and a 4-step live onboarding loop.
+
+- **3-Group 8-Item Navigation + Settings Footer (including v1.4 Router Gateway preview)**: Reorganized around user intent: Observe (Dashboard / Traffic & Verify), Connect (Browser Rules / AI Apps & Dev / Workspaces / Router Gateway preview), and Assets (Fixed IP Pool / Providers & ROI), plus a dedicated `Browser Extension Pairing & Local API` section inside Settings matching the extension popup instructions.
+- **Live Running-App Socket Radar**: Read-only process-tree scan of running Antigravity, Cursor, Claude Desktop, Windsurf, VS Code, Chrome, Edge, Firefox, Safari, and Telegram sockets (cached with zero idle CPU when hidden in tray), flagging bypassed apps in amber with 1-click relaunch or pairing buttons.
+- **AI Desktop Client 1-Click Takeover Hub (Antigravity Included)**: Auto-discovers installed AI desktop clients across macOS (`/Applications` and `~/Applications` with `.app/Contents/MacOS` resolution) and Windows, injects both uppercase/lowercase proxy environment variables for child processes, adds the `site-antigravity` domain preset, and provides safe non-destructive IDE `settings.json` proxy writes.
+- **Zero-Code 1-Click Extension Pairing & Offline Anti-Leak Lock**: Chrome, Edge, and Firefox extensions now support 4-digit confirmation approval and one-time `/pair` ticket handshake (strictly enforcing `chrome-extension://` / `moz-extension://` origins), direct official store links, Chrome/Edge offline anti-leak fail-closed toggle, and Firefox default-tab container reopening with auto-container domain pinning.
+- **4-Step Closed-Loop Onboarding & macOS Parity**: Onboarding verifies real handshake/route state before finishing; empty monitor states diagnose exact causes with 1-click fixes; macOS automatically displays `⌘K`, generates `zsh/bash export` snippets, and hides Windows-only ProxiFyre settings.
+
+---
+
 ## [1.3.4] - 2026-12-31
 
 ### 中文更新说明

@@ -41,6 +41,20 @@ const DOMAIN_BUNDLES = [
     ],
   },
   {
+    presetId: 'site-antigravity',
+    name: 'Google Antigravity (反重力) 全套',
+    domains: [
+      'antigravity.google',
+      'antigravity-unleash.goog',
+      'cloudcode-pa.googleapis.com',
+      'daily-cloudcode-pa.sandbox.googleapis.com',
+      'generativelanguage.googleapis.com',
+      'alkalimakersuite-pa.clients6.googleapis.com',
+      'aistudio.google.com',
+      'deepmind.google',
+    ],
+  },
+  {
     presetId: 'site-cursor',
     name: 'Cursor 全套',
     domains: ['cursor.sh', 'cursor.com', 'cursor-cdn.com', 'cursorapi.com'],
@@ -447,11 +461,15 @@ function applyStaticLocale() {
     'onboard-desc',
     'Talks only to local loopback <code>127.0.0.1</code> to bind fixed residential IP PAC rules, lock WebRTC leaks, and detect proxy conflicts — zero browsing telemetry.',
   )
-  setHtml('step-1', 'Launch the free open-source <strong>AnchorIP Studio</strong> desktop app (v1.3+)')
-  setHtml('step-2', 'Copy the pairing code (<code>18199:ast_...</code>) from <strong>Settings → Browser Extension</strong>')
-  setText('step-3', 'Paste below to establish a local loopback session')
+  setHtml('step-1', 'Launch the free open-source <strong>AnchorIP Studio</strong> desktop app (v1.3.5+)')
+  setHtml('step-2', 'Click <strong>Connect Local AnchorIP Studio</strong> below and confirm the 4-digit code in the desktop app')
+  setHtml('step-3', 'Or expand manual mode to paste <code>18199:ast_...</code> from <strong>Settings → Browser Extension</strong>')
+  setText('one-click-pair', '⚡ Connect Local AnchorIP Studio')
+  setText('pair-confirm-label', 'Confirm this 4-digit code in the desktop app and click Allow:')
+  setText('manual-pair-summary', 'Or paste pairing code manually (Settings → Browser Extension)')
   setText('pair-label', 'Pairing Code (port:token)')
   setText('pair-save', 'Pair')
+  setText('offline-lock-label', 'Desktop offline anti-leak lock (block sensitive sites)')
   setText('retry-connect', 'Retry Local Connection')
   setText('download-studio', 'Download Desktop App (anchor-ip.cc) ↗')
   setText('verdict-label', 'Active Tab Routing Verdict')
@@ -540,10 +558,16 @@ function formatProbeAge(probe) {
 }
 
 async function loadStorage() {
-  const res = await chrome.storage.local.get(['studioPort', 'studioToken', 'pacEnabled'])
+  const res = await chrome.storage.local.get([
+    'studioPort',
+    'studioToken',
+    'pacEnabled',
+    'offlineFailClosed',
+  ])
   cfg.port = Number(res.studioPort) || 18199
   cfg.token = res.studioToken || ''
   cfg.pacEnabled = Boolean(res.pacEnabled)
+  cfg.offlineFailClosed = res.offlineFailClosed !== false
 }
 
 async function apiFetch(path, options = {}) {
@@ -1512,9 +1536,123 @@ $('suggest-submit')?.addEventListener('click', async () => {
   }
 })
 
+function updateOfflineLockUi() {
+  const btn = $('offline-lock-toggle')
+  const lbl = $('offline-lock-label')
+  const on = cfg.offlineFailClosed !== false
+  if (btn) {
+    btn.textContent = IS_EN
+      ? on
+        ? 'Fail-Closed: ON'
+        : 'Fail-Closed: OFF'
+      : on
+        ? '防裸奔：开'
+        : '防裸奔：关'
+  }
+  if (lbl) {
+    lbl.textContent = IS_EN
+      ? 'Offline anti-leak lock (keep bound sites blocked if desktop is off)'
+      : '桌面端未开时防裸奔锁（阻止高敏站直连）'
+  }
+}
+
+let pairPollTimer = null
+
+function stopPairPolling() {
+  if (pairPollTimer) {
+    clearInterval(pairPollTimer)
+    pairPollTimer = null
+  }
+}
+
+$('one-click-pair')?.addEventListener('click', async () => {
+  stopPairPolling()
+  const btn = $('one-click-pair')
+  const box = $('pair-confirm-box')
+  const codeEl = $('pair-confirm-code')
+  const labelEl = $('pair-confirm-label')
+  if (btn) btn.disabled = true
+  const res = await sendRuntimeMessageAsync({
+    type: 'START_ONE_CLICK_PAIR',
+    port: cfg.port || 18199,
+  })
+  if (btn) btn.disabled = false
+  if (!res?.ok) {
+    showMsg(
+      IS_EN
+        ? 'Desktop app not reachable on 127.0.0.1. Launch AnchorIP Studio first.'
+        : '未检测到本机 AnchorIP Studio（请先启动桌面端后再点一键连接）',
+      true,
+    )
+    return
+  }
+  if (box && codeEl) {
+    box.classList.remove('hidden')
+    codeEl.textContent = res.confirmCode || '----'
+    if (labelEl) {
+      labelEl.textContent = IS_EN
+        ? 'Confirm this 4-digit code in AnchorIP Studio and click Allow:'
+        : '请在桌面端核对 4 位确认码并点击「允许」：'
+    }
+  }
+  let attempts = 0
+  pairPollTimer = setInterval(async () => {
+    attempts += 1
+    if (attempts > 60) {
+      stopPairPolling()
+      if (box) box.classList.add('hidden')
+      showMsg(IS_EN ? 'Pairing request timed out.' : '配对请求已超时，请重试', true)
+      return
+    }
+    const poll = await sendRuntimeMessageAsync({
+      type: 'POLL_ONE_CLICK_PAIR',
+      port: res.port || cfg.port || 18199,
+      requestId: res.requestId,
+      pollSecret: res.pollSecret,
+    })
+    if (poll?.status === 'approved') {
+      stopPairPolling()
+      if (box) box.classList.add('hidden')
+      await loadStorage()
+      showMsg(
+        IS_EN
+          ? 'Paired automatically! Rules synced and WebRTC locked.'
+          : '已自动配对成功！规则已同步并锁定 WebRTC 防漏',
+      )
+      await refreshAll()
+    } else if (poll?.status === 'rejected' || poll?.status === 'expired') {
+      stopPairPolling()
+      if (box) box.classList.add('hidden')
+      showMsg(
+        IS_EN
+          ? 'Pairing request was rejected or expired.'
+          : '配对请求已在桌面端拒绝或过期',
+        true,
+      )
+    }
+  }, 1200)
+})
+
+$('offline-lock-toggle')?.addEventListener('click', async () => {
+  cfg.offlineFailClosed = cfg.offlineFailClosed === false
+  await chrome.storage.local.set({ offlineFailClosed: cfg.offlineFailClosed })
+  updateOfflineLockUi()
+  showMsg(
+    cfg.offlineFailClosed
+      ? IS_EN
+        ? 'Offline anti-leak lock enabled (bound sites stay blocked when desktop app is closed).'
+        : '已开启桌面端离线防裸奔锁（桌面端未开时高敏站不会降级直连）'
+      : IS_EN
+        ? 'Offline anti-leak lock disabled (falls back to direct when desktop app is closed).'
+        : '已关闭离线防裸奔锁（桌面端未开时将恢复浏览器默认直连）',
+    !cfg.offlineFailClosed,
+  )
+})
+
 applyStaticLocale()
 loadStorage().then(async () => {
   const extra = await chrome.storage.local.get(['sniffEnabled'])
   cfg.sniffEnabled = extra.sniffEnabled !== false
+  updateOfflineLockUi()
   await refreshAll()
 })

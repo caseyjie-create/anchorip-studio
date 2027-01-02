@@ -18,9 +18,9 @@ import {
 function readCliVersion() {
   try {
     const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-    return String(pkg.version || '1.3.4')
+    return String(pkg.version || '1.3.5')
   } catch {
-    return '1.3.4'
+    return '1.3.5'
   }
 }
 

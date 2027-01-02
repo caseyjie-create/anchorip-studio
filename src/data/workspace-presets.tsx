@@ -69,6 +69,19 @@ export const WORKSPACE_PRESETS: WorkspacePreset[] = [
     brandFg: '#FFFFFF',
   },
   {
+    id: 'antigravity',
+    category: 'ai',
+    nameZh: 'Google Antigravity (反重力)',
+    nameEn: 'Google Antigravity',
+    descZh: '以固定专线启动反重力 IDE 及 language_server 子进程',
+    descEn: 'Launch Antigravity IDE bound to fixed IP line',
+    kind: 'app',
+    startupUrls: [],
+    pacDomains: ['antigravity.google', 'cloudcode-pa.googleapis.com', 'generativelanguage.googleapis.com'],
+    brandBg: '#1A73E8',
+    brandFg: '#FFFFFF',
+  },
+  {
     id: 'cursor',
     category: 'ai',
     nameZh: 'Cursor IDE',
@@ -332,6 +345,13 @@ export function BrandIcon({
             <path d="M12 2.5L20.5 7.4V16.6L12 21.5L3.5 16.6V7.4L12 2.5Z" stroke={fg} strokeWidth="1.8" />
             <path d="M12 2.5L20.5 7.4L12 12.2L3.5 7.4L12 2.5Z" fill={fg} fillOpacity="0.28" />
             <path d="M12 12.2V21.5L20.5 16.6V7.4L12 12.2Z" fill={fg} fillOpacity="0.85" />
+          </svg>
+        )
+      case 'antigravity':
+        return (
+          <svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+            <path d="M12 3.2L19.6 18.8H15.8L12 10.6L8.2 18.8H4.4L12 3.2Z" fill={fg} />
+            <circle cx="12" cy="18.2" r="2.1" fill={fg} fillOpacity="0.88" />
           </svg>
         )
       case 'gemini':

@@ -88,6 +88,28 @@ export const SITE_ROUTING_PRESETS: SiteRoutingPreset[] = [
     ],
   },
   {
+    id: 'site-antigravity',
+    category: 'ai',
+    nameZh: 'Google Antigravity (反重力)',
+    nameEn: 'Google Antigravity IDE',
+    descZh: '反重力 AI IDE、账号登录与云端代码补全通道',
+    descEn: 'Google Antigravity IDE, auth & Cloud Code APIs',
+    iconId: 'antigravity',
+    badgeBg: '#1A73E8',
+    badgeFg: '#FFFFFF',
+    shortCode: 'AG',
+    domains: [
+      'antigravity.google',
+      'antigravity-unleash.goog',
+      'cloudcode-pa.googleapis.com',
+      'daily-cloudcode-pa.sandbox.googleapis.com',
+      'generativelanguage.googleapis.com',
+      'alkalimakersuite-pa.clients6.googleapis.com',
+      'aistudio.google.com',
+      'deepmind.google',
+    ],
+  },
+  {
     id: 'site-cursor',
     category: 'ai',
     nameZh: 'Cursor IDE',
@@ -595,6 +617,19 @@ export const APP_PRESET_CATEGORIES: { id: AppPresetCategory; zh: string; en: str
 
 export const DESKTOP_APP_PRESETS: DesktopAppPreset[] = [
   // AI & Dev (8)
+  {
+    id: 'app-antigravity',
+    category: 'aiDev',
+    nameZh: 'Google Antigravity (反重力)',
+    nameEn: 'Google Antigravity IDE',
+    executableName: 'Antigravity.exe',
+    descZh: '反重力 AI IDE 与 language_server 子进程全走固定 IP',
+    descEn: 'Antigravity IDE & language_server children',
+    includeChildren: true,
+    badgeBg: '#1A73E8',
+    badgeFg: '#FFFFFF',
+    shortCode: 'AG',
+  },
   {
     id: 'app-cursor',
     category: 'aiDev',

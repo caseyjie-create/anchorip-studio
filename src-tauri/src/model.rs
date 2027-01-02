@@ -718,6 +718,37 @@ pub struct InstalledBrowser {
     pub executable: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledAiApp {
+    pub app_id: String,
+    pub name: String,
+    pub executable: String,
+    pub display_path: String,
+    pub supports_ide_settings: bool,
+    pub ide_proxy_configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ide_proxy_value: Option<String>,
+}
+
+/// Summary of local browser extension presence (intentionally omits timestamps for zero delta churn).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionStatusSummary {
+    pub ever_connected: bool,
+    pub online: bool,
+    #[serde(default)]
+    pub connected_browsers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingExtensionPairingPrompt {
+    pub request_id: String,
+    pub browser: String,
+    pub confirm_code: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimePaths {

@@ -23,6 +23,7 @@ const OFFICIAL_SITE_PRESET_IDS: &[&str] = &[
     "site-chatgpt",
     "site-claude",
     "site-gemini",
+    "site-antigravity",
     "site-cursor",
     "site-github",
     "site-perplexity",
@@ -466,6 +467,7 @@ async fn handle_http_request(
 
     let mut origin = String::new();
     let mut auth_header = String::new();
+    let mut client_header = String::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let kl = k.trim().to_ascii_lowercase();
@@ -473,6 +475,8 @@ async fn handle_http_request(
                 origin = v.trim().to_owned();
             } else if kl == "authorization" {
                 auth_header = v.trim().to_owned();
+            } else if kl == "x-anchorip-client" {
+                client_header = v.trim().to_owned();
             }
         }
     }
@@ -586,6 +590,126 @@ async fn handle_http_request(
         return Ok(());
     }
 
+    // Local 1-click browser extension pairing page (`GET /pair#ticket=...`).
+    if method == "GET" && path == "/pair" {
+        let html = render_pair_page_html();
+        write_response(socket, 200, "text/html; charset=utf-8", html, "").await?;
+        return Ok(());
+    }
+
+    // Zero-code browser extension pairing endpoints (strictly restricted to extension origins).
+    if method == "POST"
+        && matches!(
+            path,
+            "/api/v1/extension/pair-request"
+                | "/api/v1/extension/pair-poll"
+                | "/api/v1/extension/exchange-ticket"
+        )
+    {
+        if !is_extension_origin(&origin) {
+            write_json(
+                socket,
+                403,
+                &serde_json::json!({ "ok": false, "error": "extension_origin_required" }),
+                &cors_origin,
+            )
+            .await?;
+            return Ok(());
+        }
+        match path {
+            "/api/v1/extension/pair-request" => {
+                match state.extension_pairing.create_pair_request(&client_header, &origin) {
+                    Ok((request_id, poll_secret, confirm_code, browser)) => {
+                        state.focus_main_window();
+                        write_json(
+                            socket,
+                            200,
+                            &serde_json::json!({
+                                "ok": true,
+                                "requestId": request_id,
+                                "pollSecret": poll_secret,
+                                "confirmCode": confirm_code,
+                                "browser": browser,
+                            }),
+                            &cors_origin,
+                        )
+                        .await?;
+                    }
+                    Err(code) => {
+                        write_json(
+                            socket,
+                            429,
+                            &serde_json::json!({ "ok": false, "error": code }),
+                            &cors_origin,
+                        )
+                        .await?;
+                    }
+                }
+            }
+            "/api/v1/extension/pair-poll" => {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                let req_id = parsed.get("requestId").and_then(|v| v.as_str()).unwrap_or("");
+                let secret = parsed.get("pollSecret").and_then(|v| v.as_str()).unwrap_or("");
+                let res = match state.extension_pairing.poll_request(req_id, secret) {
+                    crate::extension_pairing::PollResult::Pending => {
+                        serde_json::json!({ "status": "pending" })
+                    }
+                    crate::extension_pairing::PollResult::Rejected => {
+                        serde_json::json!({ "status": "rejected" })
+                    }
+                    crate::extension_pairing::PollResult::Expired => {
+                        serde_json::json!({ "status": "expired" })
+                    }
+                    crate::extension_pairing::PollResult::Approved => {
+                        let (port, token) = {
+                            let cfg = state.config.read();
+                            (cfg.local_api_port, cfg.api_token.clone())
+                        };
+                        serde_json::json!({
+                            "status": "approved",
+                            "port": port,
+                            "token": token,
+                        })
+                    }
+                };
+                write_json(socket, 200, &res, &cors_origin).await?;
+            }
+            "/api/v1/extension/exchange-ticket" => {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                let ticket = parsed.get("ticket").and_then(|v| v.as_str()).unwrap_or("");
+                if state.extension_pairing.exchange_ticket(ticket, &client_header, &origin) {
+                    let (port, token) = {
+                        let cfg = state.config.read();
+                        (cfg.local_api_port, cfg.api_token.clone())
+                    };
+                    write_json(
+                        socket,
+                        200,
+                        &serde_json::json!({
+                            "ok": true,
+                            "port": port,
+                            "token": token,
+                        }),
+                        &cors_origin,
+                    )
+                    .await?;
+                } else {
+                    write_json(
+                        socket,
+                        401,
+                        &serde_json::json!({ "ok": false, "error": "invalid_or_expired_ticket" }),
+                        &cors_origin,
+                    )
+                    .await?;
+                }
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
+
     // All /api/v1/* endpoints require a non-empty Bearer token matching api_token
     let expected_token = state.config.read().api_token.clone();
     let provided = auth_header
@@ -610,6 +734,9 @@ async fn handle_http_request(
             write_json(socket, 200, &serde_json::json!({ "ok": true }), &cors_origin).await?;
         }
         ("GET", "/api/v1/status") => {
+            state
+                .extension_pairing
+                .record_heartbeat(&client_header, &origin);
             let cfg = state.config.read().clone();
             let active_temp = state.active_temp_routes();
             let pac_script = render_pac_script_with_temp(&cfg, &active_temp);
@@ -2108,6 +2235,109 @@ async fn write_response(
     Ok(())
 }
 
+fn is_extension_origin(origin: &str) -> bool {
+    let o = origin.trim();
+    o.starts_with("chrome-extension://") || o.starts_with("moz-extension://")
+}
+
+fn render_pair_page_html() -> &'static str {
+    r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>AnchorIP Studio · 一键连接浏览器扩展</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; background: #f3f5f9; color: #0f172a; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; box-sizing: border-box; }
+    @media (prefers-color-scheme: dark) {
+      body { background: #0b1220; color: #f1f5f9; }
+      .card { background: #111a2b; border-color: rgba(148,163,184,0.2); }
+      .muted { color: #94a3b8; }
+      .btn { background: #1e293b; color: #f1f5f9; border-color: rgba(148,163,184,0.25); }
+    }
+    .card { width: min(520px, 100%); background: #fff; border: 1px solid rgba(15,23,42,0.1); border-radius: 16px; padding: 28px; box-shadow: 0 12px 32px rgba(15,23,42,0.08); }
+    .pill { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: rgba(37,99,235,0.1); color: #2563eb; margin-bottom: 12px; }
+    .pill.ok { background: rgba(5,150,105,0.12); color: #059669; }
+    .pill.warn { background: rgba(217,119,6,0.12); color: #d97706; }
+    h1 { margin: 0 0 8px; font-size: 20px; }
+    .muted { color: #475569; font-size: 13px; line-height: 1.6; margin: 0 0 18px; }
+    .stores { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+    .btn { display: inline-flex; align-items: center; gap: 6px; padding: 9px 14px; border-radius: 9px; border: 1px solid rgba(15,23,42,0.14); background: #fff; color: #0f172a; text-decoration: none; font-size: 13px; font-weight: 600; cursor: pointer; }
+    .btn.primary { background: #059669; color: #fff; border-color: transparent; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <span id="badge" class="pill">正在与本机扩展握手…</span>
+    <h1 id="title">正在自动连接 AnchorIP 浏览器助手</h1>
+    <p id="desc" class="muted">本页面仅在你的电脑回环地址（127.0.0.1）运行，不会向任何外部服务器发送令牌或浏览记录。</p>
+    <div id="safari-note" class="muted hidden">检测到你正在使用 Safari（不支持此扩展协议）。请改用 Chrome / Edge / Firefox 打开本页，或在桌面端使用「多账号隔离空间」或 :18100 智能总口。</div>
+    <div id="stores" class="stores hidden">
+      <a class="btn primary" href="https://chromewebstore.google.com/detail/kdpogkpgcchbcicaajdnbofbdhndmjph" target="_blank" rel="noopener">安装 Chrome 官方扩展 ↗</a>
+      <a class="btn" href="https://microsoftedge.microsoft.com/addons/detail/lhnegbihpbapcfdmopedepihpfmchapl" target="_blank" rel="noopener">安装 Edge 官方扩展 ↗</a>
+      <a class="btn" href="https://addons.mozilla.org/firefox/addon/anchorip-container-router/" target="_blank" rel="noopener">安装 Firefox AMO 扩展 ↗</a>
+      <button id="retry" type="button" class="btn">已安装，重试连接</button>
+    </div>
+  </main>
+  <script>
+    (function () {
+      const ua = navigator.userAgent || '';
+      const isEn = !String(navigator.language || '').toLowerCase().startsWith('zh');
+      const isSafari = /Safari\//.test(ua) && !/(Chrome|Chromium|Edg|Firefox|OPR)\//.test(ua);
+      const badge = document.getElementById('badge');
+      const title = document.getElementById('title');
+      const desc = document.getElementById('desc');
+      const stores = document.getElementById('stores');
+      const safariNote = document.getElementById('safari-note');
+      const retry = document.getElementById('retry');
+      if (retry) retry.addEventListener('click', () => location.reload());
+      if (isSafari) {
+        badge.className = 'pill warn';
+        badge.textContent = isEn ? 'Safari Not Supported' : 'Safari 不支持扩展配对';
+        title.textContent = isEn ? 'Open in Chrome, Edge, or Firefox' : '请改用 Chrome / Edge / Firefox 完成配对';
+        safariNote.classList.remove('hidden');
+        stores.classList.remove('hidden');
+        return;
+      }
+      let checks = 0;
+      const timer = setInterval(() => {
+        checks += 1;
+        const status = document.documentElement.dataset.anchoripPaired;
+        if (status === 'ok') {
+          clearInterval(timer);
+          badge.className = 'pill ok';
+          badge.textContent = isEn ? 'Connected & Synced' : '已安全配对并同步规则';
+          title.textContent = isEn ? 'Browser extension is ready!' : '浏览器助手已连接，现在可以关闭此页';
+          desc.textContent = isEn
+            ? 'Your selected websites now route through your fixed residential IP with WebRTC leak protection enabled.'
+            : '你在桌面端勾选的网站现已自动走固定住宅 IP，并已开启 WebRTC 防漏锁。打开 claude.ai 即可看到右上角国家角标。';
+        } else if (status === 'err') {
+          clearInterval(timer);
+          badge.className = 'pill warn';
+          badge.textContent = isEn ? 'Ticket Expired' : '配对票据已过期或失效';
+          title.textContent = isEn ? 'Please retry from AnchorIP Studio' : '请回到桌面端重新点「一键连接浏览器」';
+          desc.textContent = isEn
+            ? 'One-time pairing tickets expire after 90 seconds for security. You can also click the extension icon directly to request approval.'
+            : '出于安全考虑，一次性票据 90 秒后自动失效。你也可以直接点击浏览器右上角扩展图标发起免码配对。';
+        } else if (checks >= 12) {
+          clearInterval(timer);
+          badge.className = 'pill warn';
+          badge.textContent = isEn ? 'Extension Not Detected' : '未检测到浏览器扩展';
+          title.textContent = isEn ? 'Install the official extension first' : '请先从官方商店安装 AnchorIP 助手';
+          desc.textContent = isEn
+            ? 'After installing, click the extension icon and choose "Connect local AnchorIP Studio" — zero code copying required.'
+            : '安装完成后，直接点击浏览器右上角 AnchorIP 图标并点「连接本机 AnchorIP Studio」，无需手动复制任何令牌。';
+          stores.classList.remove('hidden');
+        }
+      }, 150);
+    })();
+  </script>
+</body>
+</html>"#
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2648,5 +2878,79 @@ mod tests {
         assert!(!up_json.contains("corp_user"));
         assert!(!up_json.contains("198.51.100.77"));
         assert_eq!(safe_up.exit_ip.as_deref(), Some("198.51.*.*"));
+    }
+
+    #[tokio::test]
+    async fn extension_pairing_http_endpoints_enforce_extension_origin_and_one_time_secrets() {
+        let state = Arc::new(AppState::new().unwrap());
+        state.config.write().api_token = "ast_test_pair_token".to_owned();
+        state.config.write().local_api_port = 18199;
+
+        async fn send_raw(state: &Arc<crate::AppState>, raw: String) -> (u16, serde_json::Value) {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let st = state.clone();
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                handle_http_request(&mut sock, st).await.unwrap();
+            });
+            let mut cli = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            cli.write_all(raw.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            cli.read_to_end(&mut buf).await.unwrap();
+            srv.await.unwrap();
+            let text = String::from_utf8_lossy(&buf);
+            let status: u16 = text
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("{}");
+            (status, serde_json::from_str(body).unwrap_or(serde_json::Value::Null))
+        }
+
+        // Evil web origin and empty origin MUST receive 403
+        let evil = "POST /api/v1/extension/pair-request HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{}";
+        assert_eq!(send_raw(&state, evil.to_owned()).await.0, 403);
+        let no_origin = "POST /api/v1/extension/exchange-ticket HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}";
+        assert_eq!(send_raw(&state, no_origin.to_owned()).await.0, 403);
+
+        // Full pair-request -> approve -> poll returns token once, then expires
+        let req_raw = "POST /api/v1/extension/pair-request HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://abcdef\r\nX-AnchorIP-Client: chrome-mv3\r\nContent-Length: 2\r\n\r\n{}";
+        let (st, j) = send_raw(&state, req_raw.to_owned()).await;
+        assert_eq!(st, 200);
+        let req_id = j["requestId"].as_str().unwrap().to_owned();
+        let secret = j["pollSecret"].as_str().unwrap().to_owned();
+        assert!(state.extension_pairing.approve_request(&req_id));
+
+        let poll_body = serde_json::json!({ "requestId": req_id, "pollSecret": secret }).to_string();
+        let poll_raw = format!(
+            "POST /api/v1/extension/pair-poll HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://abcdef\r\nContent-Length: {}\r\n\r\n{}",
+            poll_body.len(),
+            poll_body
+        );
+        let (st2, j2) = send_raw(&state, poll_raw.clone()).await;
+        assert_eq!(st2, 200);
+        assert_eq!(j2["status"], "approved");
+        assert_eq!(j2["token"], "ast_test_pair_token");
+        let (_, j3) = send_raw(&state, poll_raw).await;
+        assert_eq!(j3["status"], "expired");
+
+        // One-time ticket exchange works once from moz-extension:// then rejects replay
+        let ticket = state.extension_pairing.create_ticket();
+        let ex_body = serde_json::json!({ "ticket": ticket }).to_string();
+        let ex_raw = format!(
+            "POST /api/v1/extension/exchange-ticket HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: moz-extension://1234\r\nX-AnchorIP-Client: firefox-amo\r\nContent-Length: {}\r\n\r\n{}",
+            ex_body.len(),
+            ex_body
+        );
+        let (exs1, exj1) = send_raw(&state, ex_raw.clone()).await;
+        assert_eq!(exs1, 200);
+        assert_eq!(exj1["token"], "ast_test_pair_token");
+        assert_eq!(send_raw(&state, ex_raw).await.0, 401);
     }
 }

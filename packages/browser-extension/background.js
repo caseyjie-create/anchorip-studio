@@ -284,11 +284,39 @@ async function refreshActiveTabBadge() {
   }
 }
 
+function detectExtensionClientId() {
+  const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || ''
+  return /Edg\//i.test(ua) ? 'edge-mv3' : 'chrome-mv3'
+}
+
+function clearChromePacSettings() {
+  return new Promise((resolve) => {
+    if (!chrome.proxy?.settings?.clear) {
+      resolve()
+      return
+    }
+    chrome.proxy.settings.clear({ scope: 'regular' }, () => resolve())
+  })
+}
+
+async function completePairedSetup(port, token) {
+  await chrome.storage.local.set({
+    studioPort: Number(port) || 18199,
+    studioToken: String(token || ''),
+    pacEnabled: true,
+    offlineFailClosed: true,
+  })
+  await setWebrtcLockdown(true)
+  await syncWithStudio()
+  return { ok: true }
+}
+
 async function syncWithStudio() {
   const generation = ++syncGeneration
-  const keys = ['studioPort', 'studioToken', 'pacEnabled', 'lastPacHash']
+  const keys = ['studioPort', 'studioToken', 'pacEnabled', 'lastPacHash', 'offlineFailClosed']
   const original = await chrome.storage.local.get(keys)
   const { studioPort, studioToken, pacEnabled, lastPacHash } = original
+  const offlineFailClosed = original.offlineFailClosed !== false
   if (!studioToken || generation !== syncGeneration) return null
   // An alarm can overlap an explicit sync, a popup PAC change or a new desktop pairing.
   const stillCurrent = async () => {
@@ -299,7 +327,10 @@ async function syncWithStudio() {
   const port = Number(studioPort) || 18199
   try {
     const res = await fetch(`http://127.0.0.1:${port}/api/v1/status`, {
-      headers: { Authorization: `Bearer ${studioToken}` },
+      headers: {
+        Authorization: `Bearer ${studioToken}`,
+        'X-AnchorIP-Client': detectExtensionClientId(),
+      },
     })
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     const rawStatus = await res.json()
@@ -332,6 +363,9 @@ async function syncWithStudio() {
     return status
   } catch {
     if (!(await stillCurrent())) return null
+    if (pacEnabled && !offlineFailClosed) {
+      await clearChromePacSettings()
+    }
     await chrome.storage.local.set({ studioOnline: false })
     await refreshActiveTabBadge()
     return null
@@ -673,6 +707,64 @@ if (typeof chrome !== 'undefined' && chrome.runtime) {
     if (msg?.type === 'SYNC_NOW') {
       observeCache.clear()
       void syncWithStudio().then((st) => sendResponse({ ok: Boolean(st) }))
+      return true
+    }
+    if (msg?.type === 'START_ONE_CLICK_PAIR') {
+      const port = Number(msg.port) || 18199
+      void fetch(`http://127.0.0.1:${port}/api/v1/extension/pair-request`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-AnchorIP-Client': detectExtensionClientId(),
+        },
+        body: '{}',
+      })
+        .then(async (r) => {
+          const data = await r.json().catch(() => ({}))
+          sendResponse(r.ok ? { ok: true, ...data, port } : { ok: false, error: data.error || `HTTP ${r.status}` })
+        })
+        .catch((e) => sendResponse({ ok: false, error: String(e?.message || e) }))
+      return true
+    }
+    if (msg?.type === 'POLL_ONE_CLICK_PAIR') {
+      const port = Number(msg.port) || 18199
+      void fetch(`http://127.0.0.1:${port}/api/v1/extension/pair-poll`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ requestId: msg.requestId, pollSecret: msg.pollSecret }),
+      })
+        .then(async (r) => {
+          const data = await r.json().catch(() => ({}))
+          if (data?.status === 'approved' && data?.token) {
+            await completePairedSetup(data.port || port, data.token)
+            sendResponse({ status: 'approved' })
+            return
+          }
+          sendResponse(data)
+        })
+        .catch(() => sendResponse({ status: 'pending' }))
+      return true
+    }
+    if (msg?.type === 'EXCHANGE_PAIR_TICKET') {
+      const port = Number(msg.port) || 18199
+      void fetch(`http://127.0.0.1:${port}/api/v1/extension/exchange-ticket`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-AnchorIP-Client': detectExtensionClientId(),
+        },
+        body: JSON.stringify({ ticket: msg.ticket }),
+      })
+        .then(async (r) => {
+          const data = await r.json().catch(() => ({}))
+          if (r.ok && data?.ok && data?.token) {
+            await completePairedSetup(data.port || port, data.token)
+            sendResponse({ ok: true })
+          } else {
+            sendResponse({ ok: false, error: data?.error || `HTTP ${r.status}` })
+          }
+        })
+        .catch((e) => sendResponse({ ok: false, error: String(e?.message || e) }))
       return true
     }
     if (msg?.type === 'UPDATE_BADGE') {

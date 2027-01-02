@@ -28,7 +28,7 @@ async function checkLayouts() {
   const lang = new URLSearchParams(location.search).get('lang')
   const sizes = [[860, 600], [900, 680], [961, 700], [1024, 720], [1160, 760], [1280, 800], [1440, 900], [1920, 1080]]
   for (let i = 0; i < 50 && !one('.nav-item'); i++) await wait(50)
-  if (all('.nav-item').length !== 6) throw Error('Expected the six desktop views')
+  if (all('.nav-item').length !== 9) throw Error('Expected the nine desktop views')
   let count = 0
   for (const [w, h] of sizes) {
     frame.width = w
@@ -63,22 +63,21 @@ async function checkLayouts() {
         const action = table.querySelector('tbody td:last-child button')
         check(box(action).right <= box(table).right && box(action).left >= box(table).left, 'action clipped')
       } else if (tab === 2) {
-        const suite = all('select').find(el => el.querySelector('option[value="core"]'))
-        check(suite && box(suite).right <= box(suite.parentElement).right + 1, 'site selector clipped')
-      } else if (tab === 3) {
-        all('.gh-underline-tab')[0].click()
-        await wait(75)
         const line = one('option[value="demo_us"]')
         check(line && line.textContent.startsWith(':18101'), 'port hidden by long line name')
         if (lang === 'en') {
-          button('Configure').click()
-          await wait(75)
-          const qr = button('Mobile QR')
-          check(qr && box(qr).right <= box(qr.parentElement).right + 1, 'Mobile QR clipped')
+          const cfgBtn = button('Configure')
+          if (cfgBtn) {
+            cfgBtn.click()
+            await wait(75)
+            const qr = button('Mobile QR')
+            check(qr && box(qr).right <= box(qr.parentElement).right + 1, 'Mobile QR clipped')
+          }
         }
+      } else if (tab === 3) {
+        for (const el of all('select')) check(box(el).right <= box(content).right + 1, 'AI hub selector clipped')
+      } else if (tab === 4) {
         if (w === 860) {
-          all('.gh-underline-tab')[1].click()
-          await wait(125)
           const more = button(lang === 'en' ? 'More' : '更多')
           content.scrollTop += box(more).top - 255
           await wait(350)
@@ -92,7 +91,10 @@ async function checkLayouts() {
           const last = all('.action-menu-item').at(-1)
           check(last && box(last).bottom <= box(menu).bottom + 1, 'last action unreachable')
         }
-      } else if (tab === 5) {
+      } else if (tab === 6) {
+        const suite = all('select').find(el => el.querySelector('option[value="core"]'))
+        check(suite && box(suite).right <= box(suite.parentElement).right + 1, 'site selector clipped')
+      } else if (tab === 8) {
         if (w <= 1024) check(frame.contentWindow.getComputedStyle(one('.settings-nav')).position === 'static', 'sticky settings overlap')
         const hosts = all('.settings-endpoint input[placeholder="127.0.0.1"]')
         check(hosts.length === 2, 'missing endpoint')
@@ -167,7 +169,7 @@ try {
     ], { windowsHide: true, timeout: 60000 })
     const result = stdout.match(/<body>(PASS [0-9]+|FAIL [^<]*)<\/body>/)?.[1]
     console.log(lang, theme, result || 'no result')
-    if (result !== 'PASS 48') process.exitCode = 1
+    if (result !== 'PASS 72') process.exitCode = 1
   }
 } finally {
   server.close()

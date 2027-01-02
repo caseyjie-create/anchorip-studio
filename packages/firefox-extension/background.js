@@ -3,6 +3,7 @@ const DEFAULT_PORT = 18199
 const SYNC_PERIOD_MS = 60_000
 const SYNC_TIMEOUT_MS = 5_000
 let containerMap = null // { [cookieStoreId]: { lineId, lineName } }
+let autoContainerDomains = {} // { [rootDomain]: cookieStoreId }
 let studioPort = DEFAULT_PORT
 let studioToken = ''
 let syncGeneration = 0
@@ -22,12 +23,22 @@ function setPairing(port, token) {
 
 async function loadConfig() {
   try {
-    const data = await browser.storage.local.get(['studioPort', 'studioToken', 'containerMap'])
+    const data = await browser.storage.local.get([
+      'studioPort',
+      'studioToken',
+      'containerMap',
+      'autoContainerDomains',
+    ])
     setPairing(data.studioPort, data.studioToken)
     containerMap = data.containerMap && typeof data.containerMap === 'object' ? data.containerMap : {}
+    autoContainerDomains =
+      data.autoContainerDomains && typeof data.autoContainerDomains === 'object'
+        ? data.autoContainerDomains
+        : {}
   } catch {
     setPairing(DEFAULT_PORT, '')
     containerMap = null
+    autoContainerDomains = {}
   }
 }
 
@@ -67,7 +78,10 @@ async function reconcileContainerPorts() {
   const requestedAt = Date.now()
   try {
     const res = await fetch(`http://127.0.0.1:${studioPort}/api/v1/status`, {
-      headers: { Authorization: `Bearer ${studioToken}` },
+      headers: {
+        Authorization: `Bearer ${studioToken}`,
+        'X-AnchorIP-Client': 'firefox-amo',
+      },
       signal: AbortSignal.timeout(SYNC_TIMEOUT_MS),
     })
     const data = res.ok ? await res.json() : null
@@ -93,7 +107,46 @@ browser.storage.onChanged.addListener((changes, area) => {
     changes.studioToken ? changes.studioToken.newValue : studioToken,
   )
   if (changes.containerMap) containerMap = changes.containerMap.newValue || {}
+  if (changes.autoContainerDomains) autoContainerDomains = changes.autoContainerDomains.newValue || {}
 })
+
+function findAutoContainerForUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl || '')
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null
+    const host = u.hostname.toLowerCase().replace(/\.+$/, '')
+    if (!host || host === '127.0.0.1' || host === 'localhost') return null
+    for (const [dom, storeId] of Object.entries(autoContainerDomains || {})) {
+      const clean = String(dom || '').toLowerCase().trim()
+      if (!clean || !storeId) continue
+      if (host === clean || host.endsWith(`.${clean}`)) {
+        return { domain: clean, cookieStoreId: storeId }
+      }
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
+if (browser.tabs?.onUpdated) {
+  browser.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+    if (!changeInfo.url || tab?.cookieStoreId !== 'firefox-default') return
+    await readyPromise
+    const match = findAutoContainerForUrl(changeInfo.url)
+    if (!match || !containerMap?.[match.cookieStoreId]?.lineId) return
+    try {
+      await browser.tabs.create({
+        url: changeInfo.url,
+        cookieStoreId: match.cookieStoreId,
+        active: tab.active !== false,
+      })
+      await browser.tabs.remove(tabId)
+    } catch {
+      // Ignore if tab already closed or container removed
+    }
+  })
+}
 
 browser.proxy.onRequest.addListener(
   async (details) => {
@@ -135,6 +188,66 @@ browser.runtime.onMessage.addListener(async (msg) => {
   if (msg?.type === 'FETCH_STUDIO_LINES') {
     await loadConfig()
     return reconcileContainerPorts()
+  }
+  if (msg?.type === 'START_ONE_CLICK_PAIR') {
+    const port = Number(msg.port) || DEFAULT_PORT
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/v1/extension/pair-request`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-AnchorIP-Client': 'firefox-amo',
+        },
+        body: '{}',
+      })
+      const data = await res.json().catch(() => ({}))
+      return res.ok ? { ok: true, ...data, port } : { ok: false, error: data?.error || `HTTP ${res.status}` }
+    } catch (e) {
+      return { ok: false, error: String(e?.message || e) }
+    }
+  }
+  if (msg?.type === 'POLL_ONE_CLICK_PAIR') {
+    const port = Number(msg.port) || DEFAULT_PORT
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/v1/extension/pair-poll`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ requestId: msg.requestId, pollSecret: msg.pollSecret }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (data?.status === 'approved' && data?.token) {
+        await browser.storage.local.set({ studioPort: data.port || port, studioToken: data.token })
+        setPairing(data.port || port, data.token)
+        await reconcileContainerPorts()
+        return { status: 'approved' }
+      }
+      return data
+    } catch {
+      return { status: 'pending' }
+    }
+  }
+  if (msg?.type === 'EXCHANGE_PAIR_TICKET') {
+    const port = Number(msg.port) || DEFAULT_PORT
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/v1/extension/exchange-ticket`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-AnchorIP-Client': 'firefox-amo',
+        },
+        body: JSON.stringify({ ticket: msg.ticket }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data?.ok && data?.token) {
+        await browser.storage.local.set({ studioPort: data.port || port, studioToken: data.token })
+        setPairing(data.port || port, data.token)
+        await reconcileContainerPorts()
+        return { ok: true }
+      }
+      return { ok: false, error: data?.error || `HTTP ${res.status}` }
+    } catch (e) {
+      return { ok: false, error: String(e?.message || e) }
+    }
   }
   return undefined
 })

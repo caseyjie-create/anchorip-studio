@@ -18,9 +18,12 @@ function applyStaticLocale() {
   $('pair-title').textContent = '连接本机 AnchorIP Studio（127.0.0.1）'
   $('pair-desc').textContent =
     '为每个 Firefox 容器标签组独立绑定本机固定住宅 IP 端口（127.0.0.1:18101+），强制 proxyDNS 防泄漏并支持 Fail-Closed 熔断，零云端遥测。'
-  $('step-1').textContent = '打开免费开源桌面端 AnchorIP Studio（v1.3+）'
-  $('step-2').textContent = '进入「设置 → 浏览器扩展」复制配对码（18199:ast_...）'
-  $('step-3').textContent = '粘贴到下方完成本地安全配对'
+  $('step-1').textContent = '打开免费开源桌面端 AnchorIP Studio（v1.3.5+）'
+  $('step-2').textContent = '点击下方按钮后，在桌面端弹窗点一下「允许」即可'
+  $('step-3').textContent = '为每个 Firefox 容器绑定独立固定住宅 IP 端口'
+  if ($('one-click-pair')) $('one-click-pair').textContent = '⚡ 一键连接本机 AnchorIP Studio'
+  if ($('pair-confirm-label')) $('pair-confirm-label').textContent = '请在桌面端核对 4 位确认码并点击「允许」：'
+  if ($('manual-pair-summary')) $('manual-pair-summary').textContent = '或者手动粘贴配对码（设置 → 浏览器扩展）'
   $('pair-save').textContent = '配对'
   $('retry-btn').textContent = '重试连接本机'
   $('download-btn').textContent = '下载免费桌面端 ↗'
@@ -119,6 +122,7 @@ async function render() {
 
   const identities = await browser.contextualIdentities.query({})
   if (seq !== renderSeq) return
+  await renderDefaultTabAlert(identities, containerMap, lines)
   root.replaceChildren()
 
   if (!identities || identities.length === 0) {
@@ -252,6 +256,136 @@ $('privacy-btn').addEventListener('click', () => {
 $('reset-btn').addEventListener('click', async () => {
   await browser.storage.local.remove(['studioToken'])
   await render()
+})
+
+function rootDomainFromUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl || '')
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return ''
+    const host = u.hostname.toLowerCase().replace(/\.+$/, '')
+    if (!host || host === '127.0.0.1' || host === 'localhost') return ''
+    const parts = host.split('.').filter(Boolean)
+    return parts.length <= 2 ? host : parts.slice(-2).join('.')
+  } catch {
+    return ''
+  }
+}
+
+async function renderDefaultTabAlert(identities, containerMap, lines) {
+  const box = $('default-tab-alert')
+  if (!box) return
+  box.replaceChildren()
+  box.classList.add('hidden')
+  if (!browser.tabs?.query) return
+  const tabs = await browser.tabs.query({ active: true, currentWindow: true })
+  const tab = tabs?.[0]
+  if (!tab || tab.cookieStoreId !== 'firefox-default') return
+  const domain = rootDomainFromUrl(tab.url)
+  if (!domain) return
+  const boundContainers = (identities || []).filter((id) => containerMap?.[id.cookieStoreId]?.lineId)
+  if (boundContainers.length === 0) return
+  const target = boundContainers[0]
+  const line = lines.find((l) => l.id === containerMap[target.cookieStoreId]?.lineId)
+  const stored = await browser.storage.local.get(['autoContainerDomains'])
+  const autoMap = stored.autoContainerDomains && typeof stored.autoContainerDomains === 'object'
+    ? stored.autoContainerDomains
+    : {}
+
+  const title = document.createElement('strong')
+  title.className = 'onboard-title'
+  title.textContent = IS_ZH
+    ? '当前为普通标签页（默认直连，未走固定 IP）'
+    : 'Current tab is in Default context (direct, not fixed IP)'
+  const btn = document.createElement('button')
+  btn.type = 'button'
+  btn.className = 'primary w-full mt-6'
+  btn.textContent = IS_ZH
+    ? `⚡ 在「${target.name}」容器中重新打开 ${domain}${line ? ` (:${line.localPort})` : ''}`
+    : `⚡ Reopen ${domain} in "${target.name}" container`
+  btn.addEventListener('click', async () => {
+    await browser.tabs.create({ url: tab.url, cookieStoreId: target.cookieStoreId, active: true })
+    if (tab.id) await browser.tabs.remove(tab.id).catch(() => {})
+    window.close()
+  })
+  const label = document.createElement('label')
+  label.className = 'auto-check'
+  const chk = document.createElement('input')
+  chk.type = 'checkbox'
+  chk.checked = autoMap[domain] === target.cookieStoreId
+  chk.addEventListener('change', async () => {
+    const next = { ...autoMap }
+    if (chk.checked) next[domain] = target.cookieStoreId
+    else delete next[domain]
+    await browser.storage.local.set({ autoContainerDomains: next })
+  })
+  const span = document.createElement('span')
+  span.textContent = IS_ZH
+    ? `以后打开 ${domain} 自动切入「${target.name}」容器`
+    : `Always open ${domain} in "${target.name}" container`
+  label.appendChild(chk)
+  label.appendChild(span)
+  box.appendChild(title)
+  box.appendChild(btn)
+  box.appendChild(label)
+  box.classList.remove('hidden')
+}
+
+let ffPollTimer = null
+
+function stopFfPolling() {
+  if (ffPollTimer) {
+    clearInterval(ffPollTimer)
+    ffPollTimer = null
+  }
+}
+
+$('one-click-pair')?.addEventListener('click', async () => {
+  stopFfPolling()
+  const btn = $('one-click-pair')
+  const box = $('pair-confirm-box')
+  const codeEl = $('pair-confirm-code')
+  const statusEl = $('status')
+  const saved = await browser.storage.local.get(['studioPort'])
+  const port = Number(saved.studioPort) || 18199
+  if (btn) btn.disabled = true
+  const res = await browser.runtime.sendMessage({ type: 'START_ONE_CLICK_PAIR', port })
+  if (btn) btn.disabled = false
+  if (!res?.ok) {
+    statusEl.className = 'status warn'
+    statusEl.textContent = IS_ZH
+      ? '未检测到本机 AnchorIP Studio，请先启动桌面端后再点击连接。'
+      : 'AnchorIP Studio is not reachable on 127.0.0.1. Launch the desktop app first.'
+    return
+  }
+  if (box && codeEl) {
+    box.classList.remove('hidden')
+    codeEl.textContent = res.confirmCode || '----'
+  }
+  let tries = 0
+  ffPollTimer = setInterval(async () => {
+    tries += 1
+    if (tries > 60) {
+      stopFfPolling()
+      box?.classList.add('hidden')
+      return
+    }
+    const poll = await browser.runtime.sendMessage({
+      type: 'POLL_ONE_CLICK_PAIR',
+      port: res.port || port,
+      requestId: res.requestId,
+      pollSecret: res.pollSecret,
+    })
+    if (poll?.status === 'approved') {
+      stopFfPolling()
+      box?.classList.add('hidden')
+      await render()
+    } else if (poll?.status === 'rejected' || poll?.status === 'expired') {
+      stopFfPolling()
+      box?.classList.add('hidden')
+      statusEl.className = 'status warn'
+      statusEl.textContent = IS_ZH ? '配对请求已拒绝或过期。' : 'Pairing request rejected or expired.'
+    }
+  }, 1200)
 })
 
 applyStaticLocale()

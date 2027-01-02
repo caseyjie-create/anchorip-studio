@@ -16,10 +16,10 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
-test('extractSitePresetsFromTs parses all 38 built-in official site presets', () => {
+test('extractSitePresetsFromTs parses all 39 built-in official site presets', () => {
   const src = fs.readFileSync(path.resolve(__dirname, '../src/data/routing-presets.ts'), 'utf8')
   const presets = extractSitePresetsFromTs(src)
-  assert.equal(presets.length, 38)
+  assert.equal(presets.length, 39)
   const claude = presets.find((p) => p.id === 'site-claude')
   assert.ok(claude)
   assert.ok(claude.domains.includes('claude.ai'))
@@ -87,14 +87,14 @@ test('buildAuditMarkdownReport merges static findings, high-vote community sugge
   assert.ok(!md.includes('google-analytics.com'))
 })
 
-test('browser extension DOMAIN_BUNDLES matches all 38 official site presets in routing-presets.ts', () => {
+test('browser extension DOMAIN_BUNDLES matches all 39 official site presets in routing-presets.ts', () => {
   const tsSrc = fs.readFileSync(path.resolve(__dirname, '../src/data/routing-presets.ts'), 'utf8')
   const popupSrc = fs.readFileSync(
     path.resolve(__dirname, '../packages/browser-extension/popup.js'),
     'utf8',
   )
   const tsPresets = extractSitePresetsFromTs(tsSrc)
-  assert.equal(tsPresets.length, 38)
+  assert.equal(tsPresets.length, 39)
 
   const bundleBlockMatch = popupSrc.match(/const DOMAIN_BUNDLES = \[([\s\S]*?)\n\]/)
   assert.ok(bundleBlockMatch, 'DOMAIN_BUNDLES block must exist in popup.js')
@@ -111,7 +111,7 @@ test('browser extension DOMAIN_BUNDLES matches all 38 official site presets in r
     popupPresets.push({ id: m[1], domains })
   }
 
-  assert.equal(popupPresets.length, 38)
+  assert.equal(popupPresets.length, 39)
   const popupMap = new Map(popupPresets.map((p) => [p.id, p.domains]))
   for (const tsPreset of tsPresets) {
     assert.ok(popupMap.has(tsPreset.id), `missing ${tsPreset.id} in popup.js DOMAIN_BUNDLES`)

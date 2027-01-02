@@ -38,6 +38,9 @@ export function CommandPalette({
   onLaunchSandbox,
   onRunScene,
   onPanicPauseAll,
+  onStartBrowserPairing,
+  onCopyPairingCode,
+  onLaunchAntigravity,
 }: {
   open: boolean
   state: DashboardState
@@ -52,6 +55,9 @@ export function CommandPalette({
   onLaunchSandbox: (lineId: string) => void
   onRunScene: (sceneId: string) => void
   onPanicPauseAll: () => void
+  onStartBrowserPairing?: () => void
+  onCopyPairingCode?: () => void
+  onLaunchAntigravity?: () => void
 }) {
   const [query, setQuery] = useState('')
   const [selectedIdx, setSelectedIdx] = useState(0)
@@ -85,25 +91,72 @@ export function CommandPalette({
         onSelect: () => onNavigate('dashboard'),
       },
       {
-        id: 'nav-workspaces-pac',
+        id: 'nav-browser-rules',
         category: bi('页面跳转', 'Navigate'),
         label: bi(
-          `前往：按网站自动分流（PAC + ${routerPortLabel} 智能总口）`,
-          `Go to Auto-Route by Site (PAC + ${routerPortLabel} Smart Router)`,
+          `前往：日常浏览器分流（网站勾选 + ${routerPortLabel} 智能总口）`,
+          `Go to Browser Routing (Sites + ${routerPortLabel} Smart Router)`,
         ),
         icon: 'nav',
-        onSelect: () => (onGoRoutingTab ? onGoRoutingTab('pac') : onNavigate('workspaces')),
+        onSelect: () => (onGoRoutingTab ? onGoRoutingTab('pac') : onNavigate('browser-rules')),
+      },
+      {
+        id: 'nav-ai-apps',
+        category: bi('页面跳转', 'Navigate'),
+        label: bi('前往：AI 客户端与开发（反重力 / Cursor / Claude）', 'Go to AI Clients & Dev Hub'),
+        icon: 'nav',
+        onSelect: () => onNavigate('ai-apps'),
       },
       {
         id: 'nav-workspaces-isolated',
         category: bi('页面跳转', 'Navigate'),
         label: bi(
-          '前往：独立隔离浏览器 & 应用工作空间',
-          'Go to Isolated Browser & App Workspaces',
+          '前往：多账号隔离空间（独立浏览器 & 终端）',
+          'Go to Isolated Workspaces',
         ),
         icon: 'nav',
         onSelect: () => (onGoRoutingTab ? onGoRoutingTab('isolated') : onNavigate('workspaces')),
       },
+      {
+        id: 'nav-router-gateway',
+        category: bi('页面跳转', 'Navigate'),
+        label: bi('前往：路由器与常驻网关（v1.4 预告）', 'Go to Router & Gateway (v1.4 Preview)'),
+        icon: 'nav',
+        onSelect: () => onNavigate('router-gateway'),
+      },
+      ...(onStartBrowserPairing
+        ? ([
+            {
+              id: 'action-pair-ext',
+              category: bi('快捷动作', 'Action'),
+              label: bi('⚡ 一键免码配对浏览器扩展（Chrome / Edge / Firefox）', 'Pair Browser Extension in 1 Click'),
+              icon: 'workspace',
+              onSelect: () => onStartBrowserPairing(),
+            },
+          ] as CommandPaletteItem[])
+        : []),
+      ...(onCopyPairingCode
+        ? ([
+            {
+              id: 'action-copy-ext-code',
+              category: bi('快捷动作', 'Action'),
+              label: bi('复制浏览器扩展手动配对码（端口:令牌）', 'Copy Browser Extension Pairing Code'),
+              icon: 'workspace',
+              onSelect: () => onCopyPairingCode(),
+            },
+          ] as CommandPaletteItem[])
+        : []),
+      ...(onLaunchAntigravity
+        ? ([
+            {
+              id: 'action-launch-antigravity',
+              category: bi('AI 客户端', 'AI Client'),
+              label: bi('⚡ 用固定 IP 一键启动 Google Antigravity（反重力）', 'Launch Google Antigravity on Fixed IP'),
+              icon: 'sandbox',
+              onSelect: () => onLaunchAntigravity(),
+            },
+          ] as CommandPaletteItem[])
+        : []),
       {
         id: 'nav-lines',
         category: bi('页面跳转', 'Navigate'),
@@ -134,6 +187,13 @@ export function CommandPalette({
       },
       ...(onGoSettingsSection
         ? ([
+            {
+              id: 'nav-settings-ext',
+              category: bi('设置直达', 'Settings'),
+              label: bi('设置：浏览器扩展配对与本地 API', 'Settings: Browser Extension Pairing'),
+              icon: 'nav',
+              onSelect: () => onGoSettingsSection('browserExt'),
+            },
             {
               id: 'nav-settings-ai',
               category: bi('设置直达', 'Settings'),
@@ -247,6 +307,9 @@ export function CommandPalette({
     onLaunchSandbox,
     onRunScene,
     onPanicPauseAll,
+    onStartBrowserPairing,
+    onCopyPairingCode,
+    onLaunchAntigravity,
   ])
 
   const filtered = useMemo(() => {

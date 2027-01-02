@@ -290,37 +290,48 @@ button {
 }
 
 .gh-nav-group-label {
-  font-size: 10.5px;
-  font-weight: 600;
+  font-size: 10px;
+  font-weight: 650;
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--gh-fg-subtle);
-  padding: 6px 10px 4px;
+  padding: 8px 10px 3px;
 }
 
 .nav-list {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
   flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 1px;
 }
 
 .nav-item {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   width: 100%;
   border: none;
   background: transparent;
   color: var(--gh-fg-secondary);
-  padding: 8px 10px;
+  padding: 6px 9px;
   border-radius: 8px;
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
   text-align: left;
+  flex-shrink: 0;
   transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.nav-item .nav-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 
 .nav-item svg {
@@ -374,10 +385,26 @@ button {
 
 .sidebar-foot {
   margin-top: auto;
-  padding-top: 10px;
+  padding-top: 6px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.nav-badge.warn {
+  background: var(--gh-warn-bg);
+  color: var(--gh-warn-fg);
+  border: 1px solid var(--gh-warn-border);
+  font-weight: 700;
+}
+
+.nav-badge.preview {
+  background: var(--gh-accent-subtle);
+  color: var(--gh-accent);
+  font-size: 10px;
+  padding: 0 5px;
+  min-width: 0;
 }
 
 .gh-daemon-box {

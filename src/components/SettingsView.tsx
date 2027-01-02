@@ -7,8 +7,10 @@ import {
   ChevronUp,
   Copy,
   Download,
+  ExternalLink,
   FileText,
   KeyRound,
+  Puzzle,
   Radio,
   RotateCcw,
   Save,
@@ -18,6 +20,7 @@ import {
   Smartphone,
   Terminal,
   Upload,
+  Zap,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
@@ -30,12 +33,28 @@ import type {
   StudioConfig,
   UpstreamSettings,
 } from '../types'
-import { installIdeMcpConfig, saveMcpControlSettings } from '../api'
+import {
+  CHROME_STORE_URL,
+  EDGE_STORE_URL,
+  FIREFOX_STORE_URL,
+  installIdeMcpConfig,
+  openExternal,
+  saveMcpControlSettings,
+} from '../api'
 import { maskIpDisplay } from '../data/geo-places'
+import { buildShellProxySnippet, isMacDesktop } from '../utils/platform'
 import { RemotePanelCard } from './RemotePanelCard'
 import { SyncDirCard, type SyncUpdateReason } from './SyncDirCard'
 
-type SettingsSectionId = 'upstream' | 'alerts' | 'daemon' | 'remote' | 'ai' | 'backup' | 'security'
+type SettingsSectionId =
+  | 'upstream'
+  | 'browserExt'
+  | 'alerts'
+  | 'daemon'
+  | 'remote'
+  | 'ai'
+  | 'backup'
+  | 'security'
 
 function parseHour(s: string, fb: number): number {
   const t = s.trim()
@@ -98,11 +117,12 @@ export function SettingsView({
   masked = false,
   bi,
   busy,
-  appVersion = '1.3.4',
+  appVersion = '1.3.5',
   latestRelease,
   hasUpdate = false,
   focusSection = null,
   onConsumeFocusSection,
+  onStartBrowserPairing,
   onCheckUpdate,
   onOpenUpdateModal,
   onSaveSettings,
@@ -123,6 +143,7 @@ export function SettingsView({
   hasUpdate?: boolean
   focusSection?: string | null
   onConsumeFocusSection?: () => void
+  onStartBrowserPairing?: () => void
   onCheckUpdate?: () => void
   onOpenUpdateModal?: () => void
   onSaveSettings: (patch: {
@@ -308,6 +329,7 @@ export function SettingsView({
     if (!focusSection) return
     const allowed: SettingsSectionId[] = [
       'upstream',
+      'browserExt',
       'alerts',
       'daemon',
       'remote',
@@ -642,7 +664,11 @@ export function SettingsView({
     : `anchor pair ${apiPort}:${config.apiToken}`
 
   const shellEnvSnippet = firstActiveLine
-    ? `# PowerShell (${firstActiveLine.name} :${firstActiveLine.localPort})\n$env:HTTP_PROXY='http://127.0.0.1:${firstActiveLine.localPort}'; $env:HTTPS_PROXY='http://127.0.0.1:${firstActiveLine.localPort}'; $env:ALL_PROXY='socks5h://127.0.0.1:${firstActiveLine.localPort}'; $env:NO_PROXY='127.0.0.1,localhost'`
+    ? buildShellProxySnippet(
+        firstActiveLine.localPort,
+        isMacDesktop() ? 'posix' : 'powershell',
+        firstActiveLine.name,
+      )
     : bi(
         '# 请先在「固定 IP 池」添加或启用一条非热备固定专线',
         '# Please add or enable an active (non-standby) Fixed IP line first',
@@ -659,6 +685,7 @@ export function SettingsView({
 
   const navItems: { id: SettingsSectionId; label: string; icon: React.ReactNode }[] = [
     { id: 'upstream', label: bi('本机上网通道', 'Local Gateway'), icon: <Radio size={14} /> },
+    { id: 'browserExt', label: bi('浏览器扩展配对', 'Browser Extension'), icon: <Puzzle size={14} /> },
     { id: 'alerts', label: bi('远程异常推送', 'Remote Alerts'), icon: <BellRing size={14} /> },
     {
       id: 'daemon',
@@ -790,6 +817,92 @@ export function SettingsView({
               checked={alertRegion}
               onChange={setAlertRegion}
             />
+          </section>
+
+          {/* 1.5. Browser Extension Pairing & Local API */}
+          <section id="settings-browserExt" className="gh-box">
+            <div className="gh-box-header" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <h3 className="gh-box-title">
+                <Puzzle size={14} color="var(--gh-accent)" />
+                {bi('浏览器扩展配对与本地 API', 'Browser Extension Pairing & Local API')}
+              </h3>
+              <span className={`pill ${state.extensionStatus?.online ? 'pill-ok' : 'pill-warn'}`}>
+                {state.extensionStatus?.online
+                  ? bi('扩展已在线', 'Extension Online')
+                  : bi('暂未检测到扩展连接', 'Not Connected')}
+              </span>
+            </div>
+            <div className="gh-box-body" style={{ display: 'flex', flexDirection: 'column', gap: 11 }}>
+              <div className="muted" style={{ fontSize: 12, lineHeight: 1.55 }}>
+                {bi(
+                  '日常 Chrome / Edge / Firefox 浏览器只需安装官方扩展并点一次「一键免码配对」，即可自动同步「日常浏览器分流」中勾选的网站规则。本机 API 严格仅监听 127.0.0.1 回环地址。',
+                  'Install the official Chrome / Edge / Firefox extension and click 1-Click Pair to sync all Website & IP routing rules automatically. Local API listens on 127.0.0.1 only.',
+                )}
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                {onStartBrowserPairing && (
+                  <button
+                    type="button"
+                    className="btn btn-emerald btn-sm"
+                    disabled={busy !== null}
+                    onClick={onStartBrowserPairing}
+                  >
+                    <Zap size={12} />
+                    {bi('一键免码配对浏览器', '1-Click Pair Browser')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() =>
+                    onCopyText(
+                      `${apiPort}:${config.apiToken}`,
+                      bi('已复制浏览器扩展手动配对码（端口:令牌）', 'Copied manual pairing code (port:token)'),
+                    )
+                  }
+                >
+                  <Copy size={12} />
+                  {bi('复制手动配对码', 'Copy Manual Code')}
+                </button>
+                <span className="mono muted" style={{ fontSize: 11.5 }}>
+                  {masked ? '127.0.0.1:••••' : `127.0.0.1:${apiPort}`} · {masked ? 'ast_••••' : 'ast_***'}
+                </span>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => void openExternal(CHROME_STORE_URL)}
+                >
+                  <ExternalLink size={11} />
+                  {bi('Chrome 官方商店', 'Chrome Web Store')}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => void openExternal(EDGE_STORE_URL)}
+                >
+                  <ExternalLink size={11} />
+                  {bi('Edge 官方商店', 'Edge Add-ons')}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => void openExternal(FIREFOX_STORE_URL)}
+                >
+                  <ExternalLink size={11} />
+                  {bi('Firefox 官方商店 (AMO)', 'Firefox AMO')}
+                </button>
+              </div>
+              {state.extensionStatus?.connectedBrowsers && state.extensionStatus.connectedBrowsers.length > 0 && (
+                <div className="muted mono" style={{ fontSize: 11 }}>
+                  {bi('已连接客户端：', 'Connected clients: ')}
+                  {state.extensionStatus.connectedBrowsers.join(', ')}
+                </div>
+              )}
+            </div>
           </section>
 
           {/* 2. Remote Webhook Alerts */}

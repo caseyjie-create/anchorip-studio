@@ -1,4 +1,4 @@
-use crate::types::{AuditTarget, BypassSocketLeak, ProcessBypassAudit};
+use crate::types::{AuditTarget, BypassSocketLeak, ProcessBypassAudit, RunningAppRadarItem};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -429,6 +429,203 @@ fn resolve_pid_image_name(pid: u32) -> Option<String> {
             .map(str::to_owned)
             .or(Some(s))
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct KnownAppSpec {
+    app_id: &'static str,
+    display_name: &'static str,
+    category: &'static str,
+    match_stems: &'static [&'static str],
+}
+
+const KNOWN_RUNNING_APPS: &[KnownAppSpec] = &[
+    KnownAppSpec {
+        app_id: "antigravity",
+        display_name: "Google Antigravity",
+        category: "ai_client",
+        match_stems: &["antigravity"],
+    },
+    KnownAppSpec {
+        app_id: "cursor",
+        display_name: "Cursor IDE",
+        category: "ai_client",
+        match_stems: &["cursor"],
+    },
+    KnownAppSpec {
+        app_id: "claude-desktop",
+        display_name: "Claude Desktop",
+        category: "ai_client",
+        match_stems: &["claude"],
+    },
+    KnownAppSpec {
+        app_id: "windsurf",
+        display_name: "Windsurf IDE",
+        category: "ai_client",
+        match_stems: &["windsurf"],
+    },
+    KnownAppSpec {
+        app_id: "vscode",
+        display_name: "VS Code",
+        category: "ai_client",
+        match_stems: &["code"],
+    },
+    KnownAppSpec {
+        app_id: "chrome",
+        display_name: "Google Chrome",
+        category: "browser",
+        match_stems: &["chrome", "google chrome"],
+    },
+    KnownAppSpec {
+        app_id: "edge",
+        display_name: "Microsoft Edge",
+        category: "browser",
+        match_stems: &["msedge", "microsoft edge"],
+    },
+    KnownAppSpec {
+        app_id: "firefox",
+        display_name: "Mozilla Firefox",
+        category: "browser",
+        match_stems: &["firefox"],
+    },
+    KnownAppSpec {
+        app_id: "safari",
+        display_name: "Safari",
+        category: "browser",
+        match_stems: &["safari", "com.apple.webkit.networking"],
+    },
+    KnownAppSpec {
+        app_id: "telegram",
+        display_name: "Telegram",
+        category: "messenger",
+        match_stems: &["telegram"],
+    },
+];
+
+fn normalize_proc_stem(raw: &str) -> String {
+    let low = raw.trim().to_ascii_lowercase();
+    low.strip_suffix(".exe").unwrap_or(&low).to_owned()
+}
+
+fn build_running_app_radar(
+    proc_snap: &HashMap<u32, (u32, String)>,
+    sockets: &[OsTcpSocket],
+    anchor_ports: &[u16],
+    local_api_port: u16,
+) -> Vec<RunningAppRadarItem> {
+    let parent_map: HashMap<u32, u32> = proc_snap
+        .iter()
+        .map(|(&pid, &(ppid, _))| (pid, ppid))
+        .collect();
+    let anchor_set: HashSet<u16> = anchor_ports.iter().copied().filter(|&p| p > 0).collect();
+
+    let mut items = Vec::new();
+    for spec in KNOWN_RUNNING_APPS {
+        let mut seed_pids: Vec<u32> = proc_snap
+            .iter()
+            .filter_map(|(&pid, (_, name))| {
+                let stem = normalize_proc_stem(name);
+                spec.match_stems
+                    .iter()
+                    .any(|m| stem == *m)
+                    .then_some(pid)
+            })
+            .collect();
+        if seed_pids.is_empty() {
+            continue;
+        }
+        seed_pids.sort_unstable();
+
+        // Pick top-most ancestor PID among matching stems as stable root_pid.
+        let seed_set: HashSet<u32> = seed_pids.iter().copied().collect();
+        let root_pid = seed_pids
+            .iter()
+            .copied()
+            .find(|pid| {
+                parent_map
+                    .get(pid)
+                    .is_none_or(|ppid| !seed_set.contains(ppid))
+            })
+            .unwrap_or(seed_pids[0]);
+
+        let tree_pids = collect_descendant_pids(&seed_pids, &parent_map);
+        let mut via_anchor_count = 0usize;
+        let mut bypass_count = 0usize;
+        let mut hit_ports: HashSet<u16> = HashSet::new();
+
+        for sock in sockets {
+            if !tree_pids.contains(&sock.pid) {
+                continue;
+            }
+            let normalized = match sock.remote_ip {
+                IpAddr::V6(v6) => v6
+                    .to_ipv4_mapped()
+                    .map(IpAddr::V4)
+                    .unwrap_or(IpAddr::V6(v6)),
+                other => other,
+            };
+            if normalized.is_loopback() && anchor_set.contains(&sock.remote_port) {
+                via_anchor_count += 1;
+                hit_ports.insert(sock.remote_port);
+                continue;
+            }
+            if normalized.is_loopback()
+                && (sock.remote_port == local_api_port
+                    || (19222..=19299).contains(&sock.remote_port))
+            {
+                continue;
+            }
+            match classify_remote_socket(
+                sock.remote_ip,
+                sock.remote_port,
+                0,
+                local_api_port,
+                None,
+                &[],
+            ) {
+                SocketRouteClass::DirectPublicBypass | SocketRouteClass::OtherLocalProxy => {
+                    bypass_count += 1;
+                }
+                SocketRouteClass::ViaExpectedGateway | SocketRouteClass::LocalInternalIgnored => {}
+            }
+        }
+
+        let mut anchor_ports_vec: Vec<u16> = hit_ports.into_iter().collect();
+        anchor_ports_vec.sort_unstable();
+
+        let status = if via_anchor_count > 0 && bypass_count == 0 {
+            "routed"
+        } else if via_anchor_count > 0 {
+            "partial_routed"
+        } else if bypass_count > 0 {
+            "bypassing"
+        } else {
+            "running_idle"
+        };
+
+        items.push(RunningAppRadarItem {
+            app_id: spec.app_id.to_owned(),
+            display_name: spec.display_name.to_owned(),
+            category: spec.category.to_owned(),
+            root_pid,
+            process_count: tree_pids.len(),
+            via_anchor_count,
+            bypass_count,
+            anchor_ports: anchor_ports_vec,
+            status: status.to_owned(),
+        });
+    }
+
+    items
+}
+
+/// Strictly read-only OS snapshot scanning well-known AI desktop apps, browsers, and messengers
+/// (including descendant child processes such as Antigravity's `language_server` or Chromium's
+/// `NetworkService`) to detect whether active traffic flows through AnchorIP or bypasses it.
+pub fn scan_known_running_apps(anchor_ports: &[u16], local_api_port: u16) -> Vec<RunningAppRadarItem> {
+    let proc_snap = read_os_process_snapshot();
+    let sockets = read_os_active_tcp_sockets();
+    build_running_app_radar(&proc_snap, &sockets, anchor_ports, local_api_port)
 }
 
 /// Strictly read-only OS socket audit: verifies whether tracked workspaces and bound desktop apps
@@ -910,5 +1107,62 @@ n192.168.1.5:50000->1.1.1.1:443
             Some(&(8891, "Google Chrome".to_owned()))
         );
         assert_eq!(owners.len(), 2);
+    }
+
+    #[test]
+    fn running_app_radar_aggregates_antigravity_children_and_classifies_statuses() {
+        let mut proc_snap = HashMap::new();
+        // Antigravity root + child language_server_macos_arm64
+        proc_snap.insert(100, (1, "Antigravity".to_owned()));
+        proc_snap.insert(101, (100, "language_server_macos_arm64".to_owned()));
+        // Cursor root -> fully routed through :18100
+        proc_snap.insert(200, (1, "Cursor.exe".to_owned()));
+        // Chrome root + NetworkService -> partial (claude via :18101, other site direct)
+        proc_snap.insert(300, (1, "chrome.exe".to_owned()));
+        proc_snap.insert(301, (300, "chrome.exe".to_owned()));
+        // Telegram root -> idle (only loopback API)
+        proc_snap.insert(400, (1, "Telegram".to_owned()));
+
+        let lo4: IpAddr = "127.0.0.1".parse().unwrap();
+        let pub4: IpAddr = "203.0.113.20".parse().unwrap();
+        let sockets = vec![
+            // Antigravity child bypassing to :7897 -> bypassing!
+            OsTcpSocket { pid: 101, protocol: "tcp4", remote_ip: lo4, remote_port: 7897 },
+            OsTcpSocket { pid: 101, protocol: "tcp4", remote_ip: pub4, remote_port: 443 },
+            // Cursor routed through :18100 + ignored CDP :19222 -> routed!
+            OsTcpSocket { pid: 200, protocol: "tcp4", remote_ip: lo4, remote_port: 18100 },
+            OsTcpSocket { pid: 200, protocol: "tcp4", remote_ip: lo4, remote_port: 19222 },
+            // Chrome partial_routed (:18101 + direct public + ignored local API :18199)
+            OsTcpSocket { pid: 301, protocol: "tcp4", remote_ip: lo4, remote_port: 18101 },
+            OsTcpSocket { pid: 301, protocol: "tcp4", remote_ip: pub4, remote_port: 443 },
+            OsTcpSocket { pid: 301, protocol: "tcp4", remote_ip: lo4, remote_port: 18199 },
+        ];
+
+        let items = build_running_app_radar(&proc_snap, &sockets, &[18100, 18101], 18199);
+        let by_id: HashMap<&str, &RunningAppRadarItem> =
+            items.iter().map(|i| (i.app_id.as_str(), i)).collect();
+
+        let ag = by_id["antigravity"];
+        assert_eq!(ag.root_pid, 100);
+        assert_eq!(ag.process_count, 2);
+        assert_eq!(ag.via_anchor_count, 0);
+        assert_eq!(ag.bypass_count, 2);
+        assert_eq!(ag.status, "bypassing");
+
+        let cur = by_id["cursor"];
+        assert_eq!(cur.via_anchor_count, 1);
+        assert_eq!(cur.bypass_count, 0);
+        assert_eq!(cur.anchor_ports, vec![18100]);
+        assert_eq!(cur.status, "routed");
+
+        let ch = by_id["chrome"];
+        assert_eq!(ch.root_pid, 300);
+        assert_eq!(ch.via_anchor_count, 1);
+        assert_eq!(ch.bypass_count, 1);
+        assert_eq!(ch.anchor_ports, vec![18101]);
+        assert_eq!(ch.status, "partial_routed");
+
+        let tg = by_id["telegram"];
+        assert_eq!(tg.status, "running_idle");
     }
 }

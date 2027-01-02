@@ -12,9 +12,11 @@ import {
   Network,
   RefreshCw,
   Rocket,
+  Router,
   Search,
   Settings,
   ShieldCheck,
+  Sparkles,
   Store,
   Sun,
 } from 'lucide-react'
@@ -22,11 +24,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   addBypassDomain,
   allowDomainGuardHost,
+  approveExtensionPairing,
   batchDeletePacRules,
   batchImportLines,
   batchSetLinesLock,
   batchUpsertPacRules,
-  blockDomainGuardHost,
   checkUpstreamHealth,
   checkWorkspaceAssociationRisk,
   clearConnectionRecords,
@@ -35,6 +37,7 @@ import {
   clearWorkspaceCache,
   closeActiveConnection,
   closeAllActiveConnections,
+  configureIdeProxySettings,
   confirmExitSwapAndResume,
   createWorkspaceShortcut,
   deleteAppRoute,
@@ -53,6 +56,7 @@ import {
   importBackupBundle,
   importRulePack,
   importWorkspaceBundle,
+  launchAiClientFixedIp,
   launchEphemeralSandbox,
   launchWorkspace,
   openLocalRoutingPresetsFile,
@@ -64,6 +68,8 @@ import {
   probeLine,
   probeLineSites,
   promoteStandbyToLine,
+  refreshRunningAppRadar,
+  rejectExtensionPairing,
   removeBypassDomain,
   replaceLineExit,
   resetTrafficLedger,
@@ -71,6 +77,7 @@ import {
   saveLocalRoutingPresets,
   saveStudioSettings,
   setLineLockBaseline,
+  startOneClickBrowserPairing,
   subscribeCatalogUpdates,
   subscribeLocalRoutingPresetsUpdates,
   subscribeStarPromptReady,
@@ -82,16 +89,21 @@ import {
   upsertPacRule,
   upsertWorkspace,
   writeProjectEnv,
+  blockDomainGuardHost,
 } from './api'
+import { AiAppsHubView } from './components/AiAppsHubView'
 import { CommandPalette } from './components/CommandPalette'
 import { DashboardView } from './components/DashboardView'
+import { ExtensionPairApprovalModal } from './components/ExtensionPairApprovalModal'
 import { LinesPoolView } from './components/LinesPoolView'
 import { ProvidersView } from './components/ProvidersView'
+import { RouterGatewayPreviewView } from './components/RouterGatewayPreviewView'
 import { SettingsView } from './components/SettingsView'
 import { StarPromptPopover } from './components/StarPromptPopover'
 import { TrafficMonitorView } from './components/TrafficMonitorView'
 import { UpdatePromptModal } from './components/UpdatePromptModal'
 import { WorkspacesView, type RoutingSubTab } from './components/WorkspacesView'
+import { platformShortcutLabel } from './utils/platform'
 import {
   DESKTOP_APP_PRESETS,
   mergeAppRoutingPresets,
@@ -117,9 +129,18 @@ import type {
   WorkspaceConfig,
 } from './types'
 
-type NavTab = 'dashboard' | 'monitor' | 'workspaces' | 'pool' | 'providers' | 'settings'
+type NavTab =
+  | 'dashboard'
+  | 'monitor'
+  | 'browser-rules'
+  | 'ai-apps'
+  | 'workspaces'
+  | 'router-gateway'
+  | 'pool'
+  | 'providers'
+  | 'settings'
 
-const FALLBACK_APP_VERSION = '1.3.4'
+const FALLBACK_APP_VERSION = '1.3.5'
 const UPDATE_SKIP_STORAGE_KEY = 'anchorip_skipped_release_ver'
 const UPDATE_SNOOZE_STORAGE_KEY = 'anchorip_snoozed_release_until'
 
@@ -364,7 +385,7 @@ export function App() {
     if (tab === 'providers') {
       void reloadCatalog(false)
     }
-    if (tab === 'workspaces') {
+    if (tab === 'workspaces' || tab === 'browser-rules') {
       void reloadLocalPresets()
     }
   }, [tab, reloadCatalog, reloadLocalPresets])
@@ -641,21 +662,59 @@ export function App() {
   }
 
   const pageTitle: Record<NavTab, string> = {
-    dashboard: bi('总览守护', 'Guard Overview'),
-    monitor: bi('流量与监控', 'Traffic & Monitor'),
+    dashboard: bi('总览与体检', 'Guard Overview'),
+    monitor: bi('实时走流与防漏', 'Traffic & Monitor'),
+    'browser-rules': bi('日常浏览器分流', 'Browser Routing'),
+    'ai-apps': bi('AI 客户端与开发', 'AI Clients & Dev'),
+    workspaces: bi('多账号隔离空间', 'Isolated Spaces'),
+    'router-gateway': bi('路由器与常驻网关', 'Router Gateway'),
     pool: bi('固定 IP 池', 'Fixed IP Pool'),
-    workspaces: bi('分流与场景', 'Routing & Scenarios'),
-    providers: bi('服务商与账本', 'Providers & Ledger'),
-    settings: bi('设置', 'Settings'),
+    providers: bi('服务商与账本', 'Providers & ROI'),
+    settings: bi('系统设置', 'Settings'),
   }
 
   const pageSubtitle: Record<NavTab, string> = {
-    dashboard: bi('全球固定 IP 航线态势与日常快捷入口', 'Global route radar & daily quick-launch'),
-    monitor: bi('实时逐条走流核验 · 耗流 Top 5 · 平台直通矩阵', 'Live trace · Top-5 hogs · Platform health'),
+    dashboard: bi('全球固定 IP 航线态势与三灯全链路体检', 'Global route radar & 3-light readiness'),
+    monitor: bi('实时逐条走流核验 · 智能诊断 · 平台直通矩阵', 'Live trace · Diagnostics · Platform health'),
+    'browser-rules': bi('浏览器扩展一键免码配对 · 39 款常用网站勾选分流', '1-click extension pairing · 39 site bundles'),
+    'ai-apps': bi('反重力 / Cursor / Claude 桌面端一键固定 IP 接管与 CLI 总口', '1-click AI desktop launch & Smart Router'),
+    workspaces: bi('独立隔离浏览器 · Cookie / WebRTC / 时区防串号', 'Isolated browsers · Cookie & WebRTC lock'),
+    'router-gateway': bi('v1.4 即将推出：华硕 Merlin / OpenWrt / NAS 常驻网关', 'Coming in v1.4: anchor-gatewayd router node'),
     pool: bi('固定端口池 · 实时纯净度检视与售后举证', 'Fixed port pool · Purity inspector & evidence'),
-    workspaces: bi('常用网站 / IP 分流 · 独立隔离浏览器 · 桌面软件', 'Site/IP rules · Isolated browsers · Desktop apps'),
     providers: bi('合规静态住宅 IP 与指纹生态 · 全网实测口碑', 'Verified static residential IPs & antidetect ecosystem'),
-    settings: bi('守护策略 · 代理链与告警 · 风控密钥与备份', 'Guard daemon · Upstream & alerts · Risk keys & backup'),
+    settings: bi('上游通道 · 扩展配对 · 告警 · 风控密钥与备份', 'Gateway · Extension · Alerts & backup'),
+  }
+
+  const handleStartBrowserPairing = () => {
+    void runAction('pairBrowser', async () => {
+      await startOneClickBrowserPairing()
+      return bi(
+        '已打开一键配对页！在浏览器中点击确认后，本机将弹出 4 位确认码弹窗',
+        'Opened 1-click pairing page. Confirm in browser to trigger the 4-digit desktop prompt.',
+      )
+    })
+  }
+
+  const handleLaunchAiClient = (appId: string, lineId?: string, useSmartRouter = true) => {
+    const fallbackLine =
+      lineId ||
+      state.config.lines.find((l) => l.enabled && !l.standby && l.localPort > 0)?.id ||
+      ''
+    void runAction(`launchAi:${appId}`, async () => {
+      return await launchAiClientFixedIp({
+        appId,
+        lineId: fallbackLine || null,
+        useSmartRouter,
+      })
+    })
+  }
+
+  const handleRefreshRadar = () => {
+    void runAction('refreshRadar', async () => {
+      const nextRadar = await refreshRunningAppRadar()
+      patchDashboard({ runningAppRadar: nextRadar })
+      return bi(`已重新扫描 ${nextRadar.length} 款运行中受关注软件`, `Scanned ${nextRadar.length} running app(s)`)
+    })
   }
 
   const handleHotReloadPresets = async () => {
@@ -842,10 +901,15 @@ export function App() {
 
   const listeningCount = state.snapshots.filter((s) => s.listening).length
   const liveConnCount = state.snapshots.reduce((sum, s) => sum + s.activeConnections, 0)
-  const routingCount =
-    state.config.pacRules.length + state.config.workspaces.length + state.config.appRoutes.length
+  const enabledPacCount = state.config.pacRules.filter((r) => r.enabled).length
+  const bypassingAiCount = (state.runningAppRadar ?? []).filter(
+    (i) => i.category === 'ai_client' && i.status === 'bypassing_direct',
+  ).length
+  const extOfflineWithRules =
+    enabledPacCount > 0 && Boolean(state.extensionStatus) && !state.extensionStatus?.online
   const initialDashboard = tab === 'dashboard' && state.config.lines.length > 0 &&
     !showGuide && !privacyMasked && !paletteOpen && !pendingAssocRisk &&
+    !(state.pendingPairings && state.pendingPairings.length > 0) &&
     !updateModalOpen && !state.starPrompt?.shouldShow && !toast && busy === null
 
   return (
@@ -861,15 +925,15 @@ export function App() {
           </div>
         </div>
 
-        <div className="gh-nav-group-label">{bi('工作台', 'WORKBENCH')}</div>
         <nav className="nav-list">
+          <div className="gh-nav-group-label">{bi('态势与核验', 'OVERVIEW & VERIFY')}</div>
           <button
             type="button"
             className={`nav-item ${tab === 'dashboard' ? 'active' : ''}`}
             onClick={() => setTab('dashboard')}
           >
-            <LayoutDashboard size={15} />
-            <span>{bi('总览守护', 'Dashboard')}</span>
+            <LayoutDashboard size={14} />
+            <span className="nav-label">{bi('总览与体检', 'Overview')}</span>
             {pausedCount > 0 && <span className="nav-badge danger">{pausedCount}</span>}
           </button>
           <button
@@ -877,47 +941,92 @@ export function App() {
             className={`nav-item ${tab === 'monitor' ? 'active' : ''}`}
             onClick={() => setTab('monitor')}
           >
-            <Activity size={15} />
-            <span>{bi('流量与监控', 'Traffic & Monitor')}</span>
+            <Activity size={14} />
+            <span className="nav-label">{bi('实时走流与防漏', 'Live Traffic')}</span>
             {liveConnCount > 0 && <span className="nav-badge">{liveConnCount}</span>}
           </button>
+
+          <div className="gh-nav-group-label">{bi('场景接入', 'CONNECT & ROUTE')}</div>
+          <button
+            type="button"
+            className={`nav-item ${tab === 'browser-rules' ? 'active' : ''}`}
+            onClick={() => {
+              setRoutingSubTab('pac')
+              setTab('browser-rules')
+            }}
+          >
+            <Layers size={14} />
+            <span className="nav-label">{bi('日常浏览器分流', 'Browser Routing')}</span>
+            {extOfflineWithRules ? (
+              <span className="nav-badge warn" title={bi('规则已勾选但浏览器扩展未连接', 'Rules saved, extension offline')}>!</span>
+            ) : (
+              <span className="nav-badge">{enabledPacCount}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            className={`nav-item ${tab === 'ai-apps' ? 'active' : ''}`}
+            onClick={() => setTab('ai-apps')}
+          >
+            <Sparkles size={14} />
+            <span className="nav-label">{bi('AI 客户端与开发', 'AI Clients')}</span>
+            {bypassingAiCount > 0 && (
+              <span className="nav-badge warn" title={bi('检测到 AI 客户端绕过专线', 'AI client bypassing')}>
+                {bypassingAiCount}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            className={`nav-item ${tab === 'workspaces' ? 'active' : ''}`}
+            onClick={() => {
+              setRoutingSubTab('isolated')
+              setTab('workspaces')
+            }}
+          >
+            <Bot size={14} />
+            <span className="nav-label">{bi('多账号隔离空间', 'Isolated Spaces')}</span>
+            <span className="nav-badge">{state.config.workspaces.length}</span>
+          </button>
+          <button
+            type="button"
+            className={`nav-item ${tab === 'router-gateway' ? 'active' : ''}`}
+            onClick={() => setTab('router-gateway')}
+          >
+            <Router size={14} />
+            <span className="nav-label">{bi('路由器与常驻网关', 'Router Gateway')}</span>
+            <span className="nav-badge preview">v1.4</span>
+          </button>
+
+          <div className="gh-nav-group-label">{bi('资产与供给', 'ASSETS & SUPPLY')}</div>
           <button
             type="button"
             className={`nav-item ${tab === 'pool' ? 'active' : ''}`}
             onClick={() => setTab('pool')}
           >
-            <Network size={15} />
-            <span>{bi('固定 IP 池', 'Fixed IP Pool')}</span>
+            <Network size={14} />
+            <span className="nav-label">{bi('固定 IP 池', 'Fixed IP Pool')}</span>
             <span className="nav-badge">{state.config.lines.length}</span>
-          </button>
-          <button
-            type="button"
-            className={`nav-item ${tab === 'workspaces' ? 'active' : ''}`}
-            onClick={() => setTab('workspaces')}
-          >
-            <Layers size={15} />
-            <span>{bi('分流与场景', 'Routing & Apps')}</span>
-            <span className="nav-badge">{routingCount}</span>
           </button>
           <button
             type="button"
             className={`nav-item ${tab === 'providers' ? 'active' : ''}`}
             onClick={() => setTab('providers')}
           >
-            <Store size={15} />
-            <span>{bi('服务商与账本', 'Providers')}</span>
+            <Store size={14} />
+            <span className="nav-label">{bi('服务商与账本', 'Providers & ROI')}</span>
           </button>
+        </nav>
+
+        <div className="sidebar-foot">
           <button
             type="button"
             className={`nav-item ${tab === 'settings' ? 'active' : ''}`}
             onClick={() => setTab('settings')}
           >
-            <Settings size={15} />
-            <span>{bi('设置', 'Settings')}</span>
+            <Settings size={14} />
+            <span className="nav-label">{bi('系统设置', 'Settings')}</span>
           </button>
-        </nav>
-
-        <div className="sidebar-foot">
           <div className="gh-daemon-box">
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
@@ -999,7 +1108,7 @@ export function App() {
             >
               <Search size={13} />
               <span className="cmd-search-label">{bi('搜索命令、专线、空间…', 'Search commands…')}</span>
-              <kbd className="kbd-chip">Ctrl K</kbd>
+              <kbd className="kbd-chip">{platformShortcutLabel()}</kbd>
             </button>
             {(() => {
               const liveLeases = (state.agentLeases ?? []).filter(
@@ -1363,7 +1472,7 @@ export function App() {
               onGoMonitor={() => setTab('monitor')}
               onGoRoutingSites={() => {
                 setRoutingSubTab('pac')
-                setTab('workspaces')
+                setTab('browser-rules')
               }}
               onGoRoutingIsolated={() => {
                 setRoutingSubTab('isolated')
@@ -1373,6 +1482,10 @@ export function App() {
                 if (lineId) setFocusLineId(lineId)
                 setTab('pool')
               }}
+              onStartBrowserPairing={handleStartBrowserPairing}
+              onLaunchAiClient={(appId) => handleLaunchAiClient(appId)}
+              onRefreshRadar={handleRefreshRadar}
+              onGoAiApps={() => setTab('ai-apps')}
               onRunScene={(sceneId: string) =>
                 void runAction(`scene:${sceneId}`, async () => {
                   const res = await runSceneRoutine(sceneId)
@@ -1411,7 +1524,7 @@ export function App() {
             />
           )}
 
-          {tab === 'workspaces' && (
+          {(tab === 'browser-rules' || tab === 'workspaces') && (
             <WorkspacesView
               state={state}
               sitePresets={effectiveSitePresets}
@@ -1425,7 +1538,20 @@ export function App() {
               busy={busy}
               masked={privacyMasked}
               subTab={routingSubTab}
-              onSubTabChange={setRoutingSubTab}
+              onSubTabChange={(nextSub) => {
+                setRoutingSubTab(nextSub)
+                if (nextSub === 'pac') setTab('browser-rules')
+                else if (nextSub === 'isolated') setTab('workspaces')
+              }}
+              focusMode={
+                tab === 'browser-rules'
+                  ? 'browser-rules'
+                  : routingSubTab === 'apps'
+                    ? 'all'
+                    : 'isolated'
+              }
+              onGoAiApps={() => setTab('ai-apps')}
+              onStartBrowserPairing={handleStartBrowserPairing}
               onSaveWorkspace={async (ws: WorkspaceConfig) => {
                 await runAction('saveWs', async () => {
                   const isEdit = Boolean(ws.id)
@@ -1608,6 +1734,43 @@ export function App() {
             />
           )}
 
+          {tab === 'ai-apps' && (
+            <AiAppsHubView
+              state={state}
+              masked={privacyMasked}
+              busy={busy}
+              bi={bi}
+              onLaunchAiClient={(appId, lineId, useSmartRouter) =>
+                handleLaunchAiClient(appId, lineId, useSmartRouter)
+              }
+              onConfigureIdeProxy={(appId, proxyUrl) =>
+                void runAction(`ideProxy:${appId}`, () =>
+                  configureIdeProxySettings({ appId, proxyUrl }),
+                )
+              }
+              onCreateWorkspace={handleCreateWorkspaceReturning}
+              onRefreshRadar={handleRefreshRadar}
+              onGoSettingsAi={() => {
+                setSettingsFocusSection('ai')
+                setTab('settings')
+              }}
+              onGoLegacyAppRoutes={() => {
+                setRoutingSubTab('apps')
+                setTab('workspaces')
+              }}
+              onRefreshState={reload}
+              onCopyText={copyTextWithToast}
+              onNotify={notify}
+            />
+          )}
+
+          {tab === 'router-gateway' && (
+            <RouterGatewayPreviewView
+              bi={bi}
+              onGoLines={() => setTab('pool')}
+            />
+          )}
+
           {tab === 'monitor' && (
             <TrafficMonitorView
               state={state}
@@ -1691,6 +1854,13 @@ export function App() {
                 })
               }
               onCopyText={copyTextWithToast}
+              onStartBrowserPairing={handleStartBrowserPairing}
+              onGoBrowserRules={() => {
+                setRoutingSubTab('pac')
+                setTab('browser-rules')
+              }}
+              onGoAiApps={() => setTab('ai-apps')}
+              onLaunchAiClient={(appId) => handleLaunchAiClient(appId)}
             />
           )}
 
@@ -1892,6 +2062,7 @@ export function App() {
               hasUpdate={hasNewRelease}
               focusSection={settingsFocusSection}
               onConsumeFocusSection={() => setSettingsFocusSection(null)}
+              onStartBrowserPairing={handleStartBrowserPairing}
               onOpenUpdateModal={() => setUpdateModalOpen(true)}
               onCheckUpdate={() =>
                 void runAction('checkUpdate', async () => {
@@ -2091,6 +2262,24 @@ export function App() {
         />
       )}
 
+      <ExtensionPairApprovalModal
+        prompts={state.pendingPairings}
+        busy={busy}
+        bi={bi}
+        onApprove={(requestId) =>
+          void runAction(`pairApprove:${requestId}`, async () => {
+            await approveExtensionPairing(requestId)
+            return bi('已允许浏览器扩展配对，正在自动同步分流规则', 'Approved browser extension pairing')
+          })
+        }
+        onReject={(requestId) =>
+          void runAction(`pairReject:${requestId}`, async () => {
+            await rejectExtensionPairing(requestId)
+            return bi('已拒绝该配对请求', 'Rejected pairing request')
+          })
+        }
+      />
+
       <CommandPalette
         open={paletteOpen}
         state={state}
@@ -2100,8 +2289,16 @@ export function App() {
         onNavigate={(t) => setTab(t as NavTab)}
         onGoRoutingTab={(sub) => {
           setRoutingSubTab(sub)
-          setTab('workspaces')
+          setTab(sub === 'pac' ? 'browser-rules' : 'workspaces')
         }}
+        onStartBrowserPairing={handleStartBrowserPairing}
+        onCopyPairingCode={() =>
+          copyTextWithToast(
+            `${state.config.localApiPort || 18199}:${state.config.apiToken}`,
+            bi('已复制浏览器扩展手动配对码（端口:令牌）', 'Copied extension pairing code'),
+          )
+        }
+        onLaunchAntigravity={() => handleLaunchAiClient('antigravity')}
         onGoSettingsSection={(section) => {
           setSettingsFocusSection(section)
           setTab('settings')

@@ -17,7 +17,7 @@ pub use domain_guard::{
 };
 pub use lease_proxy::LeaseProxySnapshot;
 pub use manager::GatewayManager;
-pub use process::{audit_processes_for_bypasses, is_pid_alive};
+pub use process::{audit_processes_for_bypasses, is_pid_alive, scan_known_running_apps};
 pub use smart_router::{
     DEFAULT_SMART_ROUTER_PORT, SMART_FALLBACK_LINE_ID, SMART_FALLBACK_LINE_NAME,
     SmartFallbackMode, SmartRouteDecision, SmartRouteRule, SmartRouterPolicy,
@@ -26,7 +26,7 @@ pub use smart_router::{
 pub use types::{
     AuditTarget, BypassSocketLeak, ChainMode, ConnectionRecord, LineGateState,
     LineRuntimeSnapshot, LineSpec, ProcessBypassAudit, ProxyEndpoint, ProxyProtocol,
-    UpstreamConfig,
+    RunningAppRadarItem, UpstreamConfig,
 };
 
 fn is_usable_lan_ipv4(v4: std::net::Ipv4Addr) -> bool {

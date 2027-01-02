@@ -28,6 +28,7 @@ function load(file, mocks = {}) {
 
 const presets = load('data/routing-presets.ts')
 const verification = load('utils/line-verification.ts')
+const platform = load('utils/platform.ts')
 const actionMenu = load('utils/action-menu.ts')
 const geo = load('data/geo-places.ts')
 const chain = load('components/ChainModePicker.tsx')
@@ -54,6 +55,7 @@ function mount(name, api = {}) {
   const view = load(file, {
     react, './api': api, '../api': api, './ChainModePicker': chain,
     './utils/line-verification': verification, '../utils/line-verification': verification,
+    './utils/platform': platform, '../utils/platform': platform,
     '../utils/action-menu': actionMenu,
     '../data/workspace-presets': { WORKSPACE_PRESETS: [], PRESET_CATEGORIES: [] },
     './data/routing-presets': presets, '../data/routing-presets': presets,
@@ -554,4 +556,48 @@ test('preview rejects stale line edits after the original route changed', async 
   await api.upsertLine(line)
   await api.upsertLine({ ...line, exit: { host: 'new.invalid' } }, line)
   await assert.rejects(api.upsertLine({ ...line, name: 'renamed' }, line), /Line changed/)
+})
+
+test('extension pairing approval modal shows 4-digit confirm code and handles approve/reject', () => {
+  const render = mount('ExtensionPairApprovalModal')
+  const events = []
+  const tree = render({
+    prompts: [{ requestId: 'req_1', browser: 'chrome-mv3', confirmCode: '7391' }],
+    onApprove: (id) => events.push(['approve', id]),
+    onReject: (id) => events.push(['reject', id]),
+  })
+  assert.ok(find(tree, (p) => p.children === '7391'))
+  button(tree, 'Allow & Enable Routing').onClick()
+  button(tree, 'Reject').onClick()
+  assert.deepEqual(events, [['approve', 'req_1'], ['reject', 'req_1']])
+})
+
+test('traffic monitor empty state diagnoses bypassing running apps and unpaired extension', () => {
+  const state = dashboard()
+  state.connections = []
+  state.runningAppRadar = [
+    { appId: 'antigravity', displayName: 'Google Antigravity', category: 'ai_client', status: 'bypassing_direct', bypassCount: 2, viaAnchorCount: 0, processCount: 3, rootPid: 100, anchorPorts: [] },
+  ]
+  const render = mount('TrafficMonitorView')
+  const tree = render({ state, sitePresets: [] })
+  assert.ok(find(tree, (p) => typeof p.children === 'string' && p.children.includes('Smart Diagnostics')))
+  assert.ok(find(tree, (p) => typeof p.children === 'string' && p.children.includes('Google Antigravity')))
+})
+
+test('browser-rules focus mode cross-links desktop AI clients when antigravity is ticked', () => {
+  const state = dashboard()
+  state.config.pacRules = [{ id: 'r1', domain: 'antigravity.google', lineId: 'A', enabled: true, note: '' }]
+  let openedAi = false
+  const render = mount('WorkspacesView')
+  const tree = render({
+    state,
+    sitePresets: [],
+    subTab: 'pac',
+    focusMode: 'browser-rules',
+    onGoAiApps: () => { openedAi = true },
+  })
+  const btn = button(tree, 'Open AI Clients & Dev →')
+  assert.ok(btn)
+  btn.onClick()
+  assert.equal(openedAi, true)
 })

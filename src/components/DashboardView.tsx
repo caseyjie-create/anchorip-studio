@@ -34,6 +34,7 @@ import {
 } from './GlobalRouteMap'
 import { OnboardingGuide } from './OnboardingGuide'
 import { formatProbeVerdict } from './PurityScorecard'
+import { RunningAppRadarCard } from './RunningAppRadarCard'
 
 function formatBytes(n: number) {
   if (n < 1024) return `${n} B`
@@ -90,6 +91,10 @@ export function DashboardView({
   onRunScene,
   onLaunchSandbox,
   onGoSettingsSection,
+  onStartBrowserPairing,
+  onLaunchAiClient,
+  onRefreshRadar,
+  onGoAiApps,
 }: {
   state: DashboardState
   trafficSample?: { elapsedMs: number }
@@ -120,6 +125,10 @@ export function DashboardView({
   onRunScene?: (sceneId: string) => void
   onLaunchSandbox?: (lineId: string) => void
   onGoSettingsSection?: (section: string) => void
+  onStartBrowserPairing?: () => void
+  onLaunchAiClient?: (appId: string) => void
+  onRefreshRadar?: () => void
+  onGoAiApps?: () => void
 }) {
   const { config, snapshots, upstreamHealth, probes, events, dailyTrafficBytes } = state
   const isEn = config.language === 'en'
@@ -325,6 +334,8 @@ export function DashboardView({
           onGoProviders={onGoProviders}
           onGoRoutingSites={onGoRoutingSites}
           onGoLines={onGoLines}
+          onStartBrowserPairing={onStartBrowserPairing}
+          onGoAiApps={onGoAiApps}
         />
       )}
 
@@ -446,6 +457,133 @@ export function DashboardView({
           </div>
         </div>
       )}
+
+      {/* UI 4.0 3-Light Full-Chain Readiness Strip */}
+      {(() => {
+        const upOk = Boolean(upstreamHealth?.reachable || upstreamHealth?.directOnline)
+        const poolOk = listeningCount > 0 && pausedLines.length === 0
+        const bypassingApps = (state.runningAppRadar ?? []).filter(
+          (i) => i.status === 'bypassing_direct',
+        )
+        const extOnline = Boolean(state.extensionStatus?.online)
+        const clientsOk = extOnline && bypassingApps.length === 0
+        return (
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
+              gap: 9,
+              minWidth: 0,
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                padding: '9px 12px',
+                borderRadius: 10,
+                background: 'var(--gh-canvas)',
+                border: '1px solid var(--gh-border)',
+                minWidth: 0,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                <span className={`dot ${upOk ? 'dot-ok' : 'dot-warn'}`} />
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 12, fontWeight: 700 }}>{bi('① 本机上游通道', '① Local Gateway')}</div>
+                  <div className="muted" style={{ fontSize: 11 }}>
+                    {upstreamHealth?.reachable
+                      ? bi(`已就绪 · ${upstreamHealth.latencyMs ?? 0}ms`, `Ready · ${upstreamHealth.latencyMs ?? 0}ms`)
+                      : upstreamHealth?.directOnline
+                        ? bi('直连模式可用', 'Direct mode OK')
+                        : bi('待检测通道', 'Check gateway')}
+                  </div>
+                </div>
+              </div>
+              <button type="button" className="btn btn-sm btn-ghost" onClick={onCheckUpstream}>
+                <RefreshCw size={11} />
+              </button>
+            </div>
+
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                padding: '9px 12px',
+                borderRadius: 10,
+                background: 'var(--gh-canvas)',
+                border: '1px solid var(--gh-border)',
+                minWidth: 0,
+                cursor: 'pointer',
+              }}
+              onClick={() => onGoLines()}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                <span className={`dot ${poolOk ? 'dot-ok' : pausedLines.length > 0 ? 'dot-danger' : 'dot-warn'}`} />
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 12, fontWeight: 700 }}>{bi('② 固定住宅 IP 池', '② Fixed IP Pool')}</div>
+                  <div className="muted" style={{ fontSize: 11 }}>
+                    {pausedLines.length > 0
+                      ? bi(`${pausedLines.length} 条防漂移暂停中`, `${pausedLines.length} drift-locked`)
+                      : bi(`${listeningCount}/${activePoolLines.length} 条在网锁定`, `${listeningCount}/${activePoolLines.length} listening`)}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                padding: '9px 12px',
+                borderRadius: 10,
+                background: clientsOk ? 'var(--gh-canvas)' : 'var(--gh-warn-bg)',
+                border: clientsOk ? '1px solid var(--gh-border)' : '1px solid var(--gh-warn-border)',
+                minWidth: 0,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                <span className={`dot ${clientsOk ? 'dot-ok' : 'dot-warn'}`} />
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 12, fontWeight: 700 }}>{bi('③ 浏览器与客户端', '③ Browser & Apps')}</div>
+                  <div className="muted" style={{ fontSize: 11 }}>
+                    {bypassingApps.length > 0
+                      ? bi(`${bypassingApps.length} 款软件绕过专线`, `${bypassingApps.length} bypassing`)
+                      : extOnline
+                        ? bi('扩展已连接 · 就绪', 'Extension online')
+                        : bi('浏览器扩展未连接', 'Extension unpaired')}
+                  </div>
+                </div>
+              </div>
+              {!extOnline && onStartBrowserPairing ? (
+                <button
+                  type="button"
+                  className="btn btn-emerald btn-sm"
+                  style={{ flexShrink: 0 }}
+                  onClick={onStartBrowserPairing}
+                >
+                  {bi('配对', 'Pair')}
+                </button>
+              ) : bypassingApps.length > 0 && onGoAiApps ? (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  style={{ flexShrink: 0 }}
+                  onClick={onGoAiApps}
+                >
+                  {bi('接管', 'Fix')}
+                </button>
+              ) : null}
+            </div>
+          </div>
+        )
+      })()}
 
       {/* Top 4-Card Precision KPI Ribbon */}
       <div className="kpi-grid">
@@ -1304,6 +1442,19 @@ export function DashboardView({
           </div>
         </section>
       </div>
+
+      {/* UI 4.0 Live App Traffic Radar */}
+      <RunningAppRadarCard
+        items={state.runningAppRadar}
+        masked={masked}
+        busy={busy}
+        bi={bi}
+        onRefresh={onRefreshRadar}
+        onStartBrowserPairing={onStartBrowserPairing}
+        onLaunchAiClient={onLaunchAiClient}
+        onGoAiApps={onGoAiApps}
+        compact
+      />
     </div>
   )
 }

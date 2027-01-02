@@ -820,6 +820,40 @@ export interface TrafficLedgerSnapshot {
   updatedAt: string
 }
 
+export interface RunningAppRadarItem {
+  appId: string
+  displayName: string
+  category: 'ai_client' | 'browser' | 'desktop_app' | string
+  rootPid: number
+  processCount: number
+  viaAnchorCount: number
+  bypassCount: number
+  anchorPorts: number[]
+  status: 'routed_fixed_ip' | 'partial_or_split' | 'bypassing_direct' | 'running_idle' | string
+}
+
+export interface InstalledAiApp {
+  appId: string
+  name: string
+  executable: string
+  displayPath: string
+  supportsIdeSettings: boolean
+  ideProxyConfigured: boolean
+  ideProxyValue?: string | null
+}
+
+export interface ExtensionStatusSummary {
+  everConnected: boolean
+  online: boolean
+  connectedBrowsers: string[]
+}
+
+export interface PendingExtensionPairingPrompt {
+  requestId: string
+  browser: string
+  confirmCode: string
+}
+
 export interface DashboardState {
   appVersion?: string
   config: StudioConfig
@@ -847,6 +881,10 @@ export interface DashboardState {
   stickyCountdowns?: StickyCountdownInfo[]
   remotePanelListening?: boolean
   tempRoutes?: SmartRouteRule[]
+  runningAppRadar?: RunningAppRadarItem[]
+  installedAiApps?: InstalledAiApp[]
+  extensionStatus?: ExtensionStatusSummary | null
+  pendingPairings?: PendingExtensionPairingPrompt[]
 }
 
 export interface AssociationRiskCheck {
